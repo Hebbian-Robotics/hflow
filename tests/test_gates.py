@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 
 import hflow
@@ -157,6 +158,48 @@ def test_non_numeric_and_nan_measurements_abstain_but_infinity_compares() -> Non
         decision = evaluate_gate(_gate(threshold), {"value": unusable})
         assert isinstance(decision, hflow.GateAbstained), f"{unusable!r} should not be compared"
     assert evaluate_gate(_gate(threshold), {"value": math.inf}) == hflow.GateDecided(verdict=False)
+
+
+def test_numpy_scalar_measurements_compare_like_python_numbers(
+    tmp_path: Path, state_only_episode: Path
+) -> None:
+    """The catalog stores a NumPy scalar as its Python value, so the gate must
+    read it as one too, or a count from ``np.count_nonzero`` never quarantines.
+    """
+    threshold = hflow.Threshold("value", hflow.Comparison.AT_MOST, 50.0)
+    # cast: deliberately passing NumPy scalars past the declared
+    # MeasurementValue type, exactly what real check code does.
+    for numpy_value in (np.int64(99), np.float32(99.0), np.longdouble(99)):
+        decision = evaluate_gate(_gate(threshold), cast(dict, {"value": numpy_value}))
+        assert decision == hflow.GateDecided(verdict=False), f"{numpy_value!r} was not compared"
+    for not_a_number in (np.bool_(True), np.datetime64(99, "ns"), np.timedelta64(99, "ns")):
+        decision = evaluate_gate(_gate(threshold), cast(dict, {"value": not_a_number}))
+        assert isinstance(decision, hflow.GateAbstained), f"{not_a_number!r} was compared"
+
+    app = hflow.App("numpy-gate", data_root=tmp_path / "data", default_checks=())
+
+    @app.check(version="1", critical=True, gate=_gate(threshold))
+    async def counts_frames(ep: hflow.Episode) -> hflow.CheckResult:
+        return hflow.CheckResult(measurements=cast(dict, {"value": np.int64(99)}))
+
+    report = asyncio.run(app.test(state_only_episode, verbose=False))
+    assert report.checks[0].status is hflow.CheckStatus.FAILED
+    assert report.quarantine_tags == ["quarantined:counts_frames"]
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).eps == np.finfo(np.float64).eps,
+    reason="long double has no extra precision on this platform",
+)
+def test_extended_precision_measurement_over_the_limit_is_rejected() -> None:
+    """``float()`` would round this back to exactly 1.0 and accept it."""
+    over_the_limit = np.longdouble(1) + np.finfo(np.longdouble).eps
+    assert float(over_the_limit) == 1.0
+    threshold = hflow.Threshold("value", hflow.Comparison.AT_MOST, 1.0)
+    decision = evaluate_gate(_gate(threshold), cast(dict, {"value": over_the_limit}))
+    assert decision == hflow.GateDecided(verdict=False)
+    at_the_limit = evaluate_gate(_gate(threshold), cast(dict, {"value": np.longdouble(1)}))
+    assert at_the_limit == hflow.GateDecided(verdict=True)
 
 
 def test_every_key_and_any_key_aggregate_over_topic_prefixed_keys() -> None:
