@@ -12,8 +12,9 @@ per scattered seek. HFlow deliberately ships no training dataloader (see
 [the architecture](../ARCHITECTURE.md#the-scale-path)); this page is the recipe
 for wiring the pattern into your own.
 
-**Prerequisites:** `pyarrow` (the `arrow` extra: `uv sync --extra arrow`), and
-a manifest produced by `hflow curate` / `hflow.curate()`.
+**Prerequisites:** `pyarrow` (the `arrow` extra: `uv sync --extra arrow`), a
+manifest produced by `hflow curate` / `hflow.curate()`, and a writable
+`LOCAL_DIR` on each node's local disk.
 
 ## The three steps that only work as a set
 
@@ -45,13 +46,19 @@ def prepare_on_one_rank() -> Path:
     """Rank 0 (or one rank per node): download, convert to IPC, once."""
     import hflow
 
-    arrow_path = LOCAL_DIR / "training.arrow"
+    parquet_path = hflow.fetch_uri(MANIFEST_URL)  # etag-cached local copy
+    # Name the conversion after the Parquet copy it came from: a re-curated
+    # manifest gets a new file, and an unchanged one reuses the old one.
+    source = parquet_path.stat()
+    arrow_path = LOCAL_DIR / f"training-{source.st_size}-{source.st_mtime_ns}.arrow"
     if arrow_path.exists():  # converted files are immutable; reuse across jobs
         return arrow_path
-    parquet_path = hflow.fetch_uri(MANIFEST_URL)  # etag-cached local copy
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
     table = pq.read_table(parquet_path)
     # Uncompressed on purpose: compressed IPC cannot be mapped zero-copy.
-    feather.write_feather(table, arrow_path, compression="uncompressed")
+    partial_path = arrow_path.with_suffix(".partial")
+    feather.write_feather(table, partial_path, compression="uncompressed")
+    partial_path.replace(arrow_path)  # an interrupted run leaves no arrow_path
     return arrow_path
 
 
@@ -67,6 +74,8 @@ Call `prepare_on_one_rank()` from exactly one rank per node, barrier, then
 `load_my_shard(...)` from every rank. The `hflow.fetch_uri` download works for
 `s3://`, `gs://`, and `az://` URLs with the `bucket` extra installed; any
 parallel transfer tool (`aws s3 cp`, `gsutil`, obstore) does the same job.
+Fetching first costs one etag HEAD on a rerun, and it means a manifest
+re-curated at the same URL is converted again instead of silently reused.
 
 ## Why not just map the Parquet file?
 
