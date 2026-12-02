@@ -187,6 +187,21 @@ def test_numpy_scalar_measurements_compare_like_python_numbers(
     assert report.quarantine_tags == ["quarantined:counts_frames"]
 
 
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).eps == np.finfo(np.float64).eps,
+    reason="long double has no extra precision on this platform",
+)
+def test_extended_precision_measurement_over_the_limit_is_rejected() -> None:
+    """``float()`` would round this back to exactly 1.0 and accept it."""
+    over_the_limit = np.longdouble(1) + np.finfo(np.longdouble).eps
+    assert float(over_the_limit) == 1.0
+    threshold = hflow.Threshold("value", hflow.Comparison.AT_MOST, 1.0)
+    decision = evaluate_gate(_gate(threshold), cast(dict, {"value": over_the_limit}))
+    assert decision == hflow.GateDecided(verdict=False)
+    at_the_limit = evaluate_gate(_gate(threshold), cast(dict, {"value": np.longdouble(1)}))
+    assert at_the_limit == hflow.GateDecided(verdict=True)
+
+
 def test_every_key_and_any_key_aggregate_over_topic_prefixed_keys() -> None:
     measurements: dict[str, hflow.MeasurementValue] = {
         "/left/black_frame_pct": 0.0,
