@@ -174,14 +174,21 @@ what a broken setup looks like, confirm a positive detection once, by hand, on
 a clip you know contains hands:
 
 ```python
+import asyncio
+
 import hflow
 from hflow.mediapipe_hands import mediapipe_hand_detection
 
-with hflow.Episode("path/to/episode.canonical.mcap") as episode:
-    result = mediapipe_hand_detection(episode)
 
-for key, value in sorted(result.measurements.items()):
-    print(f"{key} = {value}")
+async def main() -> None:
+    with hflow.Episode("path/to/episode.canonical.mcap") as episode:
+        result = await mediapipe_hand_detection(episode)
+
+    for key, value in sorted(result.measurements.items()):
+        print(f"{key} = {value}")
+
+
+asyncio.run(main())
 ```
 
 If the share is 0.0 on footage you can see hands in, the limitations above are
