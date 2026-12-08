@@ -988,7 +988,9 @@ def test_cli_curate_rejects_dry_run_with_an_explicit_output(
             ]
         )
     assert exc_info.value.code == 2
-    assert "mutually exclusive" in capsys.readouterr().err
+    error_output = capsys.readouterr().err
+    assert "--output" in error_output
+    assert "--dry-run" in error_output
 
 
 def test_curation_report_summary_renders_the_no_output_case() -> None:
@@ -1195,7 +1197,9 @@ def test_cli_stale_rejects_pipeline_and_pipeline_version_together(
             ]
         )
     assert exc_info.value.code == 2
-    assert "at most one" in capsys.readouterr().err
+    error_output = capsys.readouterr().err
+    assert "--pipeline," in error_output
+    assert "--pipeline-version" in error_output
 
 
 @pytest.mark.parametrize(

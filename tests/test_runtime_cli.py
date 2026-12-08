@@ -831,7 +831,7 @@ def test_ingest_plumbs_profile_lane_and_steps_into_conf(
 
 
 def test_ingest_rejects_unknown_profile(pipeline_file: Path, tmp_path: Path) -> None:
-    """argparse enforces the RUN_PROFILES vocabulary before any HTTP happens."""
+    """The CLI rejects unknown run profiles before making HTTP requests."""
     bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
     with pytest.raises(SystemExit) as exit_info:
         main(["ingest", "a.mcap", "--bundle-dir", str(bundle_dir), "--profile", "everything"])
