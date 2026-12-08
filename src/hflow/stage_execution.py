@@ -111,14 +111,14 @@ def load_pipeline_application(pipeline_path: str, app_variable: str) -> "App":
     the file is arbitrary user code, imported (executed) in the user venv,
     and must expose an ``hflow.App`` under ``app_variable``.
 
-    A thin adapter over :func:`hflow.app.load_pipeline_application`, which
+    A thin adapter over :func:`hflow._pipeline_loader.load_pipeline_application`, which
     owns the loading itself so this path cannot drift from the CLI's and the
     workspace UI's. The only thing that differs here is the error type: a
     task boundary has no caller that recovers, so a failure is
     ``RuntimeError`` rather than the ``ValueError`` the CLI catches to exit 2
     and the server catches to degrade to an unavailable pipeline page.
     """
-    from hflow.app import load_pipeline_application as load_application
+    from hflow._pipeline_loader import load_pipeline_application as load_application
 
     try:
         return load_application(pipeline_path, app_variable)

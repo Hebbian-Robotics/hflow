@@ -36,11 +36,11 @@ from cyclopts import App as CliApp
 from cyclopts import Group, Parameter, validators
 
 from hflow import __version__
-from hflow.app import (
-    DEFAULT_DATA_ROOT,
-    default_data_root,
+from hflow._pipeline_loader import (
+    import_pipeline_application,
     resolve_pipeline_spec_for_rendering,
 )
+from hflow.app import DEFAULT_DATA_ROOT, default_data_root
 from hflow.catalog_ui import DEFAULT_CATALOG_UI_PORT
 from hflow.curation import curate, stale_episodes
 from hflow.doctor import diagnose
@@ -56,7 +56,6 @@ from hflow.storage import is_bucket_url
 from hflow.workspace import CATALOG_DIRECTORY_NAME, RUNTIME_BUNDLE_DIRECTORY_NAME
 
 if TYPE_CHECKING:
-    from hflow.app import App
     from hflow.runtime import RemoteRuntimeEndpoint
 
 DEFAULT_DEPLOY_OUTPUT_DIR = Path("./deploy")
@@ -192,25 +191,13 @@ def _resolve_bundle_dir(bundle_dir_argument: Path | None) -> Path:
     return Path(environment_data_root) / RUNTIME_BUNDLE_DIRECTORY_NAME
 
 
-def _import_pipeline_app(pipeline_spec: str) -> "App":
-    """Import ``path/to/pipeline.py[:app]`` and return its App, loudly.
-
-    The library owns the contract (:func:`hflow.app.import_pipeline_application`)
-    so every vantage that addresses a pipeline by file -- these commands and
-    the workspace UI -- resolves it identically.
-    """
-    from hflow.app import import_pipeline_application
-
-    return import_pipeline_application(pipeline_spec)
-
-
 def _command_dataset_create(
     name: str, pipeline: str | None, sql: str | None, print_sql: bool
 ) -> int:
     from hflow.dataset import create_dataset, default_dataset_sql
 
     try:
-        app = _import_pipeline_app(_require_pipeline_spec(pipeline))
+        app = import_pipeline_application(_require_pipeline_spec(pipeline))
     except ValueError as error:
         print(f"dataset create: {error}", file=sys.stderr)
         return 2
@@ -273,7 +260,7 @@ def _command_import_lerobot(
 
 def _command_manifest(pipeline: str | None) -> int:
     try:
-        app = _import_pipeline_app(_require_pipeline_spec(pipeline))
+        app = import_pipeline_application(_require_pipeline_spec(pipeline))
     except ValueError as error:
         print(f"manifest: {error}", file=sys.stderr)
         return 2
@@ -386,7 +373,7 @@ def _command_stale(
         from hflow.format import EPISODE_FORMAT_VERSION
 
         try:
-            app = _import_pipeline_app(_require_pipeline_spec(pipeline))
+            app = import_pipeline_application(_require_pipeline_spec(pipeline))
         except ValueError as error:
             print(f"stale: {error}", file=sys.stderr)
             return 2
@@ -602,7 +589,7 @@ def _ingest_in_process(
     from hflow.steps import stages_for_profile
 
     try:
-        app = _import_pipeline_app(_require_pipeline_spec(pipeline))
+        app = import_pipeline_application(_require_pipeline_spec(pipeline))
     except ValueError as error:
         print(f"ingest: {error}", file=sys.stderr)
         return 2
