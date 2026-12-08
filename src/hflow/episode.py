@@ -477,7 +477,6 @@ class Episode:
         self._temp_workdir: tempfile.TemporaryDirectory[str] | None = None
         self._channel_data_by_id: dict[int, ChannelData] = {}
         self._channel_log_times_by_id: dict[int, np.ndarray] = {}
-        # Source frame rate per camera topic, recorded by video() for frames().
         self._video_fps: dict[str, float] = {}
         self._keyframe_indices: dict[str, frozenset[int]] = {}
 

@@ -1,13 +1,15 @@
-# Pre-commit hooks for hflow
-# Install: uvx pre-commit install
-# Run manually: uvx pre-commit run --all-files
-# Docs: https://pre-commit.com/
-
 repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    # Pin to the same ruff version as in uv.lock
-    rev: v0.16.2
+  - repo: local
     hooks:
       - id: ruff-check
-        args: [--fix]
+        name: Ruff lint
+        entry: uv run --locked ruff check --fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
       - id: ruff-format
+        name: Ruff format
+        entry: uv run --locked ruff format
+        language: system
+        types_or: [python, pyi]
+        require_serial: true

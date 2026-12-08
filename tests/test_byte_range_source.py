@@ -21,7 +21,7 @@ from hflow.media import VideoProperties, probe_video
 from hflow.source_sampling import SourceFrameResize
 
 # Every test here extracts frames with -fps_mode, which FFmpeg added in 5.1.
-pytestmark = pytest.mark.requires_system_ffmpeg
+pytestmark = pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 
 
 class FileRangeReader:

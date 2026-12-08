@@ -118,8 +118,7 @@ def describe_remote_status(endpoint: RemoteRuntimeEndpoint, *, run_limit: int = 
         lines.append(f"health:   {overall} ({health.summary()})")
         try:
             client.dag(endpoint.dag_id)
-            # order_by="-id": the server truncates to `limit`, so it must sort
-            # newest-first or a busy DAG would show only its oldest history.
+            # Airflow applies the limit after sorting.
             recent_runs = client.dag_runs(endpoint.dag_id, limit=run_limit, order_by="-id")
         except AirflowClientError as error:
             lines.append(f"dag:      unavailable ({error})")
@@ -127,7 +126,7 @@ def describe_remote_status(endpoint: RemoteRuntimeEndpoint, *, run_limit: int = 
     if not recent_runs:
         lines.append("runs:     none recorded")
     else:
-        for run in reversed(recent_runs):  # print oldest-to-newest of the window
+        for run in reversed(recent_runs):
             run_id = run.dag_run_id or "<unknown>"
             run_state = run.state or "<unknown>"
             lines.append(f"run:      {run_id} [{run_state}]")
