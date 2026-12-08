@@ -432,7 +432,10 @@ def test_build_is_reproducible_across_output_directories(tmp_path: Path) -> None
         ).read_bytes()
 
 
-def test_verification_rejects_an_unrecorded_directory(tmp_path: Path) -> None:
+def test_verification_rejects_an_unrecorded_directory(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     package_root, _ = write_example_distribution(tmp_path)
     overlay_directory = tmp_path / "native-overlay"
     build_example_overlay(package_root, overlay_directory)
@@ -447,6 +450,13 @@ def test_verification_rejects_an_unrecorded_directory(tmp_path: Path) -> None:
         )
         in verification_outcome.issues
     )
+
+    exit_code = main(["package", "verify", str(overlay_directory)])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "package verify: unexpected_overlay_path: unrecorded\n"
 
 
 def test_manifest_is_canonical_json_and_cli_verifies_it(
