@@ -12,14 +12,22 @@ from mcap_protobuf.schema import build_file_descriptor_set
 from mcap_ros2.writer import Writer as Ros2Writer
 
 ANNEX_B_START_CODE = b"\x00\x00\x00\x01"
-KEYFRAME_ACCESS_UNIT = b"".join(
-    ANNEX_B_START_CODE + bytes([nal_type]) + (b"\x80payload" if nal_type == 0x65 else b"payload")
-    for nal_type in (0x09, 0x67, 0x68, 0x65)
+# These fixtures exercise Annex B inspection without decoding video. Each
+# slice starts with first_mb_in_slice ue(0), slice_type, and pps_id ue(0).
+# The I, P, and B slice types use ue(2), ue(0), and ue(1), respectively.
+ACCESS_UNIT_DELIMITER = ANNEX_B_START_CODE + b"\x09\xf0"
+KEYFRAME_WITHOUT_AUD = (
+    ANNEX_B_START_CODE
+    + b"\x67payload"
+    + ANNEX_B_START_CODE
+    + b"\x68payload"
+    + ANNEX_B_START_CODE
+    + b"\x65\xb8payload"
 )
-NON_KEYFRAME_ACCESS_UNIT = b"".join(
-    ANNEX_B_START_CODE + bytes([nal_type]) + (b"\x80payload" if nal_type == 0x41 else b"payload")
-    for nal_type in (0x09, 0x41)
-)
+NON_KEYFRAME_WITHOUT_AUD = ANNEX_B_START_CODE + b"\x41\xe0payload"
+KEYFRAME_ACCESS_UNIT = ACCESS_UNIT_DELIMITER + KEYFRAME_WITHOUT_AUD
+NON_KEYFRAME_ACCESS_UNIT = ACCESS_UNIT_DELIMITER + NON_KEYFRAME_WITHOUT_AUD
+B_FRAME_ACCESS_UNIT = ACCESS_UNIT_DELIMITER + ANNEX_B_START_CODE + b"\x41\xa8payload"
 ROS2_COMPRESSED_VIDEO_SCHEMA = "\n".join(
     [
         "builtin_interfaces/Time timestamp",
