@@ -27,6 +27,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -2418,14 +2419,15 @@ class App:
         finally:
             await run_blocking(processing.close)
 
+    @contextmanager
     def _prepare_canonical_episode(
         self,
         episode: Path | str,
         *,
         output_dir: Path | str | StorageRoot | None,
         enabled_stages: frozenset[Stage],
-    ) -> _PreparedCanonicalEpisode:
-        """Prepare, reuse, or fetch the canonical episode and publish its proof."""
+    ) -> Generator[tuple[_PreparedCanonicalEpisode, Episode]]:
+        """Prepare, reuse, or fetch the canonical episode and keep its reader open."""
         source_identifier = self._resolve_source_identity(episode, output_dir=output_dir)
         if Stage.SYNC in enabled_stages:
             source_path = self._fetch_source(episode)  # the transform reads it
@@ -2574,46 +2576,49 @@ class App:
                     "provenance record"
                 )
 
-        # Keyed on whether sync actually TRANSCODED, not on whether it was
-        # enabled. Publishing is an unconditional overwrite on a bucket
-        # root, so republishing an untouched canonical would re-upload the
-        # whole file (hundreds of megabytes) to store the bytes already
-        # there -- and rewrite a marker that is still true.
-        if Stage.SYNC in enabled_stages and not reused_canonical:
-            assert source_digest is not None
-            canonical_uri = run_storage_root.publish(canonical_path, canonical_file_name)
-            _write_sync_completion_marker(
-                sync_completion_marker_path,
-                _SyncCompletion(
-                    source_path=source_identifier,
-                    schema_version=stamps.schema_version,
-                    pipeline_version=stamps.pipeline_version,
-                    reuse_witness=_SyncReuseWitness(
-                        source_digest=source_digest,
-                        ffmpeg_version=stamps.ffmpeg_version,
-                        transform_kind=(
-                            _TransformKind.OVERRIDE
-                            if self.transform_override is not None
-                            else _TransformKind.DEFAULT
+            # Keyed on whether sync actually TRANSCODED, not on whether it was
+            # enabled. Publishing is an unconditional overwrite on a bucket
+            # root, so republishing an untouched canonical would re-upload the
+            # whole file (hundreds of megabytes) to store the bytes already
+            # there -- and rewrite a marker that is still true.
+            if Stage.SYNC in enabled_stages and not reused_canonical:
+                assert source_digest is not None
+                canonical_uri = run_storage_root.publish(canonical_path, canonical_file_name)
+                _write_sync_completion_marker(
+                    sync_completion_marker_path,
+                    _SyncCompletion(
+                        source_path=source_identifier,
+                        schema_version=stamps.schema_version,
+                        pipeline_version=stamps.pipeline_version,
+                        reuse_witness=_SyncReuseWitness(
+                            source_digest=source_digest,
+                            ffmpeg_version=stamps.ffmpeg_version,
+                            transform_kind=(
+                                _TransformKind.OVERRIDE
+                                if self.transform_override is not None
+                                else _TransformKind.DEFAULT
+                            ),
                         ),
                     ),
-                ),
-            )
-            run_storage_root.publish(sync_completion_marker_path, _SYNC_COMPLETION_MARKER_NAME)
-        else:
-            canonical_uri = run_storage_root.uri_for(canonical_file_name)
+                )
+                run_storage_root.publish(sync_completion_marker_path, _SYNC_COMPLETION_MARKER_NAME)
+            else:
+                canonical_uri = run_storage_root.uri_for(canonical_file_name)
 
-        return _PreparedCanonicalEpisode(
-            source_identifier=source_identifier,
-            source_path=source_path,
-            run_storage_root=run_storage_root,
-            canonical_path=canonical_path,
-            canonical_uri=canonical_uri,
-            stamps=stamps,
-            episode_id=episode_id,
-            scratch_dir=scratch_dir,
-            sync_reused=reused_canonical,
-        )
+            yield (
+                _PreparedCanonicalEpisode(
+                    source_identifier=source_identifier,
+                    source_path=source_path,
+                    run_storage_root=run_storage_root,
+                    canonical_path=canonical_path,
+                    canonical_uri=canonical_uri,
+                    stamps=stamps,
+                    episode_id=episode_id,
+                    scratch_dir=scratch_dir,
+                    sync_reused=reused_canonical,
+                ),
+                canonical_episode,
+            )
 
     def _process_steps(
         self,
@@ -2650,22 +2655,21 @@ class App:
             )
         enabled_stages = prepared_process_configuration.enabled_stages
         registered_step_selection = prepared_process_configuration.registered_step_selection
-        prepared_canonical = self._prepare_canonical_episode(
+        with self._prepare_canonical_episode(
             episode,
             output_dir=output_dir,
             enabled_stages=enabled_stages,
-        )
-        source_identifier = prepared_canonical.source_identifier
-        source_path = prepared_canonical.source_path
-        run_storage_root = prepared_canonical.run_storage_root
-        run_dir = run_storage_root.workspace
-        canonical_path = prepared_canonical.canonical_path
-        canonical_uri = prepared_canonical.canonical_uri
-        stamps = prepared_canonical.stamps
-        episode_id = prepared_canonical.episode_id
-        scratch_dir = prepared_canonical.scratch_dir
+        ) as (prepared_canonical, canonical_episode):
+            source_identifier = prepared_canonical.source_identifier
+            source_path = prepared_canonical.source_path
+            run_storage_root = prepared_canonical.run_storage_root
+            run_dir = run_storage_root.workspace
+            canonical_path = prepared_canonical.canonical_path
+            canonical_uri = prepared_canonical.canonical_uri
+            stamps = prepared_canonical.stamps
+            episode_id = prepared_canonical.episode_id
+            scratch_dir = prepared_canonical.scratch_dir
 
-        with Episode(canonical_path, workdir=scratch_dir) as canonical_episode:
             report = ProcessReport(
                 source_path=source_path,
                 canonical_path=canonical_path,
