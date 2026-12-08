@@ -533,3 +533,88 @@ def test_full_meta_run_drops_quarantine_when_check_is_superseded(
 
     with QuarantineHistory(revised_app.workspace.catalog_root) as history:
         assert history.quarantine_tags(episode_id) is None
+
+
+def test_reconcile_quarantine_tags_direct_rules() -> None:
+    from hflow.app import (
+        CheckOutcome,
+        CheckRunReport,
+        Errored,
+        Measured,
+        NotRun,
+        RegisteredCheck,
+        SupersededByPipeline,
+        _reconcile_quarantine_tags,
+    )
+    from hflow.steps import StepVersion
+
+    def _run(name: str, outcome: CheckOutcome, *, critical: bool = True) -> CheckRunReport:
+        async def _noop(ep: hflow.Episode) -> hflow.CheckResult:
+            return hflow.CheckResult()
+
+        check = RegisteredCheck(
+            name=name,
+            function=_noop,
+            critical=critical,
+            requires=frozenset(),
+            version=StepVersion("1"),
+        )
+        return CheckRunReport(check=check, outcome=outcome, duration_s=0.0)
+
+    # No catalog history proceeds with current tags only
+    assert _reconcile_quarantine_tags(
+        None,
+        ["quarantined:new_gate"],
+        [],
+        partial_meta_run=True,
+    ) == ["quarantined:new_gate"]
+
+    # Omitted metadata (no checks run) carries forward all prior tags in order
+    assert _reconcile_quarantine_tags(
+        ["quarantined:gate_a", "quarantined:gate_b"],
+        [],
+        [],
+        partial_meta_run=True,
+    ) == ["quarantined:gate_a", "quarantined:gate_b"]
+
+    # Partial metadata replaces checks with results, retains errored/unselected, deduplicates
+    partial_checks = [
+        _run("gate_a", Measured(hflow.CheckResult(verdict=True))),
+        _run("gate_b", Errored("boom")),
+        _run("gate_c", Measured(hflow.CheckResult(verdict=False))),
+    ]
+    assert _reconcile_quarantine_tags(
+        [
+            "quarantined:gate_a",
+            "quarantined:gate_b",
+            "quarantined:gate_unselected",
+            "quarantined:gate_c",
+        ],
+        ["quarantined:gate_c", "quarantined:gate_new"],
+        partial_checks,
+        partial_meta_run=True,
+    ) == [
+        "quarantined:gate_b",
+        "quarantined:gate_unselected",
+        "quarantined:gate_c",
+        "quarantined:gate_new",
+    ]
+
+    # Full metadata retains only errored critical checks; drops removed, superseded, non-critical
+    full_checks = [
+        _run("errored_critical", Errored("timeout"), critical=True),
+        _run("errored_non_critical", Errored("timeout"), critical=False),
+        _run("superseded_gate", NotRun(SupersededByPipeline(("m",))), critical=True),
+        _run("new_fail", Measured(hflow.CheckResult(verdict=False)), critical=True),
+    ]
+    assert _reconcile_quarantine_tags(
+        [
+            "quarantined:errored_critical",
+            "quarantined:errored_non_critical",
+            "quarantined:superseded_gate",
+            "quarantined:removed_gate",
+        ],
+        ["quarantined:new_fail", "quarantined:errored_critical"],
+        full_checks,
+        partial_meta_run=False,
+    ) == ["quarantined:errored_critical", "quarantined:new_fail"]
