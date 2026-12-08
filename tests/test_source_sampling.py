@@ -25,7 +25,7 @@ from hflow import (
 )
 from hflow.ffmpeg import ffmpeg_path, ffprobe_path
 
-pytestmark = pytest.mark.requires_system_ffmpeg
+pytestmark = pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 
 
 @pytest.fixture(scope="module")

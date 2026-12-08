@@ -53,8 +53,6 @@ jobs:
         with:
           cache: uv
       - name: Sync environment
-        # Not --all-extras: the mediapipe extra is a model, deliberately not
-        # exercised here (see pyproject.toml).
         run: uv sync --locked
       - name: Lint
         if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
@@ -65,6 +63,9 @@ jobs:
       - name: Typecheck
         if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
         run: uv run ty check
+      - name: Check the Doctor reference
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        run: uv run --locked python scripts/update_doctor_reference.py --check
       - name: Tests
         run: uv run pytest -q -n 4
       - name: Install minimum supported NumPy
@@ -75,3 +76,52 @@ jobs:
         run: >-
           uv run --no-sync pytest -q -n 4
           tests/test_resample_derive.py tests/test_episode_to_arrow.py tests/test_video_import.py
+
+  markdown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: cargo install lychee --version 0.24.2 --locked
+      - run: git ls-files -z '*.md' ':!references/mcap-spec.md' | xargs -0 lychee --offline --include-fragments
+
+  examples:
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [build_ai_evaluation, egosuite_evaluation, build_ai_autoresearch]
+    env:
+      EXAMPLE: examples/${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Check for changes that affect this example
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -z "$BASE_SHA" ]] ||
+             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null ||
+             ! git diff --quiet "$BASE_SHA" HEAD -- "$EXAMPLE" src/hflow pyproject.toml uv.lock .github/workflows/ci.yml; then
+            echo "affected=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        if: steps.changes.outputs.affected == 'true'
+        with:
+          python-version: "3.14"
+          enable-cache: false
+      - name: Check the example in its own environment
+        if: steps.changes.outputs.affected == 'true'
+        run: |
+          example_options=(--locked --project "$EXAMPLE")
+          if [[ "$EXAMPLE" == examples/build_ai_autoresearch ]]; then
+            example_options+=(--extra training)
+          fi
+          uv sync "${example_options[@]}"
+          uv run --no-sync "${example_options[@]}" ruff check "$EXAMPLE"
+          uv run --no-sync "${example_options[@]}" ruff format --check "$EXAMPLE"
+          uv run --no-sync "${example_options[@]}" ty check --project "$EXAMPLE" --extra-search-path . "$EXAMPLE"
+          uv run --no-sync "${example_options[@]}" pytest -q "$EXAMPLE/tests"

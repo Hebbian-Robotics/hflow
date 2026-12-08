@@ -651,9 +651,7 @@ def write_canonical_episode(
             if info.schema_name in _TRANSCODABLE_IMAGE_SCHEMAS
         )
 
-        # Read everything up front: passthrough raw bytes, plus per-camera
-        # payloads to transcode. Whole episodes in memory is a deliberate v1
-        # simplification (few-hours scale; see the design tenets).
+        # Buffering the episode in memory is intentional at the supported recording scale.
         outgoing: list[_OutgoingMessage] = []
         camera_log_times: dict[int, list[int]] = {cid: [] for cid in transcode_channel_ids}
         camera_publish_times: dict[int, list[int]] = {cid: [] for cid in transcode_channel_ids}
@@ -729,7 +727,6 @@ def write_canonical_episode(
             )
             log_times = camera_log_times[channel_id]
             if len(log_times) >= 2:
-                # Raises with the topic named on duplicate/non-increasing times.
                 fps = video_module.estimate_fps_from_log_times(log_times, topic=topic)
             else:
                 fps = 1.0  # degenerate single-frame stream; GOP collapses to 1
@@ -756,8 +753,6 @@ def write_canonical_episode(
                     )
                 )
 
-        # ffmpeg is an instrument only when a transcode actually consumed it;
-        # pass-through validation and state channels never resolve the binary.
         video_transcode_ran = any(payloads for payloads in camera_payloads.values())
 
         for derived_topic, series, _version in derived_channels:
@@ -853,9 +848,7 @@ def write_canonical_episode(
             library=CANONICAL_LIBRARY_IDENTIFIER,
         ) as writer:
             video_schema_id: SchemaId | None = None
-            # Source channel id (or derived topic) -> output writer channel
-            # id. Source registration is ordered by (topic, source channel
-            # id), derived registration by topic, for deterministic output.
+            # Registration order determines channel IDs and therefore the output bytes.
             output_channel_ids: dict[int | str, ChannelId] = {}
             for source_channel_id in sorted(infos, key=lambda cid: (infos[cid].topic, cid)):
                 info = infos[source_channel_id]

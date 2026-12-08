@@ -29,10 +29,11 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated
 
 import duckdb
-import typer
+from cyclopts import App as CliApp
+from cyclopts import Group, Parameter, validators
 
 from hflow import __version__
 from hflow._package_cli import register_package_group
@@ -67,10 +68,7 @@ DEFAULT_API_PORT = 8080
 # here so the parser needs no import from the optional hflow-server package.
 DEFAULT_SERVER_PORT = 4356
 
-# Typer/Click validates an Enum-typed option against its member values before
-# any command body runs, exactly like argparse's `choices=`. Built from the
-# vocabulary modules own rather than duplicated, so a new profile is
-# discoverable here for free.
+# Keep CLI choices derived from the profile vocabulary.
 RunProfile = enum.Enum("RunProfile", {name: name for name in sorted(RUN_PROFILES)}, type=str)
 MediaMode = enum.Enum("MediaMode", {"references": "references", "copy": "copy"}, type=str)
 
@@ -94,17 +92,6 @@ def _bundle_dir_help() -> str:
         "the rendered bundle to talk to (default: $HFLOW_DATA_ROOT/runtime, "
         f"else {DEFAULT_DATA_ROOT}/runtime; ./runtime for bucket data roots)"
     )
-
-
-def _parameter_was_explicit(ctx: typer.Context, parameter_name: str) -> bool:
-    """Whether ``parameter_name`` was actually typed on argv, not defaulted.
-
-    Reproduces argparse's mutually-exclusive-group semantics for an option
-    that (unlike a plain ``store_true`` flag) always carries a non-``None``
-    default: the conflict only exists when both were explicitly given.
-    """
-    source = ctx.get_parameter_source(parameter_name)
-    return source is not None and source.name == "COMMANDLINE"
 
 
 def _environment_data_root() -> str:
@@ -728,17 +715,11 @@ def _command_curate(
         try:
             resolved_sql = sql_file.read_text()
         except OSError as error:
-            # Its own block around the read alone, rather than widening the
-            # handler below. `read_text` on a directory raises
-            # IsADirectoryError, which subclasses OSError and not
-            # FileNotFoundError, so it walked past that handler. Catching
-            # OSError here is safe precisely because this block spans one
-            # read of one caller-named path: nothing curate does can reach it,
-            # so a mid-run filesystem failure is still an unhandled crash.
+            # Map an unreadable SQL input to a usage error while leaving later
+            # curation I/O failures visible.
             print(f"curate: {error}", file=sys.stderr)
             return 2
     else:
-        # The XOR check above guarantees sql is not None here.
         assert sql is not None
         resolved_sql = sql
     try:
@@ -972,63 +953,59 @@ def _command_serve(
     return 0
 
 
-def _register_curate_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_curate_command(app: CliApp) -> None:
+    output_mode = Group(show=False, validator=validators.MutuallyExclusive())
+
     @app.command(
-        "curate",
-        short_help="run a SQL query over the episode catalog and write manifest.parquet",
+        name="curate",
         help=(
             "Run any SELECT over the catalog views (the wide 'episodes' view "
             "covers everyday cuts) and write the result as a Parquet manifest."
         ),
     )
     def curate_command(
-        ctx: typer.Context,
-        sql: str | None = typer.Argument(None, help="the SELECT to run (or pass --sql-file)"),
-        sql_file: Path | None = typer.Option(
-            None, "--sql-file", help="read the SELECT from a file instead of the command line"
-        ),
-        catalog: str = typer.Option(
-            _default_catalog_location(), "--catalog", help=_catalog_option_help()
-        ),
-        output: str = typer.Option(
-            f"{_environment_data_root().rstrip('/')}/manifest.parquet",
-            "--output",
-            "-o",
-            help=(
-                "manifest path or object-store URL "
+        sql: Annotated[str | None, Parameter(help="the SELECT to run (or pass --sql-file)")] = None,
+        /,
+        *,
+        sql_file: Annotated[
+            Path | None, Parameter(help="read the SELECT from a file instead of the command line")
+        ] = None,
+        catalog: Annotated[
+            str, Parameter(help=_catalog_option_help())
+        ] = _default_catalog_location(),
+        output: Annotated[
+            str,
+            Parameter(
+                alias="-o",
+                help="manifest path or object-store URL "
                 f"(default: $HFLOW_DATA_ROOT, else {PROJECT_CONFIG_FILE_NAME}'s data_root, "
-                f"else {DEFAULT_DATA_ROOT} -- plus /manifest.parquet)"
+                f"else {DEFAULT_DATA_ROOT} -- plus /manifest.parquet)",
+                group=output_mode,
             ),
-        ),
-        dry_run: bool = typer.Option(
-            False,
-            "--dry-run",
-            help="run the query and report row count and coverage without writing a manifest",
-        ),
+        ] = f"{_environment_data_root().rstrip('/')}/manifest.parquet",
+        dry_run: Annotated[
+            bool,
+            Parameter(
+                help="run the query and report row count and coverage without writing a manifest",
+                group=output_mode,
+            ),
+        ] = False,
     ) -> int:
-        if dry_run and _parameter_was_explicit(ctx, "output"):
-            # A usage error, like argparse's mutex group before it: raised
-            # before any command body runs, so `main()` surfaces it as
-            # SystemExit rather than a plain return, matching every other
-            # parse error.
-            raise typer.BadParameter("--output/-o and --dry-run are mutually exclusive", ctx=ctx)
-        code = _command_curate(sql, sql_file, catalog, output, dry_run)
-        result_holder.append(code)
-        return code
+        return _command_curate(sql, sql_file, catalog, output, dry_run)
 
 
-def _register_catalog_group(app: typer.Typer, result_holder: list[int]) -> None:
-    catalog_app = typer.Typer(no_args_is_help=False)
-
-    @catalog_app.callback()
-    def _catalog_root() -> None:
-        # A no-op callback: without one, Typer collapses a Typer() instance
-        # holding exactly one command into a bare command, dropping the
-        # `catalog ui` subcommand name entirely.
-        pass
+def _register_catalog_group(app: CliApp) -> None:
+    catalog_app = CliApp(
+        name="catalog",
+        help=(
+            "Group commands for inspecting and exploring the append-only Parquet "
+            "catalog. Use `ui` to open DuckDB's local browser interface over the "
+            "HFlow views."
+        ),
+    )
 
     @catalog_app.command(
-        "ui",
+        name="ui",
         help=(
             "Start DuckDB's browser UI over an HFlow catalog. The UI starts "
             "even when the catalog is empty, then refreshes its views after the "
@@ -1037,51 +1014,42 @@ def _register_catalog_group(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def catalog_ui_command(
-        catalog: str = typer.Option(
-            _default_catalog_location(),
-            "--catalog",
-            help=(
-                "catalog root: local directory or object-store prefix "
+        *,
+        catalog: Annotated[
+            str,
+            Parameter(
+                help="catalog root: local directory or object-store prefix "
                 f"(s3://, gs://, az://; default: $HFLOW_DATA_ROOT, else "
                 f"{PROJECT_CONFIG_FILE_NAME}'s data_root, else {DEFAULT_DATA_ROOT} -- plus /catalog)"
             ),
-        ),
-        port: int = typer.Option(
-            DEFAULT_CATALOG_UI_PORT,
-            "--port",
-            help=f"local DuckDB UI port (default {DEFAULT_CATALOG_UI_PORT})",
-        ),
-        no_browser: bool = typer.Option(
-            False,
-            "--no-browser",
-            help="do not open a browser after starting (headless or remote use)",
-        ),
+        ] = _default_catalog_location(),
+        port: Annotated[
+            int, Parameter(help=f"local DuckDB UI port (default {DEFAULT_CATALOG_UI_PORT})")
+        ] = DEFAULT_CATALOG_UI_PORT,
+        no_browser: Annotated[
+            bool,
+            Parameter(
+                negative=False, help="do not open a browser after starting (headless or remote use)"
+            ),
+        ] = False,
     ) -> int:
-        code = _command_catalog_ui(catalog, port, no_browser)
-        result_holder.append(code)
-        return code
+        return _command_catalog_ui(catalog, port, no_browser)
 
-    app.add_typer(
-        catalog_app,
-        name="catalog",
-        short_help="inspect and explore the Parquet catalog",
+    app.command(catalog_app)
+
+
+def _register_dataset_group(app: CliApp) -> None:
+    dataset_app = CliApp(
+        name="dataset",
         help=(
-            "Group commands for inspecting and exploring the append-only Parquet "
-            "catalog. Use `ui` to open DuckDB's local browser interface over the "
-            "HFlow views."
+            "Group commands that turn the pipeline's policy into version-pinned "
+            "dataset manifests. Use `create` to select episodes and write a "
+            "Parquet manifest plus its provenance sidecar."
         ),
     )
 
-
-def _register_dataset_group(app: typer.Typer, result_holder: list[int]) -> None:
-    dataset_app = typer.Typer(no_args_is_help=False)
-
-    @dataset_app.callback()
-    def _dataset_root() -> None:
-        pass
-
     @dataset_app.command(
-        "create",
+        name="create",
         help=(
             "Select the current generation of every source recording that is not "
             "quarantined, was produced by this pipeline's current transform, and "
@@ -1092,47 +1060,39 @@ def _register_dataset_group(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def dataset_create_command(
-        name: str = typer.Argument(
-            ..., help="a name for the dataset; slugified into the manifest's filename"
-        ),
-        pipeline: str | None = typer.Option(None, "--pipeline", help=_PIPELINE_OPTION_HELP),
-        sql: str | None = typer.Option(
-            None,
-            "--sql",
-            help=(
-                "replace the default policy with your own SELECT, keeping the "
+        name: Annotated[
+            str, Parameter(help="a name for the dataset; slugified into the manifest's filename")
+        ],
+        /,
+        *,
+        pipeline: Annotated[str | None, Parameter(help=_PIPELINE_OPTION_HELP)] = None,
+        sql: Annotated[
+            str | None,
+            Parameter(
+                help="replace the default policy with your own SELECT, keeping the "
                 "immutable artifact and the provenance record"
             ),
-        ),
-        print_sql: bool = typer.Option(
-            False, "--print-sql", help="print the SQL this would run and exit, writing nothing"
-        ),
+        ] = None,
+        print_sql: Annotated[
+            bool, Parameter(help="print the SQL this would run and exit, writing nothing")
+        ] = False,
     ) -> int:
-        code = _command_dataset_create(name, pipeline, sql, print_sql)
-        result_holder.append(code)
-        return code
+        return _command_dataset_create(name, pipeline, sql, print_sql)
 
-    app.add_typer(
-        dataset_app,
-        name="dataset",
-        short_help="create version-pinned dataset manifests from the pipeline's own policy",
+    app.command(dataset_app)
+
+
+def _register_import_group(app: CliApp) -> None:
+    import_app = CliApp(
+        name="import",
         help=(
-            "Group commands that turn the pipeline's policy into version-pinned "
-            "dataset manifests. Use `create` to select episodes and write a "
-            "Parquet manifest plus its provenance sidecar."
+            "Group commands that import supported source datasets into HFlow's "
+            "canonical MCAP episode boundary."
         ),
     )
 
-
-def _register_import_group(app: typer.Typer, result_holder: list[int]) -> None:
-    import_app = typer.Typer(no_args_is_help=False)
-
-    @import_app.callback()
-    def _import_root() -> None:
-        pass
-
     @import_app.command(
-        "lerobot",
+        name="lerobot",
         help=(
             "Import LeRobot Dataset v3 video cameras and fixed-width float32 "
             "state/action vectors as canonical MCAP episodes. The source revision "
@@ -1140,100 +1100,45 @@ def _register_import_group(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def import_lerobot_command(
-        repo: str = typer.Option(
-            ..., "--repo", help="Hugging Face dataset repository, for example lerobot/pusht"
-        ),
-        revision: str = typer.Option(
-            "main", "--revision", help="branch, tag, or commit to resolve (default: main)"
-        ),
-        output_dir: str = typer.Option(
-            ...,
-            "--output-dir",
-            help=(
-                "destination data root: local directory or object-store prefix "
+        *,
+        repo: Annotated[
+            str, Parameter(help="Hugging Face dataset repository, for example lerobot/pusht")
+        ],
+        revision: Annotated[
+            str, Parameter(help="branch, tag, or commit to resolve (default: main)")
+        ] = "main",
+        output_dir: Annotated[
+            str,
+            Parameter(
+                help="destination data root: local directory or object-store prefix "
                 "(s3://, gs://, az://); episodes publish under landing/"
             ),
-        ),
-        camera_keys: list[str] | None = typer.Option(
-            None,
-            "--camera",
-            "--camera-key",
-            help=(
-                "video feature to import; repeat for multiple cameras (default: "
-                "observation.image; comma-separated values are also accepted)"
+        ],
+        camera_keys: Annotated[
+            list[str] | None,
+            Parameter(
+                name=("--camera", "--camera-key"),
+                help="video feature to import; repeat for multiple cameras (default: "
+                "observation.image; comma-separated values are also accepted)",
             ),
-        ),
-        episode_indexes: list[int] | None = typer.Option(
-            None,
-            "--episode-index",
-            help=(
-                "zero-based episode index to import; repeat for multiple episodes "
-                "(default: every episode)"
+        ] = None,
+        episode_indexes: Annotated[
+            list[int] | None,
+            Parameter(
+                name="--episode-index",
+                help="zero-based episode index to import; repeat for multiple episodes "
+                "(default: every episode)",
             ),
-        ),
+        ] = None,
     ) -> int:
-        code = _command_import_lerobot(repo, revision, output_dir, camera_keys, episode_indexes)
-        result_holder.append(code)
-        return code
+        return _command_import_lerobot(repo, revision, output_dir, camera_keys, episode_indexes)
 
-    app.add_typer(
-        import_app,
-        name="import",
-        short_help="import supported robotics datasets as canonical MCAP episodes",
-        help=(
-            "Group commands that import supported source datasets into HFlow's "
-            "canonical MCAP episode boundary."
-        ),
-    )
+    app.command(import_app)
 
 
-def _register_export_group(app: typer.Typer, result_holder: list[int]) -> None:
-    export_app = typer.Typer(no_args_is_help=False)
-
-    @export_app.callback()
-    def _export_root() -> None:
-        pass
-
-    @export_app.command(
-        "snapshot",
-        help=(
-            "Snapshot selected episodes, measurements, artifact media, check runs, "
-            "tags, and intervals into a local directory of standard Parquet files."
-        ),
-    )
-    def export_snapshot_command(
-        catalog: str = typer.Option(
-            _default_catalog_location(), "--catalog", help=_catalog_option_help()
-        ),
-        manifest: str | None = typer.Option(
-            None,
-            "--manifest",
-            help=(
-                "optional local Parquet file or object-store URL containing episode_id; "
-                "without it, export every latest catalog episode"
-            ),
-        ),
-        output: Path = typer.Option(..., "--output", "-o", help="local directory to create"),
-        media: MediaMode = typer.Option(
-            MediaMode.references,
-            "--media",
-            help=(
-                "preserve artifact URIs, or copy artifacts under the export's assets/ "
-                "directory (default: references)"
-            ),
-        ),
-        overwrite: bool = typer.Option(
-            False, "--overwrite", help="atomically replace an existing export directory"
-        ),
-    ) -> int:
-        code = _command_export_snapshot(catalog, manifest, output, media.value, overwrite)
-        result_holder.append(code)
-        return code
-
-    app.add_typer(
-        export_app,
+def _register_export_group(app: CliApp) -> None:
+    export_app = CliApp(
         name="export",
-        short_help="export catalog selections in portable downstream formats",
         help=(
             "Group commands for exporting catalog selections in portable downstream "
             "formats. Use `snapshot` to write a tool-neutral directory of Parquet "
@@ -1241,72 +1146,45 @@ def _register_export_group(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
 
-
-def _register_verify_group(app: typer.Typer, result_holder: list[int]) -> None:
-    verify_app = typer.Typer(no_args_is_help=False)
-
-    @verify_app.callback()
-    def _verify_root() -> None:
-        pass
-
-    @verify_app.command(
-        "manifest-split",
+    @export_app.command(
+        name="snapshot",
         help=(
-            "Check the split's output Parquet files against receipt.json. "
-            "Exit 0 clean, 1 damaged, 2 unreadable input."
+            "Snapshot selected episodes, measurements, artifact media, check runs, "
+            "tags, and intervals into a local directory of standard Parquet files."
         ),
     )
-    def verify_manifest_split_command(
-        directory: str = typer.Argument(..., help="frozen manifest split directory to verify"),
-    ) -> int:
-        code = _command_verify_manifest_split(directory)
-        result_holder.append(code)
-        return code
-
-    @verify_app.command(
-        "snapshot",
-        help=(
-            "Re-reads every table and copied asset named in the snapshot's "
-            "integrity receipt and reports bytes changed, files missing, and "
-            "size mismatches. Exit 0 clean, 1 damaged, 2 unreadable input, "
-            "3 no receipt (unverifiable)."
-        ),
-    )
-    def verify_snapshot_command(
-        directory: str = typer.Argument(
-            ..., help="the delivered dataset snapshot directory to verify"
-        ),
-    ) -> int:
-        code = _command_verify_snapshot(directory)
-        result_holder.append(code)
-        return code
-
-    @verify_app.command(
-        "lerobot-import",
-        help=(
-            "Read schema-3 prepared-manifest.json under a data root and check every "
-            "episode receipt against landing/<basename> under that root. Unlisted "
-            "files under landing/ are ignored. Exit 0 clean, 1 damaged, 2 unreadable "
-            "input, 3 unverifiable (no prepared-manifest)."
-        ),
-    )
-    def verify_lerobot_import_command(
-        data_root: str = typer.Argument(
-            ...,
-            help=(
-                "data root that holds prepared-manifest.json and landing/: local "
-                "directory or object-store prefix (s3://, gs://, az://)"
+    def export_snapshot_command(
+        *,
+        catalog: Annotated[
+            str, Parameter(help=_catalog_option_help())
+        ] = _default_catalog_location(),
+        manifest: Annotated[
+            str | None,
+            Parameter(
+                help="optional local Parquet file or object-store URL containing episode_id; "
+                "without it, export every latest catalog episode"
             ),
-        ),
+        ] = None,
+        output: Annotated[Path, Parameter(alias="-o", help="local directory to create")],
+        media: Annotated[
+            MediaMode,
+            Parameter(
+                help="preserve artifact URIs, or copy artifacts under the export's assets/ "
+                "directory (default: references)"
+            ),
+        ] = MediaMode.references,
+        overwrite: Annotated[
+            bool, Parameter(help="atomically replace an existing export directory")
+        ] = False,
     ) -> int:
-        code = _command_verify_lerobot_import(data_root)
-        result_holder.append(code)
-        return code
+        return _command_export_snapshot(catalog, manifest, output, media.value, overwrite)
 
-    app.add_typer(
-        verify_app,
+    app.command(export_app)
+
+
+def _register_verify_group(app: CliApp) -> None:
+    verify_app = CliApp(
         name="verify",
-        short_help="verify a delivery against its receipt",
         help=(
             "Group commands for verifying deliveries against their recorded "
             "receipts. Use `snapshot` to re-check a delivered dataset snapshot "
@@ -1316,11 +1194,65 @@ def _register_verify_group(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
 
+    @verify_app.command(
+        name="manifest-split",
+        help=(
+            "Check the split's output Parquet files against receipt.json. "
+            "Exit 0 clean, 1 damaged, 2 unreadable input."
+        ),
+    )
+    def verify_manifest_split_command(
+        directory: Annotated[str, Parameter(help="frozen manifest split directory to verify")],
+        /,
+    ) -> int:
+        return _command_verify_manifest_split(directory)
 
-def _register_stale_command(app: typer.Typer, result_holder: list[int]) -> None:
+    @verify_app.command(
+        name="snapshot",
+        help=(
+            "Re-reads every table and copied asset named in the snapshot's "
+            "integrity receipt and reports bytes changed, files missing, and "
+            "size mismatches. Exit 0 clean, 1 damaged, 2 unreadable input, "
+            "3 no receipt (unverifiable)."
+        ),
+    )
+    def verify_snapshot_command(
+        directory: Annotated[
+            str, Parameter(help="the delivered dataset snapshot directory to verify")
+        ],
+        /,
+    ) -> int:
+        return _command_verify_snapshot(directory)
+
+    @verify_app.command(
+        name="lerobot-import",
+        help=(
+            "Read schema-3 prepared-manifest.json under a data root and check every "
+            "episode receipt against landing/<basename> under that root. Unlisted "
+            "files under landing/ are ignored. Exit 0 clean, 1 damaged, 2 unreadable "
+            "input, 3 unverifiable (no prepared-manifest)."
+        ),
+    )
+    def verify_lerobot_import_command(
+        data_root: Annotated[
+            str,
+            Parameter(
+                help="data root that holds prepared-manifest.json and landing/: local "
+                "directory or object-store prefix (s3://, gs://, az://)"
+            ),
+        ],
+        /,
+    ) -> int:
+        return _command_verify_lerobot_import(data_root)
+
+    app.command(verify_app)
+
+
+def _register_stale_command(app: CliApp) -> None:
+    pipeline_choice = Group(show=False, validator=validators.MutuallyExclusive())
+
     @app.command(
-        "stale",
-        short_help="list episodes whose latest cataloged run predates the current pipeline version",
+        name="stale",
         help=(
             "Print the source URI of every episode whose latest cataloged run was "
             "produced by a different pipeline (and format) version -- one per line "
@@ -1329,48 +1261,42 @@ def _register_stale_command(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def stale_command(
-        catalog: str = typer.Option(
-            _default_catalog_location(), "--catalog", help=_catalog_option_help()
-        ),
-        # Not required: without either flag the pipeline is resolved from
-        # hflow.toml or ./pipeline.py, exactly as the other commands do.
-        pipeline: str | None = typer.Option(
-            None,
-            "--pipeline",
-            help=(
-                "pipeline file to compute the current version from, optionally with the "
+        *,
+        catalog: Annotated[
+            str, Parameter(help=_catalog_option_help())
+        ] = _default_catalog_location(),
+        pipeline: Annotated[
+            str | None,
+            Parameter(
+                help="pipeline file to compute the current version from, optionally with the "
                 "App variable name: path/to/pipeline.py[:app]. Defaults to hflow.toml's "
-                f"`pipeline`, else ./{DEFAULT_PIPELINE_FILE_NAME}"
+                f"`pipeline`, else ./{DEFAULT_PIPELINE_FILE_NAME}",
+                group=pipeline_choice,
             ),
-        ),
-        pipeline_version: str | None = typer.Option(
-            None,
-            "--pipeline-version",
-            help="compare against this pipeline_version hash directly (no pipeline import)",
-        ),
-        exit_code_flag: bool = typer.Option(
-            False,
-            "--exit-code",
-            help=(
-                "exit 1 when at least one stale episode is found (like "
+        ] = None,
+        pipeline_version: Annotated[
+            str | None,
+            Parameter(
+                help="compare against this pipeline_version hash directly (no pipeline import)",
+                group=pipeline_choice,
+            ),
+        ] = None,
+        exit_code_flag: Annotated[
+            bool,
+            Parameter(
+                name="--exit-code",
+                help="exit 1 when at least one stale episode is found (like "
                 "`git diff --exit-code`), so CI can gate on it; without this flag the "
-                "command always exits 0"
+                "command always exits 0",
             ),
-        ),
+        ] = False,
     ) -> int:
-        if pipeline is not None and pipeline_version is not None:
-            # A usage error, like argparse's mutex group before it: see the
-            # matching comment in curate_command above.
-            raise typer.BadParameter("pass at most one of --pipeline or --pipeline-version")
-        code = _command_stale(catalog, pipeline, pipeline_version, exit_code_flag)
-        result_holder.append(code)
-        return code
+        return _command_stale(catalog, pipeline, pipeline_version, exit_code_flag)
 
 
-def _register_doctor_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_doctor_command(app: CliApp) -> None:
     @app.command(
-        "doctor",
-        short_help="check a file against the canonical-episode convention",
+        name="doctor",
         help=(
             "Validate container integrity, metadata stamps, chunk-group layout, "
             "and in-band video constraints (docs/FORMAT.md, executable form). "
@@ -1381,19 +1307,17 @@ def _register_doctor_command(app: typer.Typer, result_holder: list[int]) -> None
         ),
     )
     def doctor_command(
-        files: list[str] = typer.Argument(
-            ..., help="the local paths or object-store URLs to check"
-        ),
+        files: Annotated[
+            list[str], Parameter(help="the local paths or object-store URLs to check")
+        ],
+        /,
     ) -> int:
-        code = _command_doctor(files)
-        result_holder.append(code)
-        return code
+        return _command_doctor(files)
 
 
-def _register_manifest_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_manifest_command(app: CliApp) -> None:
     @app.command(
-        "manifest",
-        short_help="print the pipeline's manifest (steps, versions, requirements) as JSON",
+        name="manifest",
         help=(
             "Import the pipeline file and print its manifest -- step names, "
             "explicit versions, gate flags, resource requirements, and version "
@@ -1403,17 +1327,15 @@ def _register_manifest_command(app: typer.Typer, result_holder: list[int]) -> No
         ),
     )
     def manifest_command(
-        pipeline: str | None = typer.Option(None, "--pipeline", help=_PIPELINE_OPTION_HELP),
+        *,
+        pipeline: Annotated[str | None, Parameter(help=_PIPELINE_OPTION_HELP)] = None,
     ) -> int:
-        code = _command_manifest(pipeline)
-        result_holder.append(code)
-        return code
+        return _command_manifest(pipeline)
 
 
-def _register_up_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_up_command(app: CliApp) -> None:
     @app.command(
-        "up",
-        short_help="render the Compose bundle and start the local Airflow runtime",
+        name="up",
         help=(
             "Render a self-contained Docker Compose bundle for the pipeline, start it "
             "detached, wait until Airflow reports healthy, and print how to reach it. "
@@ -1421,66 +1343,59 @@ def _register_up_command(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def up_command(
-        pipeline: str | None = typer.Option(None, "--pipeline", help=_PIPELINE_OPTION_HELP),
-        data_root: str = typer.Option(
-            _environment_data_root(),
-            "--data-root",
-            help=(
-                "host directory mounted at /opt/airflow/data, or a bucket URL "
+        *,
+        pipeline: Annotated[str | None, Parameter(help=_PIPELINE_OPTION_HELP)] = None,
+        data_root: Annotated[
+            str,
+            Parameter(
+                help="host directory mounted at /opt/airflow/data, or a bucket URL "
                 "(gs://, s3://, az://) the runtime talks to natively "
                 f"(default: $HFLOW_DATA_ROOT, else {PROJECT_CONFIG_FILE_NAME}'s "
                 f"data_root, else {DEFAULT_DATA_ROOT})"
             ),
-        ),
-        bundle_dir: Path | None = typer.Option(
-            None,
-            "--bundle-dir",
-            help="where to render the bundle (default: <data-root>/runtime; ./runtime for bucket URLs)",
-        ),
-        api_port: int = typer.Option(
-            DEFAULT_API_PORT,
-            "--api-port",
-            help=(
-                "host port for the Airflow API, written into a new bundle's .env as "
+        ] = _environment_data_root(),
+        bundle_dir: Annotated[
+            Path | None,
+            Parameter(
+                help="where to render the bundle (default: <data-root>/runtime; ./runtime for bucket URLs)"
+            ),
+        ] = None,
+        api_port: Annotated[
+            int,
+            Parameter(
+                help="host port for the Airflow API, written into a new bundle's .env as "
                 f"API_PORT (default: {DEFAULT_API_PORT}, range 1-65535). An existing "
                 ".env is never rewritten, so this only takes effect on a bundle that "
                 "does not have one yet"
             ),
-        ),
-        hflow_source: Path | None = typer.Option(
-            None,
-            "--hflow-source",
-            help=(
-                "development source checkout to install into the user venv "
+        ] = DEFAULT_API_PORT,
+        hflow_source: Annotated[
+            Path | None,
+            Parameter(
+                help="development source checkout to install into the user venv "
                 "(default: inferred for editable installs; otherwise the current published version)"
             ),
-        ),
-        requirements: Path | None = typer.Option(
-            None,
-            "--requirements",
-            help="user requirements file for the task venv (default: hflow only)",
-        ),
-        pass_env: list[str] = typer.Option(
-            [],
-            "--pass-env",
-            metavar="NAME",
-            help=(
-                "environment variable to forward into every runtime service without writing its "
+        ] = None,
+        requirements: Annotated[
+            Path | None,
+            Parameter(help="user requirements file for the task venv (default: hflow only)"),
+        ] = None,
+        pass_env: Annotated[
+            list[str] | None,
+            Parameter(
+                help="environment variable to forward into every runtime service without writing its "
                 "value to the bundle; repeat for multiple variables"
             ),
-        ),
+        ] = None,
     ) -> int:
-        code = _command_up(
-            pipeline, data_root, bundle_dir, api_port, hflow_source, requirements, pass_env
+        return _command_up(
+            pipeline, data_root, bundle_dir, api_port, hflow_source, requirements, pass_env or []
         )
-        result_holder.append(code)
-        return code
 
 
-def _register_deploy_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_deploy_command(app: CliApp) -> None:
     @app.command(
-        "deploy",
-        short_help="emit the DAG bundle for an existing Airflow 3 deployment",
+        name="deploy",
         help=(
             "Render the ingest DAG, the user/ files, and a DEPLOY.md with concrete "
             "placement instructions for Astronomer, MWAA, Cloud Composer, and "
@@ -1488,48 +1403,44 @@ def _register_deploy_command(app: typer.Typer, result_holder: list[int]) -> None
         ),
     )
     def deploy_command(
-        pipeline: str | None = typer.Option(None, "--pipeline", help=_PIPELINE_OPTION_HELP),
-        data_root_uri: str = typer.Option(
-            ...,
-            "--data-root-uri",
-            help="absolute filesystem path or object-store prefix where episode URIs resolve",
-        ),
-        output_dir: Path = typer.Option(
-            DEFAULT_DEPLOY_OUTPUT_DIR,
-            "--output-dir",
-            help=f"where to write the bundle (default: {DEFAULT_DEPLOY_OUTPUT_DIR})",
-        ),
-        requirements: Path | None = typer.Option(
-            None,
-            "--requirements",
-            help="user requirements file for the task venv (default: hflow only)",
-        ),
-        venv_python: str = typer.Option(
-            DEFAULT_DEPLOY_VENV_PYTHON,
-            "--venv-python",
-            help=(
-                "the user venv's python interpreter on the workers "
+        *,
+        pipeline: Annotated[str | None, Parameter(help=_PIPELINE_OPTION_HELP)] = None,
+        data_root_uri: Annotated[
+            str,
+            Parameter(
+                help="absolute filesystem path or object-store prefix where episode URIs resolve"
+            ),
+        ],
+        output_dir: Annotated[
+            Path,
+            Parameter(help=f"where to write the bundle (default: {DEFAULT_DEPLOY_OUTPUT_DIR})"),
+        ] = DEFAULT_DEPLOY_OUTPUT_DIR,
+        requirements: Annotated[
+            Path | None,
+            Parameter(help="user requirements file for the task venv (default: hflow only)"),
+        ] = None,
+        venv_python: Annotated[
+            str,
+            Parameter(
+                help="the user venv's python interpreter on the workers "
                 f"(default: {DEFAULT_DEPLOY_VENV_PYTHON})"
             ),
-        ),
-        pass_env: list[str] = typer.Option(
-            [],
-            "--pass-env",
-            metavar="NAME",
-            help="environment variable the platform must provide to every task; repeat for multiple variables",
-        ),
+        ] = DEFAULT_DEPLOY_VENV_PYTHON,
+        pass_env: Annotated[
+            list[str] | None,
+            Parameter(
+                help="environment variable the platform must provide to every task; repeat for multiple variables"
+            ),
+        ] = None,
     ) -> int:
-        code = _command_deploy(
-            pipeline, data_root_uri, output_dir, requirements, venv_python, pass_env
+        return _command_deploy(
+            pipeline, data_root_uri, output_dir, requirements, venv_python, pass_env or []
         )
-        result_holder.append(code)
-        return code
 
 
-def _register_down_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_down_command(app: CliApp) -> None:
     @app.command(
-        "down",
-        short_help="stop the Compose runtime (containers only; volumes survive)",
+        name="down",
         help=(
             "Stop the local Docker Compose runtime rendered by `hflow up`. "
             "Containers are removed while volumes survive unless `--volumes` is "
@@ -1537,29 +1448,24 @@ def _register_down_command(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def down_command(
-        bundle_dir: Path | None = typer.Option(
-            None,
-            "--bundle-dir",
-            help=(
-                "the rendered bundle to stop (default: $HFLOW_DATA_ROOT/runtime, "
+        *,
+        bundle_dir: Annotated[
+            Path | None,
+            Parameter(
+                help="the rendered bundle to stop (default: $HFLOW_DATA_ROOT/runtime, "
                 f"else {DEFAULT_DATA_ROOT}/runtime; ./runtime for bucket data roots)"
             ),
-        ),
-        volumes: bool = typer.Option(
-            False,
-            "--volumes",
-            help="also remove the metadata-DB and user-venv volumes (full reset)",
-        ),
+        ] = None,
+        volumes: Annotated[
+            bool, Parameter(help="also remove the metadata-DB and user-venv volumes (full reset)")
+        ] = False,
     ) -> int:
-        code = _command_down(bundle_dir, volumes)
-        result_holder.append(code)
-        return code
+        return _command_down(bundle_dir, volumes)
 
 
-def _register_ingest_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_ingest_command(app: CliApp) -> None:
     @app.command(
-        "ingest",
-        short_help="trigger the master ingest DAG over episode URIs (relative to the data root)",
+        name="ingest",
         help=(
             "Submit one or more episode URIs to the master ingest DAG, or process "
             "them in-process when no runtime is addressed. URIs are relative to the "
@@ -1568,67 +1474,66 @@ def _register_ingest_command(app: typer.Typer, result_holder: list[int]) -> None
         ),
     )
     def ingest_command(
-        uris: list[str] = typer.Argument(
-            ..., help="episode files, relative to the configured data root"
-        ),
-        bundle_dir: Path | None = typer.Option(None, "--bundle-dir", help=_bundle_dir_help()),
-        airflow_url: str | None = typer.Option(
-            None,
-            "--airflow-url",
-            help=(
-                "Airflow API base URL of a remote runtime, e.g. a hosted workspace "
+        uris: Annotated[
+            list[str], Parameter(help="episode files, relative to the configured data root")
+        ],
+        /,
+        *,
+        bundle_dir: Annotated[Path | None, Parameter(help=_bundle_dir_help())] = None,
+        airflow_url: Annotated[
+            str | None,
+            Parameter(
+                help="Airflow API base URL of a remote runtime, e.g. a hosted workspace "
                 "(or export HFLOW_AIRFLOW_URL); credentials come from the environment "
                 "only: HFLOW_AIRFLOW_TOKEN, or HFLOW_AIRFLOW_USERNAME and "
                 "HFLOW_AIRFLOW_PASSWORD"
             ),
-        ),
-        dag_id: str | None = typer.Option(
-            None,
-            "--dag-id",
-            help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)",
-        ),
-        profile: RunProfile = typer.Option(
-            RunProfile.full,
-            "--profile",
-            help="run profile: which stage sub-DAGs the master enables (default: full)",
-        ),
-        all_stages: bool = typer.Option(
-            False,
-            "--all-stages",
-            help=(
-                "run every stage of --profile on every episode, instead of only the "
+        ] = None,
+        dag_id: Annotated[
+            str | None,
+            Parameter(
+                help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)"
+            ),
+        ] = None,
+        profile: Annotated[
+            RunProfile,
+            Parameter(help="run profile: which stage sub-DAGs the master enables (default: full)"),
+        ] = RunProfile.full,
+        all_stages: Annotated[
+            bool,
+            Parameter(
+                help="run every stage of --profile on every episode, instead of only the "
                 "stages whose steps the catalog does not already record at their "
                 "current versions. Use it when an artifact was deleted out from "
                 "under a recorded step -- that is the one thing the catalog cannot "
                 "see. Applies only when the episodes are processed in this process"
             ),
-        ),
-        step_names: list[str] | None = typer.Option(
-            None,
-            "--step",
-            metavar="NAME",
-            help="run only this registered check, enrichment, or media step; repeat to select more than one",
-        ),
-        online: bool = typer.Option(
-            False,
-            "--online",
-            help=(
-                "latency-first online lane: process the URIs as one immediate batch "
+        ] = False,
+        step_names: Annotated[
+            list[str] | None,
+            Parameter(
+                name="--step",
+                help="run only this registered check, enrichment, or media step; repeat to select more than one",
+            ),
+        ] = None,
+        online: Annotated[
+            bool,
+            Parameter(
+                help="latency-first online lane: process the URIs as one immediate batch "
                 "(no bin-packing, no stagger) -- for per-episode runs as data lands"
             ),
-        ),
-        pipeline: str | None = typer.Option(
-            None,
-            "--pipeline",
-            help=(
-                "pipeline to run when no runtime is addressed and the episodes are "
+        ] = False,
+        pipeline: Annotated[
+            str | None,
+            Parameter(
+                help="pipeline to run when no runtime is addressed and the episodes are "
                 "processed in this process; ignored when a bundle or --airflow-url "
                 f"is addressed, since the runtime holds its own copy. Defaults to "
                 f"{PROJECT_CONFIG_FILE_NAME}'s `pipeline`, else ./{DEFAULT_PIPELINE_FILE_NAME}"
             ),
-        ),
+        ] = None,
     ) -> int:
-        code = _command_ingest(
+        return _command_ingest(
             uris,
             bundle_dir,
             airflow_url,
@@ -1639,14 +1544,11 @@ def _register_ingest_command(app: typer.Typer, result_holder: list[int]) -> None
             online,
             pipeline,
         )
-        result_holder.append(code)
-        return code
 
 
-def _register_status_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_status_command(app: CliApp) -> None:
     @app.command(
-        "status",
-        short_help="runtime health summary with plain-language diagnostics",
+        name="status",
         help=(
             "Inspect the health of the local or remote Airflow runtime addressed by "
             "the bundle and endpoint options. Prints a plain-language health summary "
@@ -1654,37 +1556,30 @@ def _register_status_command(app: typer.Typer, result_holder: list[int]) -> None
         ),
     )
     def status_command(
-        bundle_dir: Path | None = typer.Option(None, "--bundle-dir", help=_bundle_dir_help()),
-        airflow_url: str | None = typer.Option(
-            None,
-            "--airflow-url",
-            help=(
-                "Airflow API base URL of a remote runtime, e.g. a hosted workspace "
+        *,
+        bundle_dir: Annotated[Path | None, Parameter(help=_bundle_dir_help())] = None,
+        airflow_url: Annotated[
+            str | None,
+            Parameter(
+                help="Airflow API base URL of a remote runtime, e.g. a hosted workspace "
                 "(or export HFLOW_AIRFLOW_URL); credentials come from the environment "
                 "only: HFLOW_AIRFLOW_TOKEN, or HFLOW_AIRFLOW_USERNAME and "
                 "HFLOW_AIRFLOW_PASSWORD"
             ),
-        ),
-        dag_id: str | None = typer.Option(
-            None,
-            "--dag-id",
-            help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)",
-        ),
+        ] = None,
+        dag_id: Annotated[
+            str | None,
+            Parameter(
+                help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)"
+            ),
+        ] = None,
     ) -> int:
-        code = _command_status(bundle_dir, airflow_url, dag_id)
-        result_holder.append(code)
-        return code
+        return _command_status(bundle_dir, airflow_url, dag_id)
 
 
-def _register_serve_command(app: typer.Typer, result_holder: list[int]) -> None:
+def _register_serve_command(app: CliApp) -> None:
     @app.command(
-        "serve",
-        short_help=(
-            "serve this workspace over HTTP: a REST API over the catalog, and any "
-            "UI assets installed (requires the hflow-server package). Distinct from "
-            "`up`, which starts the runtime that PROCESSES episodes -- this only "
-            "reads the data root, and can trigger a run on a runtime that exists."
-        ),
+        name="serve",
         help=(
             "Serve this workspace over HTTP with REST endpoints over the catalog, "
             "episodes, artifacts, and optional UI assets. The server reads the data "
@@ -1693,131 +1588,91 @@ def _register_serve_command(app: typer.Typer, result_holder: list[int]) -> None:
         ),
     )
     def serve_command(
-        data_root: str = typer.Option(
-            _environment_data_root(),
-            "--data-root",
-            help=f"workspace data root to browse (default: $HFLOW_DATA_ROOT, else {DEFAULT_DATA_ROOT})",
-        ),
-        host: str = typer.Option(
-            "127.0.0.1",
-            "--host",
-            help="bind address (default 127.0.0.1; widening past loopback exposes your corpus)",
-        ),
-        port: int = typer.Option(
-            DEFAULT_SERVER_PORT,
-            "--port",
-            help=f"port to serve on (default {DEFAULT_SERVER_PORT}; auto-retries upward when taken)",
-        ),
-        no_browser: bool = typer.Option(
-            False, "--no-browser", help="do not open a browser after starting (headless use)"
-        ),
-        read_only: bool = typer.Option(
-            False,
-            "--read-only",
-            help="refuse manifest pinning, saved-query edits, and run triggering",
-        ),
-        pipeline: str | None = typer.Option(
-            None,
-            "--pipeline",
-            help=(
-                "pipeline file for the Pipeline page, optionally with the App variable "
+        *,
+        data_root: Annotated[
+            str,
+            Parameter(
+                help=f"workspace data root to browse (default: $HFLOW_DATA_ROOT, else {DEFAULT_DATA_ROOT})"
+            ),
+        ] = _environment_data_root(),
+        host: Annotated[
+            str,
+            Parameter(
+                help="bind address (default 127.0.0.1; widening past loopback exposes your corpus)"
+            ),
+        ] = "127.0.0.1",
+        port: Annotated[
+            int,
+            Parameter(
+                help=f"port to serve on (default {DEFAULT_SERVER_PORT}; auto-retries upward when taken)"
+            ),
+        ] = DEFAULT_SERVER_PORT,
+        no_browser: Annotated[
+            bool,
+            Parameter(negative=False, help="do not open a browser after starting (headless use)"),
+        ] = False,
+        read_only: Annotated[
+            bool, Parameter(help="refuse manifest pinning, saved-query edits, and run triggering")
+        ] = False,
+        pipeline: Annotated[
+            str | None,
+            Parameter(
+                help="pipeline file for the Pipeline page, optionally with the App variable "
                 "name: path/to/pipeline.py[:app]; importing EXECUTES the file, exactly "
                 "like `hflow manifest`"
             ),
-        ),
+        ] = None,
     ) -> int:
-        code = _command_serve(data_root, host, port, no_browser, read_only, pipeline)
-        result_holder.append(code)
-        return code
+        return _command_serve(data_root, host, port, no_browser, read_only, pipeline)
 
 
-def _build_app(result_holder: list[int]) -> typer.Typer:
-    app = typer.Typer(
+def _build_app() -> CliApp:
+    app = CliApp(
         name="hflow",
         help="Open-source robotics data pipeline.",
-        no_args_is_help=False,
-        add_completion=False,
-        context_settings={"help_option_names": ["-h", "--help"]},
+        version=f"hflow {__version__}",
+        result_action="return_value",
     )
 
-    def _version_callback(value: bool) -> None:
-        if value:
-            typer.echo(f"hflow {__version__}")
-            raise typer.Exit()
-
-    @app.callback()
-    def _root(
-        verbose: bool = typer.Option(False, "-v", "--verbose", help="Enable verbose logging"),
-        version: bool = typer.Option(
-            False,
-            "--version",
-            callback=_version_callback,
-            is_eager=True,
-            help="Show the hflow version and exit",
-        ),
-    ) -> None:
+    @app.meta.default
+    def root(
+        *tokens: Annotated[str, Parameter(allow_leading_hyphen=True, show=False)],
+        verbose: Annotated[bool, Parameter(alias="-v", help="Enable verbose logging")] = False,
+    ) -> int | None:
         logging.basicConfig(
             level=logging.INFO if verbose else logging.WARNING,
             format="%(levelname)s %(name)s: %(message)s",
             stream=sys.stderr,
         )
+        return app(tokens)
 
-    _register_curate_command(app, result_holder)
-    _register_catalog_group(app, result_holder)
-    _register_dataset_group(app, result_holder)
-    _register_import_group(app, result_holder)
-    _register_export_group(app, result_holder)
-    _register_verify_group(app, result_holder)
-    _register_stale_command(app, result_holder)
-    _register_doctor_command(app, result_holder)
-    _register_manifest_command(app, result_holder)
-    register_package_group(app, result_holder)
-    _register_up_command(app, result_holder)
-    _register_deploy_command(app, result_holder)
-    _register_down_command(app, result_holder)
-    _register_ingest_command(app, result_holder)
-    _register_status_command(app, result_holder)
-    _register_serve_command(app, result_holder)
+    _register_curate_command(app)
+    _register_catalog_group(app)
+    _register_dataset_group(app)
+    _register_import_group(app)
+    _register_export_group(app)
+    _register_verify_group(app)
+    _register_stale_command(app)
+    _register_doctor_command(app)
+    _register_manifest_command(app)
+    register_package_group(app)
+    _register_up_command(app)
+    _register_deploy_command(app)
+    _register_down_command(app)
+    _register_ingest_command(app)
+    _register_status_command(app)
+    _register_serve_command(app)
     return app
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        result_holder: list[int] = []
-        app = _build_app(result_holder)
+        app = _build_app()
     except ValueError as error:
-        # Building the app resolves defaults, which reads hflow.toml. A
-        # file that exists and cannot be understood is refused rather than
-        # skipped -- falling back to ./data because of a typo would write a
-        # corpus into a directory nobody chose -- but it is the user's own
-        # just-edited file, so it earns a message and exit 2, not a traceback.
+        # Invalid workspace configuration must never fall back to a different data root.
         print(f"hflow: {error}", file=sys.stderr)
         return 2
-    click_command = typer.main.get_command(app)
-    try:
-        # standalone_mode=False so a leaf command's plain `return code`
-        # surfaces here as a normal return value (see result_holder below),
-        # instead of Click unconditionally exiting 0 on any clean invoke().
-        return_value = click_command.main(args=argv, prog_name="hflow", standalone_mode=False)
-    except typer.TyperException as error:
-        # Every usage error Typer/Click raises (bad choice, missing required
-        # argument, unknown subcommand, a bare group with no subcommand)
-        # subclasses this. `standalone_mode=False` re-raises it without
-        # printing, so the message is shown here before converting to the
-        # SystemExit argparse used to raise for the same situations.
-        # `.show()` lives on the concrete (vendored) exception classes, not on
-        # the public `TyperException` base this except clause is typed to.
-        cast(Any, error).show()
-        raise SystemExit(error.exit_code) from None
-    except typer.Abort:
-        raise SystemExit(1) from None
-    if result_holder:
-        # A leaf command actually ran: report its exit code as a plain
-        # return, exactly like the argparse-based `main()` always did.
-        return result_holder[-1]
-    # No command body ran, so this was --help, --version, or another eager
-    # exit -- argparse raised SystemExit for these too.
-    raise SystemExit(return_value)
+    return app.meta(argv) or 0
 
 
 if __name__ == "__main__":

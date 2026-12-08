@@ -16,7 +16,7 @@ from hflow.testing import SyntheticEpisodeSpec
 @pytest.mark.parametrize(
     ("command", "expected_description"),
     [
-        ("down", "Stop the local Docker Compose runtime rendered by `hflow up`"),
+        ("down", "Stop the local Docker Compose runtime rendered by hflow up"),
         ("ingest", "Submit one or more episode URIs to the master ingest DAG"),
         ("status", "Inspect the health of the local or remote Airflow runtime"),
         ("catalog", "Group commands for inspecting and exploring the append-only"),
@@ -29,18 +29,13 @@ from hflow.testing import SyntheticEpisodeSpec
 def test_command_help_has_a_description(
     command: str, expected_description: str, capsys: CaptureFixture
 ) -> None:
-    with pytest.raises(SystemExit) as exception:
-        main([command, "--help"])
-
-    assert exception.value.code == 0
-    assert expected_description in capsys.readouterr().out
+    assert main([command, "--help"]) == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert expected_description in help_text
 
 
 def test_cli_version(capsys: CaptureFixture) -> None:
-    with pytest.raises(SystemExit) as exception:
-        main(["--version"])
-
-    assert exception.value.code == 0
+    assert main(["--version"]) == 0
     assert f"hflow {__version__}" in capsys.readouterr().out
 
 
@@ -73,10 +68,7 @@ def test_cli_defaults_follow_the_environment_data_root(
     silently address a hardcoded ./data beside the workspace the App uses.
 
     Each command's own default is re-resolved fresh on every ``main()`` call
-    (the Typer app is rebuilt from scratch each time, exactly like the old
-    argparse parser was), so this drives real invocations end to end and
-    intercepts the library call each command ultimately reaches, rather than
-    inspecting a parsed Namespace.
+    so this checks the data root each command actually uses.
     """
     from hflow.catalog_ui import CatalogUiSettings
 

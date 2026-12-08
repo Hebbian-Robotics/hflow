@@ -504,7 +504,7 @@ def test_cli_routes_lerobot_import_refusals_without_a_traceback(
 
 
 @_requires_system_ffmpeg
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_converter_output_remuxes_without_tail_loss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -652,7 +652,7 @@ def _episode_video_access_units(mcap: Path, camera_key: str) -> "list[bytes]":
 
 
 @_requires_system_ffmpeg
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -715,7 +715,7 @@ def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
 
 
 @_requires_system_ffmpeg
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_converter_slices_exactly_the_declared_frame_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -856,7 +856,7 @@ def test_converter_slices_exactly_the_declared_frame_count(
 
 
 @_requires_system_ffmpeg
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("video_file_suffix", [".mkv", ".mp4"])
 @pytest.mark.parametrize("windowed", [False, True])
 def test_import_refuses_a_non_mp4_camera_file_without_publishing(
@@ -2459,7 +2459,7 @@ def test_source_download_refuses_symlink_outside_its_cache(tmp_path: Path) -> No
 
 
 @_requires_system_ffmpeg
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_transcode_mp4_to_h264_preserves_aud_and_annex_b_structure(tmp_path: Path) -> None:
     from hflow.ffmpeg import ffmpeg_path
     from hflow.video import split_annex_b_stream

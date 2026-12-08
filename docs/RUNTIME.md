@@ -69,11 +69,12 @@ finished, so it reads the catalog state the in-process plan would read. A stage
 left with nothing outstanding skips rather than reporting a hollow success.
 
 Use repeatable `--step` flags for a targeted check or enrichment pass. The
-same selection works in-process and through a rendered Airflow bundle:
+same selection works in-process and through a rendered Airflow bundle. Keep
+episode URIs together, with flags before or after the list:
 
 ```bash
-hflow ingest --profile metadata_backfill \
-  --step camera_integrity --step hand_activity episodes-in/*.mcap
+hflow ingest episodes-in/*.mcap --profile metadata-backfill \
+  --step camera_integrity --step hand_activity
 ```
 
 The profile must enable every selected step's owning stage. In-process, a name
@@ -204,7 +205,7 @@ the data root itself at it.
 Three flags select what runs and how:
 
 - **`--profile`** picks the run profile: which stage sub-DAGs the master
-  enables. `full` (default) runs everything; `metadata_backfill` re-runs only
+  enables. `full` (default) runs everything; `metadata-backfill` re-runs only
   checks + catalog registration; `relabel` re-runs only enrichments (the
   canonical files are never rewritten). Same graph, different toggles. Note
   the catalog stays idempotent per episode content and step versions: a

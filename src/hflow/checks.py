@@ -260,7 +260,6 @@ def _timestamp_regularity_value(
       ``/`` divides the name, the rest is the camera~reference pair.
     """
     if key.startswith("sync/"):
-        # ``sync/<cam>~<ref>/<start|end>_offset_s``
         cam_ref, _, name = key[len("sync/") :].rpartition("/")
         if name not in {"start_offset_s", "end_offset_s"}:
             raise ValueError(f"timestamp_regularity has no branch for the key {key!r}")
@@ -1124,7 +1123,6 @@ def _measure_action_rate(episode: Episode, *, topics: Sequence[str]) -> CheckRes
             continue
         start_candidates_ns.append(int(stamps_ns[0]))
         end_candidates_ns.append(int(stamps_ns[-1]))
-        # n timestamps on a stream define n - 1 intervals
         interval_count = len(stamps_ns) - 1
         interval_count_total += interval_count
         topic_span_s = float((stamps_ns[-1] - stamps_ns[0]) / 1e9)
@@ -1535,7 +1533,6 @@ def _measure_trajectory_segments(
     }
     intervals: list[Interval] = []
 
-    # Strict `<`: a speed exactly at the epsilon is moving, not motionless.
     motionless_mask = np.isfinite(profile.speeds) & (profile.speeds < motionless_speed_epsilon)
     motionless_intervals = _mask_run_intervals(
         profile.stamps_ns,
@@ -1564,9 +1561,7 @@ def _measure_trajectory_segments(
         measurements[f"{topic}/trajectory_change_threshold"] = threshold
         measurements[f"{topic}/curvature_robust_sigma"] = robust_sigma
 
-        # Strict `>`: a sample exactly at the threshold is not a change. A
-        # curvature sample spans three stamps, so a run ending at sample e ends
-        # at stamps[e + 2] -- using e + 1 would shrink every reported segment.
+        # Each curvature sample spans three stamps, so the interval ends at stamps[e + 2].
         change_mask = np.isfinite(profile.curvatures) & (profile.curvatures > threshold)
         change_intervals = _curvature_run_intervals(
             profile.stamps_ns, change_mask, f"trajectory_change:{topic}"
@@ -1744,7 +1739,6 @@ def _measure_camera_signal_quality(
                 # silent.
                 f"{topic}/frame_difference_mean": frame_statistics.frame_difference_mean,
                 f"{topic}/frame_difference_max": frame_statistics.frame_difference_maximum,
-                # Impulse noise and dropout streaks.
                 f"{topic}/temporal_outlier_mean": frame_statistics.temporal_outlier_mean,
                 f"{topic}/temporal_outlier_max": frame_statistics.temporal_outlier_maximum,
                 f"{topic}/out_of_legal_range_mean": frame_statistics.out_of_legal_range_mean,

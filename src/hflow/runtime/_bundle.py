@@ -556,7 +556,6 @@ def warn_if_pipeline_data_root_differs(
             )
 
 
-# The stage sub-DAG display names shown in the Airflow UI.
 STAGE_TITLES: dict[Stage, str] = {
     Stage.SYNC: "Transform & sync",
     Stage.META: "Metadata",
@@ -1137,8 +1136,6 @@ def render_bundle(config: RuntimeConfig, bundle_dir: Path | str) -> BundlePaths:
         with os.fdopen(env_descriptor, "w") as env_stream:
             env_stream.write(_format_env_file(_generate_env_values(config)))
 
-    # Report what is actually in effect: the .env on disk wins over config
-    # (a re-render with a changed port does not change a preserved .env).
     effective_env = _parse_env_file(env_file)
     effective_api_port = effective_env.get("API_PORT", str(config.api_port))
     return BundlePaths(

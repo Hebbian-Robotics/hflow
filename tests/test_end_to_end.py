@@ -420,7 +420,7 @@ def test_builtin_checks_found_the_injected_defects(
     assert 5.0 < black_pct < 25.0
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_canonical_episode_accessors(
     report_and_app: tuple[hflow.TestReport, hflow.App],
     monkeypatch: pytest.MonkeyPatch,
@@ -466,7 +466,7 @@ def test_canonical_episode_accessors(
         assert episode.frames("overhead_cam", fps=2.0) == frames
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("preload_channel", [False, True])
 def test_canonical_episode_extracts_exact_source_frame_indices(
     report_and_app: tuple[hflow.TestReport, hflow.App],
@@ -526,7 +526,7 @@ def test_canonical_episode_extracts_exact_source_frame_indices(
         )
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_frames_at_indices_pairs_pictures_by_time_when_a_keyframe_is_missing(
     tmp_path: Path,
 ) -> None:
@@ -579,7 +579,7 @@ def test_frames_at_indices_pairs_pictures_by_time_when_a_keyframe_is_missing(
         assert [_read_frame_number(frame.path) for frame in recovered] == [40]
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_frames_at_indices_re_extracts_a_cache_written_by_the_counter_selection(
     tmp_path: Path,
 ) -> None:

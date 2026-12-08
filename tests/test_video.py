@@ -23,7 +23,7 @@ from hflow.video import (
     write_access_units_to_mp4,
 )
 
-pytestmark = pytest.mark.requires_system_ffmpeg
+pytestmark = pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 
 FRAME_COUNT = 48
 FPS = 12.0

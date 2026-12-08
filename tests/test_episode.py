@@ -115,7 +115,7 @@ def _number_in_rgb_frame(frame: Any) -> int:
     )
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize(
     ("fps", "start_s", "end_s"),
     [
@@ -146,7 +146,7 @@ def test_frames_label_the_pixels_that_were_sampled(
         assert abs(shown - named) <= 1, (fps, start_s, end_s, frame.path.name, named, shown)
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_short_frame_request_bounds_decoded_trace(
     numbered_h264_episodes: dict[int | None, Path],
     tmp_path: Path,
@@ -170,7 +170,7 @@ def test_short_frame_request_bounds_decoded_trace(
     assert decoded_source_indices == set(range(15))
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("fps", [30.0, 10.0, 3.0, 1.0])
 def test_frames_omit_undecoded_ticks_without_shifting_later_samples(
     numbered_h264_episodes: dict[int | None, Path], tmp_path: Path, fps: float
@@ -191,7 +191,7 @@ def test_frames_omit_undecoded_ticks_without_shifting_later_samples(
         assert abs(_number_in_frame(frame.path) - _source_frame_number(frame.log_time_ns)) <= 1
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_rgb_frames_omit_repeats_and_keep_sample_positions_after_lost_keyframe(
     numbered_h264_episodes: dict[int | None, Path], tmp_path: Path
 ) -> None:
@@ -225,7 +225,7 @@ def test_rgb_frames_omit_repeats_and_keep_sample_positions_after_lost_keyframe(
         ), sample
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_frames_reextract_old_cache_and_reuse_new_cache(
     numbered_h264_episodes: dict[int | None, Path],
     tmp_path: Path,
@@ -262,7 +262,7 @@ def test_frames_reextract_old_cache_and_reuse_new_cache(
         assert episode.frames(_NUMBERED_VIDEO_TOPIC, fps=1.0) == first
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_missing_decoded_frame_trace_does_not_publish_frame_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -293,7 +293,7 @@ def test_missing_decoded_frame_trace_does_not_publish_frame_cache(
         assert all(frame.path.is_file() for frame in frames)
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("source_fps", [29.87, 29.97])
 def test_frames_preserve_sample_ticks_with_fractional_source_rates(
     tmp_path: Path, source_fps: float

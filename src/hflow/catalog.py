@@ -699,7 +699,7 @@ def _insert_dependent_rows(
                 row.check_name,
                 row.check_version,
                 row.critical,
-                row.status.value,  # stored as its string value (DB boundary)
+                row.status.value,
                 row.duration_s,
                 row.error,
                 recorded_at,

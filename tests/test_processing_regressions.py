@@ -215,7 +215,7 @@ def _declare_an_empty_camera(source: Path, output: Path, *, empty_topic: str) ->
     return output
 
 
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_an_empty_camera_does_not_break_the_checks_and_media_of_populated_ones(
     tmp_path: Path,
 ) -> None:

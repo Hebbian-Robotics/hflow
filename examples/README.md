@@ -64,108 +64,43 @@ Code: [`quickstart.py`](./quickstart.py)
 
 ## Embedded video worker
 
-**Use it for:** importing local video excerpts and returning check measurements
-from a container or batch worker without a scheduler or persistent catalog.
+Import local video clips and return input-ordered camera measurements as JSON
+from a worker that cleans up its temporary workspace.
 
-**Prerequisites:** the root development environment, FFmpeg, and local videos
-at least five seconds long. HFlow may download its managed FFmpeg build; no
-model service or API key is used.
-
-```bash
-uv run python examples/embedded_worker.py recording-a.mp4 recording-b.mp4 \
-    --duration-s 5 --max-workers 2
-```
-
-The example prints input-ordered camera measurements as JSON. It reads the
-source videos without modifying them, uses a temporary local workspace for
-imports and canonical episodes, and removes that workspace before returning.
-
-Guide: [Run HFlow inside a worker](../docs/how-to/run-embedded-workers.md)
-
-Code: [`embedded_worker.py`](./embedded_worker.py)
+[Run HFlow inside a worker](../docs/how-to/run-embedded-workers.md) ·
+[Source](./embedded_worker.py)
 
 ## Original source frame sampling
 
-**Use it for:** covering a local video with complete windows and extracting
-bounded previews with actual source timestamps.
+Extract bounded JPEG previews and JSON window records with source timestamps
+and explicit keyframe fallback.
 
-**Prerequisites:** the root uv environment, a local video, and FFmpeg/ffprobe.
-HFlow may download its managed binaries; no model service or credentials are used.
-
-```bash
-uv run python examples/sample_source_video.py recording.mp4 \
-    --output data/source-frames --mode keyframes_first
-```
-
-The example writes JPEGs into a new output directory and prints JSON for each
-window. It preserves the source and reports keyframe fallback explicitly.
-
-Guide: [Sample original video frames](../docs/how-to/sample-source-video.md)
-
-Code: [`sample_source_video.py`](./sample_source_video.py)
+[Sample original video frames](../docs/how-to/sample-source-video.md) ·
+[Source](./sample_source_video.py)
 
 ## Model scoring for source windows
 
-**Use it for:** asking a vision model about every window of a long recording
-while the following windows are sampled in the background.
+Send sampled frames to an OpenAI-compatible vision endpoint and get one JSON
+record per window. The example deletes each window's JPEGs after scoring.
 
-**Prerequisites:** the root uv environment, a local video, FFmpeg/ffprobe, and an
-OpenAI-compatible chat completions endpoint that accepts images, such as a local
-vLLM server. Set `OPENAI_API_KEY` only if the endpoint requires a key.
-
-```bash
-uv run python examples/score_source_windows.py recording.mp4 \
-    --endpoint http://localhost:8000/v1 --model Qwen/Qwen2.5-VL-7B-Instruct \
-    --question "Are human hands visible? Answer yes or no." --lookahead 2
-```
-
-The example prints one JSON record per window, in order, with frame timestamps
-and the model's answer. It sends sampled frames to the endpoint, reads the source
-without modifying it, and deletes each window's JPEGs after scoring.
-
-Guide: [Score source windows with a model](../docs/how-to/score-source-windows-with-a-model.md)
-
-Code: [`score_source_windows.py`](./score_source_windows.py)
+[Score source windows with a model](../docs/how-to/score-source-windows-with-a-model.md) ·
+[Source](./score_source_windows.py)
 
 ## Continuous camera motion
 
-**Use it for:** streaming per-frame-pair motion and optional continuous shake
-measurements, including explicit tracking failures and unavailable filter context.
+Stream frame-pair motion and optional shake measurements as JSON Lines with
+bounded decoder and filter state.
 
-**Prerequisites:** the root development environment (including OpenCV), a local
-fixed-frame-rate video, and its actual frame rate. HFlow may download its managed
-FFmpeg build. No model service or credentials are used.
-
-```bash
-uv run python examples/camera_motion.py recording.mp4 --fps 30 --shake
-```
-
-The example prints JSON Lines while decoding and measuring. It reads the video
-without modifying it and retains bounded decoder/filter state. Omit `--shake`
-for raw translation, rotation, scale, and fit evidence without filter lookahead.
-
-Guide: [Stream camera motion](../docs/how-to/stream-camera-motion.md)
-
-Code: [`camera_motion.py`](./camera_motion.py)
+[Stream camera motion](../docs/how-to/stream-camera-motion.md) ·
+[Source](./camera_motion.py)
 
 ## Weighted measurement distributions
 
-**Use it for:** comparing measurement spread with an explicit observation
-weight, histogram, and percentiles rather than a pass/fail cutoff.
+Summarize weighted measurements with histograms and percentiles. The example
+prints a weighted mean of 18, median of 10, and 95th percentile of 90 as JSON.
 
-**Prerequisites:** the normal root development environment; no recordings,
-FFmpeg, network service, or API key.
-
-```bash
-uv run python examples/measurement_distribution.py
-```
-
-The example prints a weighted mean of 18, median of 10, and 95th percentile of
-90 as JSON. It makes no external calls and writes no files.
-
-Guide: [Summarize weighted measurements](../docs/how-to/summarize-measurements.md)
-
-Code: [`measurement_distribution.py`](./measurement_distribution.py)
+[Summarize weighted measurements](../docs/how-to/summarize-measurements.md) ·
+[Source](./measurement_distribution.py)
 
 ## Recommended real-episode evaluation
 
@@ -227,136 +162,23 @@ Code: [`openai_vision/pipeline.py`](./openai_vision/pipeline.py)
 
 ## Build AI single-frame vision checks
 
-**Use it for:** applying Build AI's single-frame hand-count and
-active-manipulation methodology as HFlow checks, then replaying their
-Egocentric-10K or Egocentric-100K inputs to compare models and prompts.
+Measure hand count and active manipulation on an episode or replay published
+Build AI inputs to compare models and prompts. A configured model provider may
+charge for the two check calls per frame.
 
-**Prerequisites:** network access, the `hf` CLI for the sample recording, and an
-OpenAI-compatible vision endpoint (or access to HFlow's hosted API; contact us).
-The pinned evaluation replay additionally needs sufficient disk for the
-selected Parquet files. Each frame makes two external check calls; a configured
-model provider may charge for them.
-
-```bash
-mkdir -p data/build-ai-evaluation
-downloaded_sample_mcap_path="$(
-    hf download LightwheelAI/EgoDemo \
-        'EgoStand/mcap/Thimble Removal/a8d29fea-3cf9-47f7-ad4b-4b1d0ecb7a71.mcap' \
-        --repo-type dataset \
-        --quiet
-)"
-cp "$downloaded_sample_mcap_path" data/build-ai-evaluation/sample.mcap
-
-export OPENAI_BASE_URL="http://localhost:8000/v1"
-export OPENAI_MODEL="Qwen/Qwen3-VL-8B-Instruct"
-
-uv run --project examples/build_ai_evaluation \
-    python -m examples.build_ai_evaluation.pipeline \
-    data/build-ai-evaluation/sample.mcap
-```
-
-The HFlow pipeline evaluates the existing episode's first frame through two
-`@app.check` steps and records the raw answers, parsed predictions, execution
-identity, and any available model usage as `hflow.CheckResult`
-measurements. An episode path is required because generated test-pattern
-footage cannot meaningfully demonstrate either judgment.
-
-To use HFlow's hosted checks instead (contact us to get access to the hosted
-API):
-
-```bash
-export BUILD_AI_EXECUTION="hflow-hosted"
-export BUILD_AI_HOSTED_BASE_URL="$HFLOW_HOSTED_BASE_URL"
-
-uv run --project examples/build_ai_evaluation \
-    python -m examples.build_ai_evaluation.pipeline \
-    data/build-ai-evaluation/sample.mcap
-```
-
-The companion adapter streams the published Parquet images into Inspect AI
-without transcoding them, using the same prompts, schemas, and parsers:
-
-```bash
-uv run --project examples/build_ai_evaluation \
-    python examples/build_ai_evaluation/evaluate.py run \
-    --dataset 10k --source build --limit 1 --download \
-    --api-key-env OPENROUTER_API_KEY
-```
-
-Inspect writes structured per-sample logs under
-`data/build-ai-evaluation/runs/`; the adapter prints hand-visibility and
-active-manipulation prevalence plus agreement with Build AI's published Gemini
-labels and writes a compact comparison summary.
-
-Guide, exact reproduction commands, and output contract:
-[Compare vision models on the Build AI evaluations](../docs/how-to/run-build-ai-evaluation.md)
-
-- HFlow pipeline: [`build_ai_evaluation/pipeline.py`](./build_ai_evaluation/pipeline.py)
-- Reproduction adapter: [`build_ai_evaluation/evaluate.py`](./build_ai_evaluation/evaluate.py)
+[Compare vision models on the Build AI evaluations](../docs/how-to/run-build-ai-evaluation.md) ·
+[Pipeline](./build_ai_evaluation/pipeline.py) ·
+[Evaluation adapter](./build_ai_evaluation/evaluate.py)
 
 ## EgoSuite projected-hand evaluation
 
-**Use it for:** comparing image-only VLM hand counts with labels derived from
-Lightwheel EgoSuite's synchronized 3D hand joints and head-camera calibration.
+Compare image-only model hand counts with reference labels projected from
+synchronized 3D joints and head-camera calibration. The guide covers dataset
+access, model calls, and how to interpret agreement.
 
-**Prerequisites:** accepted access to `LightwheelAI/EgoDemo`, the `hf` CLI,
-ffmpeg, and an OpenAI-compatible vision endpoint. Dataset downloads consume
-local disk, and model calls send selected images to the configured endpoint and
-may incur charges.
-
-Apply the methodology to one annotated episode as an HFlow check:
-
-```bash
-export OPENAI_BASE_URL="https://openrouter.ai/api/v1"
-export OPENAI_MODEL="google/gemma-4-26b-a4b-it"
-export EGOSUITE_API_KEY_ENV="OPENROUTER_API_KEY"
-uv run --project examples/egosuite_evaluation \
-    python -m examples.egosuite_evaluation.pipeline path/to/annotated-episode.mcap
-```
-
-The pipeline records reference and predicted class counts, output validity,
-agreement, token usage, and timestamped disagreement intervals as one HFlow
-check result. It defaults to ten one-per-second frames per episode; all
-sampling and endpoint settings are configurable through `EGOSUITE_*`
-environment variables. Set `EGOSUITE_LABEL_MANIFEST` to a label report written
-by `evaluate.py labels` when multiple HFlow episode runs must use one exact,
-predeclared dataset slice; the manifest digest becomes part of the check
-version.
-
-The companion Inspect adapter is for dataset-level model comparisons. First
-calculate labels without calling a model:
-
-```bash
-uv run --project examples/egosuite_evaluation \
-    python examples/egosuite_evaluation/evaluate.py labels \
-    data/egosuite-evaluation/datasets/EgoDemo \
-    --episode-count 100 --frame-stride 30 --samples-per-episode 10
-```
-
-Then run the same selected frames through a VLM:
-
-```bash
-uv run --project examples/egosuite_evaluation \
-    python examples/egosuite_evaluation/evaluate.py run \
-    data/egosuite-evaluation/datasets/EgoDemo \
-    --episode-count 100 --frame-stride 30 --samples-per-episode 10 \
-    --api-key-env OPENROUTER_API_KEY
-```
-
-For every selected frame, the example inverts the labeled camera pose,
-projects both sets of 21 world-space hand joints through the camera intrinsic
-matrix, and counts a hand when at least one joint lands inside the image. The
-VLM receives only the extracted JPEG. Inspect AI writes its structured logs
-and dataset-weighted, per-class, macro-agreement, and confusion summaries under
-`data/egosuite-evaluation/runs/`. A separately declared
-`--samples-per-hand-count` slice can diagnose rare classes without presenting
-constructed class proportions as the dataset's natural distribution.
-
-Guide, download command, label contract, and interpretation:
-[Evaluate VLM hand counts against EgoSuite joint labels](../docs/how-to/run-egosuite-hand-evaluation.md)
-
-- HFlow pipeline: [`egosuite_evaluation/pipeline.py`](./egosuite_evaluation/pipeline.py)
-- Evaluation adapter: [`egosuite_evaluation/evaluate.py`](./egosuite_evaluation/evaluate.py)
+[Evaluate VLM hand counts against EgoSuite joint labels](../docs/how-to/run-egosuite-hand-evaluation.md) ·
+[Pipeline](./egosuite_evaluation/pipeline.py) ·
+[Evaluation adapter](./egosuite_evaluation/evaluate.py)
 
 ## Egocentric factory corpus
 

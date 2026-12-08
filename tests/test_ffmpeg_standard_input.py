@@ -14,6 +14,8 @@ from hflow.episode import Episode
 from hflow.ffmpeg import contact_sheet
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
+pytestmark = pytest.mark.usefixtures("ffmpeg_with_fps_mode")
+
 _STANDARD_INPUT_DESCRIPTOR = 0
 _CAMERA_TOPIC = "/wrist_cam/compressed"
 _SPEC = SyntheticEpisodeSpec(
@@ -48,7 +50,6 @@ def consumed_quit_command_count(tmp_path: Path) -> Iterator[Callable[[], int]]:
         os.close(quit_commands)
 
 
-@pytest.mark.requires_system_ffmpeg
 def test_frame_extraction_is_complete_and_leaves_standard_input_unread(
     canonical_episode: Path, tmp_path: Path, consumed_quit_command_count: Callable[[], int]
 ) -> None:
@@ -66,7 +67,6 @@ def test_frame_extraction_is_complete_and_leaves_standard_input_unread(
     assert consumed_quit_command_count() == 0
 
 
-@pytest.mark.requires_system_ffmpeg
 def test_frame_statistics_cover_the_whole_video_and_leave_standard_input_unread(
     canonical_episode: Path, tmp_path: Path, consumed_quit_command_count: Callable[[], int]
 ) -> None:
@@ -79,7 +79,6 @@ def test_frame_statistics_cover_the_whole_video_and_leave_standard_input_unread(
     assert consumed_quit_command_count() == 0
 
 
-@pytest.mark.requires_system_ffmpeg
 def test_synthetic_episode_renders_and_leaves_standard_input_unread(
     tmp_path: Path, consumed_quit_command_count: Callable[[], int]
 ) -> None:
@@ -89,7 +88,6 @@ def test_synthetic_episode_renders_and_leaves_standard_input_unread(
     assert consumed_quit_command_count() == 0
 
 
-@pytest.mark.requires_system_ffmpeg
 def test_lerobot_transcode_keeps_every_frame_and_leaves_standard_input_unread(
     canonical_episode: Path, tmp_path: Path, consumed_quit_command_count: Callable[[], int]
 ) -> None:
