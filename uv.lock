@@ -1222,26 +1222,28 @@ wheels = [
 
 [[package]]
 name = "hebbian-mcap"
-version = "0.1.2"
+version = "0.1.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b8/e5/d61bfc133be570c2f91869b20650148edc87c3debd0f4fd3acfcf9c2c050/hebbian_mcap-0.1.2.tar.gz", hash = "sha256:9fc55a9b450cf7c40efb657e194350c08317f2511491f578ffa36834cc8dcd42", size = 45298, upload-time = "2026-11-15T11:05:18.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/ef/0dfefb843ee8330c50959555a3cc93964aa259766d51599f33471fa52dad/hebbian_mcap-0.1.3.tar.gz", hash = "sha256:9155be62ee9e2af58bac3c3c04a08dc101d4c5b820ac33daa1039b0e88d0d16a", size = 50396, upload-time = "2026-12-08T10:50:02.915Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/57/5b8bfaef8e1c903549b5c193985c6edbc6fca89a5bdc0f8434f04f096736/hebbian_mcap-0.1.2-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:3bb88c08b456295235b8d217a3870abaf93e4757ce52e3771bf93b2a93307159", size = 634854, upload-time = "2026-11-15T11:05:12.453Z" },
-    { url = "https://files.pythonhosted.org/packages/3b/8e/1b0d85d8052b9f2c1d8d7182856e7c172645afda29b123860a15d9ac5178/hebbian_mcap-0.1.2-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:ecdb539053bb6b87680f9ec8557066a42329d8b2d0ecfc4e0f89413382466e24", size = 578988, upload-time = "2026-11-15T11:05:13.85Z" },
-    { url = "https://files.pythonhosted.org/packages/ab/6d/cda444ecd4a3e8c69b95e2262722640d3a4c4fe4529d18125da4e19f72f7/hebbian_mcap-0.1.2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:eab5c0036c720050749293ff480176f4e40c5af9241534f6e2caa295656095c7", size = 709811, upload-time = "2026-11-15T11:05:14.893Z" },
-    { url = "https://files.pythonhosted.org/packages/32/d7/56e4b2e17852d7ad54cc9503848e43fafe2c2cc03f17e3f4ac78f2d277e0/hebbian_mcap-0.1.2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7cecd93764aa28e10d8dcd321223827bdeafec93415c3e3ef09d1d1d59296c31", size = 708756, upload-time = "2026-11-15T11:05:15.85Z" },
-    { url = "https://files.pythonhosted.org/packages/2a/6d/3c1484a700eb50ee344999c1dbbbf6c0cd080c2ce201e5d402363707fef2/hebbian_mcap-0.1.2-cp311-abi3-win_amd64.whl", hash = "sha256:91fb86c1992e4c399731657d20d86659ef52793b0f4bcf70fe705aebbbce0864", size = 507980, upload-time = "2026-11-15T11:05:17.172Z" },
+    { url = "https://files.pythonhosted.org/packages/27/8a/3221730363757344410b95c0c28124d3dfa1cedc08c3d3c76e78616e95b1/hebbian_mcap-0.1.3-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:768a6de166d06509c6d1879203e7764065bbc4c12e51a727af4c08947a772ec6", size = 651462, upload-time = "2026-12-08T10:49:57.522Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/28/b63842abc416c32de10a2692cf677f0d2da8dd08734621fb988e0079bdde/hebbian_mcap-0.1.3-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:cd8b8e7aefff5d7b7d38eb8829a2fd6492040d3d9682ff5a764156a58d45fe28", size = 594319, upload-time = "2026-12-08T10:49:58.517Z" },
+    { url = "https://files.pythonhosted.org/packages/52/ca/22d6c0eb74826405dc9de75ad13ac4c62a2739b97bba35fb275ca929ff88/hebbian_mcap-0.1.3-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d04702d5d2afca6842c77a2a967e308242c20b1fb42b78ff4817f7dccc23a356", size = 724309, upload-time = "2026-12-08T10:49:59.654Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/47/8336229225faab69324d168750b5fb618e8002541c9807ab8c7963a4fde9/hebbian_mcap-0.1.3-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ed4e85c29f217501ff523e4e7c6e4d36fdda1347bc39c780bb317bfa7c0f11d0", size = 724660, upload-time = "2026-12-08T10:50:00.919Z" },
+    { url = "https://files.pythonhosted.org/packages/18/fc/847606edf29bf4f03002f31d5bb829aab205910569cb967d618cab9981d9/hebbian_mcap-0.1.3-cp311-abi3-win_amd64.whl", hash = "sha256:e58d9843f49003130dd1308f366f663829097d513a069ed4f2a798fbd7c2a437", size = 534604, upload-time = "2026-12-08T10:50:02.11Z" },
 ]
 
 [package.optional-dependencies]
 video = [
     { name = "av", version = "18.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "av", version = "19.0.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "lz4" },
     { name = "mcap" },
     { name = "mcap-protobuf-support" },
     { name = "mcap-ros2-support" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "zstandard" },
 ]
 
 [[package]]
@@ -1339,8 +1341,8 @@ requires-dist = [
     { name = "av", marker = "extra == 'video'", specifier = ">=18.1.0" },
     { name = "cython", marker = "extra == 'native-build'", specifier = ">=3.3.0" },
     { name = "duckdb", specifier = ">=2.0.0" },
-    { name = "hebbian-mcap", specifier = "==0.1.2" },
-    { name = "hebbian-mcap", extras = ["video"], marker = "extra == 'video'", specifier = "==0.1.2" },
+    { name = "hebbian-mcap", specifier = "==0.1.3" },
+    { name = "hebbian-mcap", extras = ["video"], marker = "extra == 'video'", specifier = "==0.1.3" },
     { name = "httpx", specifier = ">=0.28.1,<1" },
     { name = "httpx2", specifier = ">=2.12.0" },
     { name = "huggingface-hub", specifier = ">=1.31.0,<2" },

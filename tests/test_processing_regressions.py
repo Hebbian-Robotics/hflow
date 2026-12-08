@@ -17,9 +17,11 @@ from mcap.reader import make_reader
 from mcap.writer import Writer as StockWriter
 from mcap_ros2.decoder import DecoderFactory as Ros2DecoderFactory
 from mcap_test_helpers import (
-    ANNEX_B_START_CODE,
+    B_FRAME_ACCESS_UNIT,
     KEYFRAME_ACCESS_UNIT,
+    KEYFRAME_WITHOUT_AUD,
     NON_KEYFRAME_ACCESS_UNIT,
+    NON_KEYFRAME_WITHOUT_AUD,
     ROS2_COMPRESSED_VIDEO_SCHEMA,
     write_compressed_video_mcap,
     write_ros2_compressed_video_mcap,
@@ -38,18 +40,6 @@ from hflow.format import (
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 from hflow.transform import SourceNotConforming, write_canonical_episode
 from hflow.video import estimate_fps_from_log_times
-
-KEYFRAME_WITHOUT_AUD = b"".join(
-    ANNEX_B_START_CODE + bytes([nal_type]) + (b"\x80payload" if nal_type == 0x65 else b"payload")
-    for nal_type in (0x67, 0x68, 0x65)
-)
-NON_KEYFRAME_WITHOUT_AUD = ANNEX_B_START_CODE + b"\x41\x80payload"
-# A non-IDR slice whose slice header parses as slice_type 1 (B): first_mb_in_slice
-# ue(0) is bit '1', slice_type ue(1) is bits '010'.
-B_FRAME_ACCESS_UNIT = b"".join(
-    ANNEX_B_START_CODE + bytes([nal_type]) + (b"\xa0payload" if nal_type == 0x41 else b"payload")
-    for nal_type in (0x09, 0x41)
-)
 
 
 def test_estimate_fps_normal_stream() -> None:
