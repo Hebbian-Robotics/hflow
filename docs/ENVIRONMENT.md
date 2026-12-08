@@ -35,6 +35,11 @@ or model-dependent tests.
 | `HFLOW_DOCKER_TESTS` | Enables the Docker Compose runtime integration suite when set to `1`. | Suite is skipped. | Test only | `tests/test_runtime_integration.py` |
 | `HFLOW_TEST_BUCKET_URL` | Supplies a writable object-store prefix for live storage round-trip tests. Any non-empty value enables the suite. | Suite is skipped. | Test only | `tests/test_storage.py` |
 | `HFLOW_MEDIAPIPE_TESTS` | Enables the real MediaPipe model test when set to `1`; install the `mediapipe` extra as well. | Test is skipped. | Test only | `tests/test_mediapipe_hands.py` |
+| `HFLOW_LEROBOT_TESTS` | Enables the official LeRobot v3 loader compatibility test when set to `1`. | Test is skipped. | Test only | `tests/test_lerobot_loader.py` |
+| `HFLOW_EXPORT_PYTHON` | Selects the Python interpreter that writes the HFlow export fixture for the LeRobot test. | Uses the interpreter running pytest. | Test only | `tests/test_lerobot_loader.py` |
 
-The exact commands and prerequisites for these gates are in
-[Contributing](../CONTRIBUTING.md#tests).
+Run the LeRobot test with pytest in a LeRobot v3 environment and set
+`HFLOW_EXPORT_PYTHON` to the HFlow development environment's Python. This
+keeps the two packages' Hub SDK dependencies separate.
+
+See [Contributing](../CONTRIBUTING.md#tests) for the other test gates.

@@ -73,7 +73,7 @@ from hflow.checks import (
 app = hflow.App("my-pipeline")
 
 # timestamp_regularity, camera_frame_stats, episode_duration, keyframe_interval
-# and media_digest already run; these are the ones that do not.
+# content_digest, and media_digest already run.
 app.check(version="1")(joint_discontinuity)
 app.check(version="1")(idle_fraction)
 app.check(version="1")(action_integrity)

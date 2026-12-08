@@ -166,11 +166,3 @@ Use VS Code with the "WSL" extension:
 
 The terminal in VS Code will be a WSL shell; `uv`, `pytest`, and `hflow`
 commands run natively inside WSL.
-
----
-
-## Link from docs index
-
-Add to `docs/README.md` under **How-to guides**:
-
-- [Run HFlow on Windows with WSL2](./wsl2.md)

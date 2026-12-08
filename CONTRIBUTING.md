@@ -61,10 +61,11 @@ need a Rust toolchain. When changing that dependency, coordinate work in our
 [mcap-tools repository](https://github.com/Hebbian-Robotics/mcap-tools), publish
 its wheels, then update the pinned package version and `uv.lock` here.
 
-Public package exports load their implementations on first access. Keep utility
-imports such as `hflow.statistics` and `hflow.batching` independent of pipeline,
-media, and model imports. This changes import cost, not installation dependencies;
-all modules ship in the single `hflow` distribution.
+To keep import costs low for utility callers, public exports load lazily.
+See the [utility import contract](./docs/EMBEDDED_BOUNDARIES.md#utility-imports)
+and the tests for [public imports](./tests/test_public_imports.py),
+[module imports](./tests/test_module_boundaries.py), and
+[media subprocess boundaries](./tests/test_media_boundaries.py).
 
 Clone the repository and create the locked development environment:
 
