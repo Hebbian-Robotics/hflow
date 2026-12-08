@@ -231,6 +231,7 @@ Finding codes are stable, kebab-case identifiers suitable for matching in
 automation. An `error` breaks the canonical convention (or the MCAP spec); a
 `warning` is legal but differs from the layout HFlow writes by default.
 
+<!-- BEGIN GENERATED DOCTOR FINDINGS -->
 | Code | Level | Reported when |
 |---|---|---|
 | `unreadable` | error | The path cannot be opened or parsed as an MCAP file. |
@@ -256,6 +257,10 @@ automation. An `error` breaks the canonical convention (or the MCAP spec); a
 | `video-stream-starts-mid-gop` | error | A video channel's first message is not a keyframe. |
 | `video-keyframe-cadence` | error | A structurally valid video channel's keyframes do not match the message-index grid derived from stamped `gop_seconds` and its measured frame rate, or that frame rate cannot be inferred from a populated multi-message channel. |
 | `read-failed` | error | Full message reading, CRC validation, or video decoding fails. |
+| `duplicate-metadata` | error | A canonical metadata record appears more than once. |
+| `channel-schema-missing` | error | A channel names a nonzero schema ID absent from the summary. |
+| `video-encoding-unsupported` | error | A video channel uses an unsupported schema encoding or message encoding. |
+<!-- END GENERATED DOCTOR FINDINGS -->
 
 At most three findings with the same code are printed. The report then gives
 the number of further occurrences suppressed for that code.

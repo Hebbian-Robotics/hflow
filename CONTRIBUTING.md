@@ -19,7 +19,8 @@ You need:
 - Git and [uv](https://docs.astral.sh/uv/)
 - Python 3.11 or newer
 - A system C compiler/toolchain that provides `cc` for the native-overlay tests
-- ffmpeg and ffprobe on `PATH` for the test suite (ffmpeg 5.1 or newer; the suite uses `-fps_mode`, which is not in the 4.4.x builds Ubuntu 22.04 ships). Tests that invoke ffmpeg must carry `@pytest.mark.requires_system_ffmpeg` so older binaries skip them instead of failing the suite.
+- FFmpeg 5.1 or newer and ffprobe on `PATH` for the test suite. Tests that need
+  `-fps_mode` use the `ffmpeg_with_fps_mode` fixture.
 - Docker with Compose v2 only when working on the Airflow runtime integration
 - [lychee](https://github.com/lycheeverse/lychee) when editing Markdown links
 
@@ -287,17 +288,18 @@ Hooks will run automatically on `git commit`. To run them manually on all files:
 uvx pre-commit run --all-files
 ```
 
-Hooks enforce the same style gates documented above: `ruff check --fix` and `ruff format`.
+Hooks use the same Ruff version as CI through `uv.lock`.
 
-When Markdown changes, run the local link check. It accesses external sites, so
-it is deliberately not part of CI:
+CI checks local Markdown links and the generated Doctor finding table. Run
+the same documentation checks locally:
 
 ```bash
-lychee --no-progress --include-fragments \
-  --exclude '^https://github\.com/Hebbian-Robotics/hflow/(issues|security/advisories/new)$' \
-  --exclude-path references/mcap-spec.md \
-  --exclude-path references/foxglove-CompressedVideo.proto .
+git ls-files -z '*.md' ':!references/mcap-spec.md' | xargs -0 lychee --offline --include-fragments
+uv run --locked python scripts/update_doctor_reference.py --check
 ```
+
+When changing Doctor's finding vocabulary, regenerate the table with
+`uv run --locked python scripts/update_doctor_reference.py`.
 
 `references/` contains pinned third-party source material. Do not edit a mirror
 as if it were project documentation: update it from the authoritative upstream

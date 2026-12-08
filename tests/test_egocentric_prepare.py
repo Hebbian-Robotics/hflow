@@ -21,7 +21,7 @@ from hflow import Episode, TransformConfig, write_canonical_episode
 from hflow.checks import camera_frame_stats
 from hflow.ffmpeg import ffmpeg_path
 
-pytestmark = pytest.mark.requires_system_ffmpeg
+pytestmark = pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 
 
 def _load_egocentric_example_module(file_name: str, module_name: str) -> ModuleType:

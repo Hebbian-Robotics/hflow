@@ -824,17 +824,11 @@ def _command_curate(
         try:
             resolved_sql = sql_file.read_text()
         except OSError as error:
-            # Its own block around the read alone, rather than widening the
-            # handler below. `read_text` on a directory raises
-            # IsADirectoryError, which subclasses OSError and not
-            # FileNotFoundError, so it walked past that handler. Catching
-            # OSError here is safe precisely because this block spans one
-            # read of one caller-named path: nothing curate does can reach it,
-            # so a mid-run filesystem failure is still an unhandled crash.
+            # Map an unreadable SQL input to a usage error while leaving later
+            # curation I/O failures visible.
             print(f"curate: {error}", file=sys.stderr)
             return 2
     else:
-        # The XOR check above guarantees sql is not None here.
         assert sql is not None
         resolved_sql = sql
     try:

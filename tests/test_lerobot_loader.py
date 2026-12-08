@@ -19,7 +19,7 @@ import pytest
     os.environ.get("HFLOW_LEROBOT_TESTS") != "1",
     reason="set HFLOW_LEROBOT_TESTS=1 to run the official LeRobot loader",
 )
-@pytest.mark.requires_system_ffmpeg
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("task_ids", [(0, 1), (0, 10)])
 def test_export_official_loader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task_ids: tuple[int, int]

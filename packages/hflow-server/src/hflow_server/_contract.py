@@ -41,8 +41,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from hflow.manifest import StepKind, StepManifest
 from hflow.steps import Stage
 
-# --- shared vocabularies -----------------------------------------------------
-
 # Vocabularies the SDK already owns as closed enums (``hflow.steps.Stage``,
 # ``hflow.manifest.StepKind``) are annotated with the enum itself rather than
 # restated as a Literal: pydantic serializes a StrEnum to its value, so the
@@ -83,7 +81,6 @@ StageRunMatch = Literal["heuristic"]
 # Which cheap-first tier a registered step runs in (hflow.App._ordered_checks).
 StepTier = Literal[1, 2]
 
-# What a browsable catalog relation is, as information_schema reports it.
 CatalogTableKind = Literal["view", "table"]
 
 
