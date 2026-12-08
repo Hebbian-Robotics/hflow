@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-import typer
+from cyclopts import App
 from examples.build_ai_autoresearch.contracts import (
     BaselineReport,
     ConfirmationReport,
@@ -58,7 +58,7 @@ EVALUATOR_PATHS = (
     REPOSITORY_ROOT / "src/hflow/manifest_deduplication.py",
     REPOSITORY_ROOT / "src/hflow/manifest_splits.py",
 )
-app = typer.Typer(no_args_is_help=True)
+app = App(help_on_error=True)
 
 
 class PreparationEvidence(BaseModel):
@@ -307,11 +307,13 @@ def _completed_trials(experiment: Path, protocol: Protocol) -> list[tuple[Path, 
     return result
 
 
-@app.command("init")
+@app.command(name="init")
 def initialize(
     prepared: Path,
     experiment: Path,
     reference_reason: str,
+    /,
+    *,
     train_samples: int = 192,
     development_samples: int = 48,
     confirmation_samples: int = 48,
@@ -340,8 +342,8 @@ def initialize(
     )
 
 
-@app.command("baseline-transformers-reference")
-def baseline(experiment: Path) -> None:
+@app.command(name="baseline-transformers-reference")
+def baseline(experiment: Path, /) -> None:
     """Evaluate the pinned untouched model on the frozen development subset."""
     from examples.build_ai_autoresearch.model_runtime import CpuReferenceRuntime
 
@@ -367,8 +369,8 @@ def baseline(experiment: Path) -> None:
     )
 
 
-@app.command("trial-transformers-reference")
-def trial(experiment: Path) -> None:
+@app.command(name="trial-transformers-reference")
+def trial(experiment: Path, /) -> None:
     """Execute a train.py snapshot within its time budget; evaluate separately."""
     from examples.build_ai_autoresearch.model_runtime import CpuReferenceRuntime
 
@@ -467,15 +469,15 @@ def freeze_selection(experiment: Path) -> SelectionReceipt:
     return receipt
 
 
-@app.command("freeze")
-def freeze(experiment: Path) -> None:
+@app.command(name="freeze")
+def freeze(experiment: Path, /) -> None:
     """Freeze the best completed development result; ties retain the baseline."""
     receipt = freeze_selection(experiment)
     print(receipt.selected.model_dump_json())
 
 
-@app.command("confirm-transformers-reference")
-def confirm(experiment: Path, prepared: Path) -> None:
+@app.command(name="confirm-transformers-reference")
+def confirm(experiment: Path, prepared: Path, /) -> None:
     """Operator-only: evaluate frozen selection once on previously hidden test data."""
     protocol = validate_experiment(experiment)
     selection = read_record(experiment / "selection.json", SelectionReceipt)
@@ -554,8 +556,8 @@ def selected_adapter(experiment: Path, selection: SelectionReceipt) -> Path | No
     return adapter
 
 
-@app.command("export-transformers-reference")
-def export(experiment: Path, output: Path) -> None:
+@app.command(name="export-transformers-reference")
+def export(experiment: Path, output: Path, /) -> None:
     """Export the confirmed selection as a model/processor directory for serving."""
     from examples.build_ai_autoresearch.model_runtime import CpuReferenceRuntime
 

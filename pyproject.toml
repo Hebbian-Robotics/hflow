@@ -22,9 +22,8 @@ keywords = [
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=2.0.0",
-    "httpx>=0.28.1,<1",
     "httpx2>=2.12.0",
-    "huggingface-hub>=1.31.0,<2",
+    "huggingface-hub>=2.5.0,<3",
     "mcap>=1.4.0",
     "hebbian-mcap==0.1.3",
     "mcap-protobuf-support>=0.5.4",
@@ -56,7 +55,7 @@ mediapipe = ["mediapipe>=1.0.1"]
 # dependency is real, and confined to the one check that needs it. Headless
 # because a data pipeline runs where there is no display.
 motion = ["opencv-python-headless>=5.0.0.93"]
-video = ["av>=18.1.0", "hebbian-mcap[video]==0.1.3"]
+video = ["av>=18.1.1", "hebbian-mcap[video]==0.1.3"]
 native-build = ["Cython>=3.3.0", "setuptools>=84.0.0"]
 openai = ["openai>=3.3.1"]
 
@@ -70,7 +69,7 @@ hflow = "hflow.cli:main"
 
 [dependency-groups]
 dev = [
-    "av>=18.1.0", # the video extra, exercised by timestamp-preserving camera export tests
+    "av>=18.1.1", # the video extra, exercised by timestamp-preserving camera export tests
     "foxglove-schemas-protobuf>=0.4.0", # tests build foxglove messages to feed readers
     "Cython>=3.3.0", # the native-build extra, present so its real build path is tested
     "hflow-server", # the workspace API package, present in dev so the suite tests it
@@ -84,11 +83,11 @@ dev = [
     "pyyaml>=6.0.3",
     "ruff>=0.16.4",
     "setuptools>=84.0.0", # the native-build extra's extension builder
-    "ty>=0.0.74",
+    "ty>=1.1.0",
 ]
 
 [build-system]
-requires = ["uv_build>=0.12.5,<0.13"]
+requires = ["uv_build>=0.13.0,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv]
@@ -166,7 +165,7 @@ indent-style = "space"
 
 [tool.ty.rules]
 invalid-ignore-comment = "error"
-ignore-comment-unknown-rule = "error"
+unknown-rule-in-ignore-comment = "error"
 division-by-zero = "error"
 deprecated = "error"
 unused-ignore-comment = "error"
