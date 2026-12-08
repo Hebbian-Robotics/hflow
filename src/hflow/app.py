@@ -27,6 +27,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -590,6 +591,21 @@ class _PreparedProcessConfiguration:
 
     enabled_stages: frozenset[Stage]
     registered_step_selection: RegisteredStepSelection
+
+
+@dataclass(frozen=True)
+class _PreparedCanonicalEpisode:
+    """Prepared canonical episode artifact, stamps, and reuse outcome."""
+
+    source_identifier: str
+    source_path: Path
+    run_storage_root: StorageRoot
+    canonical_path: Path
+    canonical_uri: str
+    stamps: EpisodeStamps
+    episode_id: str
+    scratch_dir: Path
+    sync_reused: bool
 
 
 @dataclass(frozen=True)
@@ -2403,41 +2419,15 @@ class App:
         finally:
             await run_blocking(processing.close)
 
-    def _process_steps(
+    @contextmanager
+    def _prepare_canonical_episode(
         self,
         episode: Path | str,
         *,
-        output_dir: Path | str | StorageRoot | None = None,
-        verbose: bool = False,
-        record: bool = True,
-        stages: Iterable[Stage] | str | None = None,
-        step_names: Iterable[str] | None = None,
-        quarantine_history: QuarantineHistory | None = None,
-        orchestrator_run_id: str | None = None,
-        execution_id: str | None = None,
-        _registered_step_selection: RegisteredStepSelection | None = None,
-        _prepared_process_configuration: _PreparedProcessConfiguration | None = None,
-    ) -> Generator[_PendingCheck, CheckResult | None, ProcessReport]:
-        """Yield checks while retaining one blocking engine for all pipeline phases."""
-        if _prepared_process_configuration is not None:
-            if (
-                stages is not None
-                or step_names is not None
-                or _registered_step_selection is not None
-            ):
-                raise TypeError(
-                    "a prepared process configuration cannot be combined with stages, "
-                    "step_names, or _registered_step_selection"
-                )
-            prepared_process_configuration = _prepared_process_configuration
-        else:
-            prepared_process_configuration = self._prepare_process_configuration(
-                stages=stages,
-                step_names=step_names,
-                registered_step_selection=_registered_step_selection,
-            )
-        enabled_stages = prepared_process_configuration.enabled_stages
-        registered_step_selection = prepared_process_configuration.registered_step_selection
+        output_dir: Path | str | StorageRoot | None,
+        enabled_stages: frozenset[Stage],
+    ) -> Generator[tuple[_PreparedCanonicalEpisode, Episode]]:
+        """Prepare, reuse, or fetch the canonical episode and keep its reader open."""
         source_identifier = self._resolve_source_identity(episode, output_dir=output_dir)
         if Stage.SYNC in enabled_stages:
             source_path = self._fetch_source(episode)  # the transform reads it
@@ -2615,12 +2605,77 @@ class App:
             else:
                 canonical_uri = run_storage_root.uri_for(canonical_file_name)
 
+            yield (
+                _PreparedCanonicalEpisode(
+                    source_identifier=source_identifier,
+                    source_path=source_path,
+                    run_storage_root=run_storage_root,
+                    canonical_path=canonical_path,
+                    canonical_uri=canonical_uri,
+                    stamps=stamps,
+                    episode_id=episode_id,
+                    scratch_dir=scratch_dir,
+                    sync_reused=reused_canonical,
+                ),
+                canonical_episode,
+            )
+
+    def _process_steps(
+        self,
+        episode: Path | str,
+        *,
+        output_dir: Path | str | StorageRoot | None = None,
+        verbose: bool = False,
+        record: bool = True,
+        stages: Iterable[Stage] | str | None = None,
+        step_names: Iterable[str] | None = None,
+        quarantine_history: QuarantineHistory | None = None,
+        orchestrator_run_id: str | None = None,
+        execution_id: str | None = None,
+        _registered_step_selection: RegisteredStepSelection | None = None,
+        _prepared_process_configuration: _PreparedProcessConfiguration | None = None,
+    ) -> Generator[_PendingCheck, CheckResult | None, ProcessReport]:
+        """Yield checks while retaining one blocking engine for all pipeline phases."""
+        if _prepared_process_configuration is not None:
+            if (
+                stages is not None
+                or step_names is not None
+                or _registered_step_selection is not None
+            ):
+                raise TypeError(
+                    "a prepared process configuration cannot be combined with stages, "
+                    "step_names, or _registered_step_selection"
+                )
+            prepared_process_configuration = _prepared_process_configuration
+        else:
+            prepared_process_configuration = self._prepare_process_configuration(
+                stages=stages,
+                step_names=step_names,
+                registered_step_selection=_registered_step_selection,
+            )
+        enabled_stages = prepared_process_configuration.enabled_stages
+        registered_step_selection = prepared_process_configuration.registered_step_selection
+        with self._prepare_canonical_episode(
+            episode,
+            output_dir=output_dir,
+            enabled_stages=enabled_stages,
+        ) as (prepared_canonical, canonical_episode):
+            source_identifier = prepared_canonical.source_identifier
+            source_path = prepared_canonical.source_path
+            run_storage_root = prepared_canonical.run_storage_root
+            run_dir = run_storage_root.workspace
+            canonical_path = prepared_canonical.canonical_path
+            canonical_uri = prepared_canonical.canonical_uri
+            stamps = prepared_canonical.stamps
+            episode_id = prepared_canonical.episode_id
+            scratch_dir = prepared_canonical.scratch_dir
+
             report = ProcessReport(
                 source_path=source_path,
                 canonical_path=canonical_path,
                 stamps=stamps,
                 stages_run=enabled_stages,
-                sync_reused=reused_canonical,
+                sync_reused=prepared_canonical.sync_reused,
             )
 
             checks_to_run = (
