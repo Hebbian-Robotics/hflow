@@ -1131,9 +1131,7 @@ def _reconcile_quarantine_tags(
     if prior_tags is None:
         return list(current_tags)
     if partial_meta_run:
-        successfully_rechecked_names = {
-            run.check.name for run in checks if run.result is not None
-        }
+        successfully_rechecked_names = {run.check.name for run in checks if run.result is not None}
         retained_tags = [
             tag
             for tag in prior_tags
@@ -2824,8 +2822,7 @@ class App:
                 registered_step_selection, SelectedRegisteredSteps
             )
             has_errored_critical_check = any(
-                run.check.critical and run.status is CheckStatus.ERROR
-                for run in report.checks
+                run.check.critical and run.status is CheckStatus.ERROR for run in report.checks
             )
             if partial_meta_run or has_errored_critical_check:
                 if quarantine_history is not None:
