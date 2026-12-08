@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 from pathlib import Path
 
+import pytest
+
 import hflow
 from hflow._artifact_publication import (
     ArtifactPublicationFailed,
@@ -84,11 +86,17 @@ def test_an_unpublishable_artifact_keeps_its_siblings_published(tmp_path: Path) 
     after = tmp_path / "after.txt"
     after.write_bytes(b"after")
     missing_scratch_file = scratch_dir / "never-written.png"
+    missing_external_file = tmp_path / "also-missing.txt"
 
     publications = publish_enrichment_artifacts(
         step_name="partial",
         step_version="1",
-        artifacts={"before": before, "ghost": missing_scratch_file, "after": after},
+        artifacts={
+            "before": before,
+            "ghost": missing_scratch_file,
+            "another ghost": missing_external_file,
+            "after": after,
+        },
         storage_root=storage_root,
         scratch_dir=scratch_dir,
         run_dir=run_dir,
@@ -100,7 +108,13 @@ def test_an_unpublishable_artifact_keeps_its_siblings_published(tmp_path: Path) 
         "before": b"before",
         "after": b"after",
     }
-    (failure,) = [
+    assert [publication.artifact_name for publication in publications] == [
+        "before",
+        "ghost",
+        "another ghost",
+        "after",
+    ]
+    failure, second_failure = [
         publication
         for publication in publications
         if isinstance(publication, ArtifactPublicationFailed)
@@ -110,6 +124,147 @@ def test_an_unpublishable_artifact_keeps_its_siblings_published(tmp_path: Path) 
     assert failure.exception_summary.startswith("FileNotFoundError:")
     assert failure.error.startswith(f"artifact 'ghost' at {missing_scratch_file} could not be ")
     assert "Traceback" in failure.error
+    assert second_failure.artifact_path == missing_external_file
+    assert second_failure.exception_summary.startswith("FileNotFoundError:")
+
+
+@pytest.mark.parametrize("location", ["scratch", "run", "external"])
+def test_symlink_uses_resolved_location_but_declared_filename(
+    tmp_path: Path, location: str
+) -> None:
+    storage_root, run_dir, scratch_dir = _run_directory_layout(tmp_path)
+    parent = {"scratch": scratch_dir, "run": run_dir, "external": tmp_path}[location]
+    target = parent / "target.txt"
+    target.write_bytes(b"target bytes")
+    declared = tmp_path / "alias.txt"
+    declared.symlink_to(target)
+    (publication,) = publish_enrichment_artifacts(
+        step_name="linked",
+        step_version="1",
+        artifacts={"linked": declared},
+        storage_root=storage_root,
+        scratch_dir=scratch_dir,
+        run_dir=run_dir,
+    )
+    assert isinstance(publication, ArtifactPublished)
+    named_directory = (
+        run_dir
+        / "artifacts"
+        / f"{_sanitize_topic('linked')}-1"
+        / f"{_sanitize_topic('linked')}-{hashlib.sha256(b'linked').hexdigest()[:8]}"
+    )
+    expected = {
+        "scratch": named_directory / hashlib.sha256(b"target bytes").hexdigest() / "alias.txt",
+        "run": target,
+        "external": named_directory / "alias.txt",
+    }[location]
+    assert Path(publication.uri) == expected
+    assert expected.read_bytes() == b"target bytes"
+
+
+def test_scratch_read_failure_keeps_resolved_exception_and_declared_artifact(
+    tmp_path: Path,
+) -> None:
+    storage_root, run_dir, scratch_dir = _run_directory_layout(tmp_path)
+    target = scratch_dir / "missing-target.txt"
+    declared = tmp_path / "declared-alias.txt"
+    declared.symlink_to(target)
+    (failure,) = publish_enrichment_artifacts(
+        step_name="linked",
+        step_version="1",
+        artifacts={"linked": declared},
+        storage_root=storage_root,
+        scratch_dir=scratch_dir,
+        run_dir=run_dir,
+    )
+    assert isinstance(failure, ArtifactPublicationFailed)
+    assert failure.artifact_path == declared
+    assert failure.error.startswith(f"artifact 'linked' at {declared} could not be published:\n")
+    assert failure.exception_summary == (
+        f"FileNotFoundError: [Errno 2] No such file or directory: '{target}'"
+    )
+
+
+@pytest.mark.parametrize("record", [True, False])
+def test_storage_failures_preserve_canonical_and_completed_step_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bool
+) -> None:
+    episode_file = synthesize_episode(
+        tmp_path / "e.mcap", SyntheticEpisodeSpec(cameras=(), black_segment=None, duration_s=2.0)
+    )
+    app = hflow.App("publication-boundary", data_root=tmp_path / "data", default_checks=())
+    canonical_bytes: list[bytes] = []
+    completed_steps: list[str] = []
+    publish = LocalStorageRoot.publish
+
+    def publish_with_failures(root: LocalStorageRoot, source: Path, key: str) -> str:
+        if key.endswith(".canonical.mcap"):
+            canonical_bytes.append(source.read_bytes())
+        if key.startswith("artifacts/"):
+            assert completed_steps == ["partial", "sibling"]
+            if source.name.startswith("denied"):
+                raise PermissionError(f"synthetic storage refusal: {source.name}")
+        return publish(root, source, key)
+
+    monkeypatch.setattr(LocalStorageRoot, "publish", publish_with_failures)
+
+    @app.enrich(version="1")
+    def partial(ep: hflow.Episode) -> hflow.EnrichmentResult:
+        artifacts = {}
+        for name in ("before", "denied", "denied-again", "after"):
+            path = ep.workdir / name
+            path.write_text(name)
+            artifacts[name] = path
+        completed_steps.append("partial")
+        return hflow.EnrichmentResult(labels={"partial_label": "retained"}, artifacts=artifacts)
+
+    @app.enrich(version="1")
+    def sibling(ep: hflow.Episode) -> hflow.EnrichmentResult:
+        completed_steps.append("sibling")
+        return hflow.EnrichmentResult(labels={"sibling_label": "retained"})
+
+    report = asyncio.run(app.process(episode_file, record=record, verbose=False))
+    partial_run, sibling_run = report.enrichments
+    assert canonical_bytes == [report.canonical_path.read_bytes()]
+    assert partial_run.status is hflow.CheckStatus.ERROR
+    assert sibling_run.status is hflow.CheckStatus.MEASURED
+    assert list(partial_run.artifact_uris) == ["before", "after"]
+    assert {name: Path(uri).read_text() for name, uri in partial_run.artifact_uris.items()} == {
+        "before": "before",
+        "after": "after",
+    }
+    error = partial_run.error
+    assert error is not None
+    assert error.index("artifact 'denied'") < error.index("artifact 'denied-again'")
+    assert error.count("Traceback") == 2
+    assert "PermissionError: synthetic storage refusal: denied\n" in error
+    assert "PermissionError: synthetic storage refusal: denied-again\n" in error
+    assert report.has_errors
+    assert not report.quarantined
+    if record:
+        assert report.catalog_entry is not None
+        assert report.catalog_entry.written
+        connection = hflow.open_catalog_connection(app.workspace.catalog_root)
+        try:
+            measurements = dict(
+                connection.execute("SELECT key, value_text FROM measurements").fetchall()
+            )
+            statuses = connection.execute(
+                "SELECT check_name, status, error FROM check_runs ORDER BY check_name"
+            ).fetchall()
+        finally:
+            connection.close()
+        assert measurements == {
+            "partial_label": "retained",
+            "sibling_label": "retained",
+            **{f"artifact/{name}": uri for name, uri in partial_run.artifact_uris.items()},
+        }
+        assert statuses == [
+            ("partial", hflow.CheckStatus.ERROR.value, error),
+            ("sibling", hflow.CheckStatus.MEASURED.value, None),
+        ]
+    else:
+        assert report.catalog_entry is None
 
 
 def test_cataloged_scratch_artifact_stays_readable_after_a_sync_rewrite(tmp_path: Path) -> None:
@@ -129,7 +284,7 @@ def test_cataloged_scratch_artifact_stays_readable_after_a_sync_rewrite(tmp_path
     first = asyncio.run(app.process(episode_file, record=True, verbose=False))
     (first_run,) = first.enrichments
     first_uri = first_run.artifact_uris["summary"]
-    assert "scratch" not in Path(first_uri).parts
+    assert "scratch" not in Path(first_uri).relative_to(first.canonical_path.parent).parts
 
     (first.canonical_path.parent / ".sync-complete.json").unlink()
     rewritten = asyncio.run(app.process(episode_file, record=True, verbose=False))

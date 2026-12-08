@@ -83,6 +83,7 @@ def artifact_storage_key(
     step_version: str,
     artifact_name: str,
     artifact_path: Path,
+    resolved_artifact_path: Path,
     location: ArtifactLocation,
 ) -> str:
     """The storage key an artifact is published under.
@@ -98,7 +99,7 @@ def artifact_storage_key(
     )
     match location:
         case ScratchBoundArtifact():
-            with artifact_path.open("rb") as artifact_stream:
+            with resolved_artifact_path.open("rb") as artifact_stream:
                 content_digest = hashlib.file_digest(artifact_stream, "sha256").hexdigest()
             return f"{named_artifact_directory}/{content_digest}/{artifact_path.name}"
         case RunDirectoryArtifact(relative_key=relative_key):
@@ -132,6 +133,7 @@ def publish_enrichment_artifacts(
                 step_version=step_version,
                 artifact_name=artifact_name,
                 artifact_path=artifact_path,
+                resolved_artifact_path=resolved_artifact_path,
                 location=classify_artifact_location(
                     resolved_artifact_path, scratch_dir=scratch_dir, run_dir=run_dir
                 ),
