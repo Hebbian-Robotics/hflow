@@ -105,7 +105,7 @@ jobs:
         run: |
           if [[ -z "$BASE_SHA" ]] ||
              ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null ||
-             ! git diff --quiet "$BASE_SHA" HEAD -- "$EXAMPLE" pyproject.toml uv.lock .github/workflows/ci.yml; then
+             ! git diff --quiet "$BASE_SHA" HEAD -- "$EXAMPLE" src/hflow pyproject.toml uv.lock .github/workflows/ci.yml; then
             echo "affected=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
