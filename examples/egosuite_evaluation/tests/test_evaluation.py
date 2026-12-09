@@ -10,10 +10,8 @@ from types import SimpleNamespace
 
 import hflow
 import pytest
-import typer
 from inspect_ai.log import EvalConfig, EvalDataset, EvalLog, EvalSample, EvalSpec
 from inspect_ai.model import ModelOutput, ModelUsage
-from typer.testing import CliRunner, Result
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -1280,58 +1278,38 @@ def test_frame_sampling_ranks_same_named_sources_by_source_uri() -> None:
     assert second_selection == [0, 150, 180, 240]
 
 
-def _invoke_cli(*arguments: str) -> Result:
-    return CliRunner().invoke(cli_app, list(arguments))
+def _assert_cli_refusal(*arguments: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        cli_app(arguments)
+    assert raised.value.code == 2
 
 
-def _captured_text(result: Result) -> str:
-    return result.output + getattr(result, "stderr", "")
-
-
-def _parameter_spec(parameter: object) -> tuple[object, object, object, object]:
-    parameter_type = getattr(parameter, "type", None)
-    callback = getattr(parameter, "callback", None)
-    return (
-        getattr(parameter, "default", None),
-        getattr(callback, "__name__", None),
-        getattr(parameter_type, "name", None),
-        getattr(parameter_type, "choices", None),
-    )
-
-
-def _command_parameters(name: str) -> dict[str, tuple[object, object, object, object]]:
-    commands = getattr(typer.main.get_command(cli_app), "commands", None)
-    assert isinstance(commands, dict)
-    specs: dict[str, tuple[object, object, object, object]] = {}
-    for parameter in getattr(commands[name], "params", ()):
-        parameter_name = getattr(parameter, "name", None)
-        assert isinstance(parameter_name, str)
-        specs[parameter_name] = _parameter_spec(parameter)
-    return specs
-
-
-def test_compare_refuses_a_missing_summary_without_a_traceback(tmp_path: Path) -> None:
+def test_compare_refuses_a_missing_summary_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     missing_summary_path = tmp_path / "missing-summary.json"
-    result = _invoke_cli("compare", str(missing_summary_path))
+    _assert_cli_refusal("compare", str(missing_summary_path))
 
-    assert result.exit_code == 2
-    captured = _captured_text(result)
+    captured = capsys.readouterr().err
     assert str(missing_summary_path) in captured
     assert "Traceback" not in captured
 
 
-def test_compare_refuses_malformed_json_without_a_traceback(tmp_path: Path) -> None:
+def test_compare_refuses_malformed_json_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     malformed_summary_path = tmp_path / "malformed-summary.json"
     malformed_summary_path.write_text("not json")
-    result = _invoke_cli("compare", str(malformed_summary_path))
+    _assert_cli_refusal("compare", str(malformed_summary_path))
 
-    assert result.exit_code == 2
-    captured = _captured_text(result)
+    captured = capsys.readouterr().err
     assert "Expecting value" in captured
     assert "Traceback" not in captured
 
 
-def test_compare_preserves_successful_output(tmp_path: Path) -> None:
+def test_compare_preserves_successful_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     summary_path = tmp_path / "summary.json"
     summary_path.write_text(
         json.dumps(
@@ -1351,10 +1329,9 @@ def test_compare_preserves_successful_output(tmp_path: Path) -> None:
             }
         )
     )
-    result = _invoke_cli("compare", str(summary_path))
+    cli_app(["compare", str(summary_path)])
 
-    assert result.exit_code == 0
-    assert result.output.splitlines() == [
+    assert capsys.readouterr().out.splitlines() == [
         "| run | model | camera | valid / attempted | valid accuracy | end-to-end accuracy "
         "| macro end-to-end accuracy | predicted 0 | predicted 1 | predicted 2 |",
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -1362,27 +1339,28 @@ def test_compare_preserves_successful_output(tmp_path: Path) -> None:
     ]
 
 
-def test_labels_and_run_keep_the_shared_input_and_projection_options() -> None:
-    labels = _command_parameters("labels")
-    run = _command_parameters("run")
+def test_labels_and_run_expose_shared_projection_options(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for command in ("labels", "run"):
+        cli_app([command, "--help"])
+        output = capsys.readouterr().out
+        for option in (
+            "--camera",
+            "--frame-stride",
+            "--limit-per-episode",
+            "--episode-count",
+            "--samples-per-episode",
+            "--samples-per-hand-count",
+            "--sample-seed",
+        ):
+            assert option in output
 
-    for name in (
-        "inputs",
-        "camera",
-        "frame_stride",
-        "limit_per_episode",
-        "episode_count",
-        "samples_per_episode",
-        "samples_per_hand_count",
-        "sample_seed",
-    ):
-        assert name in labels, name
-        assert name in run, name
-        assert labels[name] == run[name], name
 
-
-def test_conflicting_frame_selection_flags_are_refused(tmp_path: Path) -> None:
-    result = _invoke_cli(
+def test_conflicting_frame_selection_flags_are_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _assert_cli_refusal(
         "labels",
         str(tmp_path / "episode.mcap"),
         "--limit-per-episode",
@@ -1391,26 +1369,24 @@ def test_conflicting_frame_selection_flags_are_refused(tmp_path: Path) -> None:
         "5",
     )
 
-    assert result.exit_code == 2
-    assert "mutually exclusive" in _captured_text(result)
+    assert "mutually exclusive" in capsys.readouterr().err
 
 
-def test_projection_bounds_are_refused_before_any_input_is_read(tmp_path: Path) -> None:
+def test_projection_bounds_are_refused_before_any_input_is_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     missing_input = str(tmp_path / "missing.mcap")
 
-    stride = _invoke_cli("labels", missing_input, "--frame-stride", "0")
-    seed = _invoke_cli("labels", missing_input, "--sample-seed", "-1")
-
-    assert stride.exit_code == 2
-    assert "positive integer" in _captured_text(stride)
-    assert seed.exit_code == 2
-    assert "nonnegative integer" in _captured_text(seed)
+    _assert_cli_refusal("labels", missing_input, "--frame-stride", "0")
+    assert "positive integer" in capsys.readouterr().err
+    _assert_cli_refusal("labels", missing_input, "--sample-seed", "-1")
+    assert "nonnegative integer" in capsys.readouterr().err
 
 
-def test_help_lists_every_command() -> None:
-    top_level = _invoke_cli("--help")
-
-    assert top_level.exit_code == 0
+def test_help_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
+    cli_app(["--help"])
+    output = capsys.readouterr().out
     for name in ("labels", "run", "compare"):
-        assert name in top_level.output
-        assert _invoke_cli(name, "--help").exit_code == 0
+        assert name in output
+        cli_app([name, "--help"])
+        assert name in capsys.readouterr().out

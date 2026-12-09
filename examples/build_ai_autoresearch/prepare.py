@@ -19,7 +19,7 @@ import duckdb
 import PIL
 import pyarrow
 import pyarrow.parquet as parquet
-import typer
+from cyclopts import run
 from hflow import (
     ManifestDeduplicationSettings,
     ManifestSplitSettings,
@@ -414,6 +414,8 @@ def prepare_dataset(
 
 def main(
     output: Path,
+    /,
+    *,
     cache: Path = Path("data/build-ai-autoresearch/downloads"),
     download: bool = False,
     limit: int | None = None,
@@ -455,4 +457,4 @@ def main(
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    run(main)

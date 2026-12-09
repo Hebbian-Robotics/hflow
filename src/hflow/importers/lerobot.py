@@ -27,7 +27,7 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
-from httpx import HTTPError
+from httpx2 import HTTPError
 from huggingface_hub import HfApi, RepoFile, hf_hub_download
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from mcap.reader import make_reader

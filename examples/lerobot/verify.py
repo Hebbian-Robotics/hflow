@@ -135,7 +135,7 @@ def verify(destination: Path, expect: list[int]) -> dict:
 def _load_with_lerobot(destination: Path, expected: list[int]) -> str | None:
     """Load through the official package when importable; None when not installed."""
     try:
-        from lerobot import LeRobotDataset  # ty: ignore[unresolved-import]
+        from lerobot import LeRobotDataset  # ty: ignore[missing-module-member]
     except (ImportError, ModuleNotFoundError):
         return None
     dataset = LeRobotDataset(

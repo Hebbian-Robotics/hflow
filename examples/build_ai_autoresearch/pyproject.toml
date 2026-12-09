@@ -6,24 +6,24 @@ requires-python = ">=3.11"
 dependencies = [
     "duckdb>=2.0.0",
     "hflow",
-    "huggingface-hub>=1.31.0,<2",
+    "huggingface-hub>=2.5.0,<3",
     "pillow>=12.3.0",
     "pyarrow>=25.0.1",
     "pydantic>=2.13.4",
-    "typer>=0.27.2",
+    "cyclopts>=5.7.0",
 ]
 
 [project.optional-dependencies]
 training = [
-    "torch==2.10.0",
+    "torch>=2.10.0",
     "transformers>=5,<6",
-    "peft>=0.18,<0.19",
-    "torchvision==0.25.0",
+    "peft>=0.18,<1",
+    "torchvision>=0.25.0",
     "num2words>=0.5.14",
 ]
 
 [dependency-groups]
-dev = ["pytest>=9.1.1", "ruff>=0.16.4", "ty>=0.0.74"]
+dev = ["pytest>=9.1.1", "ruff>=0.16.4", "ty>=1.1.0"]
 
 [tool.uv]
 package = false
@@ -50,7 +50,7 @@ extra-paths = ["../.."]
 
 [tool.ty.rules]
 invalid-ignore-comment = "error"
-ignore-comment-unknown-rule = "error"
+unknown-rule-in-ignore-comment = "error"
 division-by-zero = "error"
 deprecated = "error"
 unused-ignore-comment = "error"

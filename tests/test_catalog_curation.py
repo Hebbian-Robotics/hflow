@@ -1638,6 +1638,7 @@ _SQL_REFUSED_AS_NOT_ONE_SELECT = [
     pytest.param("/* block */ ; -- line\nSHOW TABLES", id="comments-and-empty-statement-then-show"),
     pytest.param("\ufeffSHOW TABLES", id="byte-order-mark-then-show"),
     pytest.param("/* outer /* inner */ still outer */ SHOW TABLES", id="nested-comment-then-show"),
+    pytest.param("/* café */ SHOW TABLES", id="utf8-comment-then-show"),
 ]
 
 _SQL_ACCEPTED_AS_ONE_SELECT = [

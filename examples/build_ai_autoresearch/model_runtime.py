@@ -124,7 +124,7 @@ class CpuReferenceRuntime:
             for sample in samples:
                 image = self._image(sample, media_directory)
                 inputs = self._inputs(image, self._render())
-                generated = self.model.generate(  # ty: ignore[invalid-argument-type, missing-argument] -- upstream self protocol rejects its concrete model
+                generated = self.model.generate(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
                     pixel_values=inputs["pixel_values"],

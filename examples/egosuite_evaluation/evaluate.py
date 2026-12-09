@@ -30,7 +30,7 @@ from typing import Annotated, Any, NoReturn, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import hflow
-import typer
+from cyclopts import App, Parameter
 from inspect_ai import SampleSource, Task, eval_set
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log
@@ -1514,20 +1514,18 @@ def compare_summaries(summary_paths: Sequence[Path]) -> None:
         )
 
 
-def _positive_integer(value: int | None) -> int | None:
+def _positive_integer(_type: type[int], value: int | None) -> None:
     if value is None:
-        return None
+        return
     if value <= 0:
-        raise typer.BadParameter("must be a positive integer")
-    return value
+        raise ValueError("must be a positive integer")
 
 
-def _nonnegative_integer(value: int | None) -> int | None:
+def _nonnegative_integer(_type: type[int], value: int | None) -> None:
     if value is None:
-        return None
+        return
     if value < 0:
-        raise typer.BadParameter("must be a nonnegative integer")
-    return value
+        raise ValueError("must be a nonnegative integer")
 
 
 def _refuse_conflicting_frame_selection(
@@ -1535,15 +1533,14 @@ def _refuse_conflicting_frame_selection(
     samples_per_episode: int | None,
 ) -> None:
     if limit_per_episode is not None and samples_per_episode is not None:
-        raise typer.BadParameter(
-            "--limit-per-episode and --samples-per-episode are mutually exclusive",
-            param_hint="--samples-per-episode",
+        _exit_with_usage_error(
+            "--limit-per-episode and --samples-per-episode are mutually exclusive"
         )
 
 
 def _exit_with_usage_error(message: str) -> NoReturn:
-    typer.echo(f"Error: {message}", err=True)
-    raise typer.Exit(2)
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 def _default_output_directory(model: str, camera_view: CameraView) -> Path:
@@ -1650,54 +1647,52 @@ def _run_configuration(
     )
 
 
-InputPathsArgument = Annotated[list[Path], typer.Argument(help="MCAP files or directories")]
+InputPathsArgument = Annotated[list[Path], Parameter(help="MCAP files or directories")]
 FrameStrideOption = Annotated[
     int,
-    typer.Option(callback=_positive_integer, help="evaluate every Nth source frame; default 30"),
+    Parameter(validator=_positive_integer, help="evaluate every Nth source frame; default 30"),
 ]
 LimitPerEpisodeOption = Annotated[
     int | None,
-    typer.Option(
-        callback=_positive_integer, help="stop after this many selected frames per episode"
-    ),
+    Parameter(validator=_positive_integer, help="stop after this many selected frames per episode"),
 ]
 EpisodeCountOption = Annotated[
     int | None,
-    typer.Option(
-        callback=_positive_integer, help="select up to N input episodes deterministically"
-    ),
+    Parameter(validator=_positive_integer, help="select up to N input episodes deterministically"),
 ]
 SamplesPerEpisodeOption = Annotated[
     int | None,
-    typer.Option(
-        callback=_positive_integer,
+    Parameter(
+        validator=_positive_integer,
         help="randomly select up to N eligible frames per episode deterministically",
     ),
 ]
 SamplesPerHandCountOption = Annotated[
     int | None,
-    typer.Option(
-        callback=_positive_integer,
+    Parameter(
+        validator=_positive_integer,
         help="select up to N deterministic samples for each projected count (0, 1, and 2)",
     ),
 ]
 SampleSeedOption = Annotated[
     int,
-    typer.Option(
-        callback=_nonnegative_integer,
+    Parameter(
+        validator=_nonnegative_integer,
         help="seed for deterministic episode, frame, and class selection; default 42",
     ),
 ]
-MaxTokensOption = Annotated[int, typer.Option(callback=_positive_integer)]
-MaxRetriesOption = Annotated[int, typer.Option(callback=_positive_integer)]
-WorkersOption = Annotated[int, typer.Option(callback=_positive_integer)]
+MaxTokensOption = Annotated[int, Parameter(validator=_positive_integer)]
+MaxRetriesOption = Annotated[int, Parameter(validator=_positive_integer)]
+WorkersOption = Annotated[int, Parameter(validator=_positive_integer)]
 
-app = typer.Typer(add_completion=False, help=__doc__)
+app = App(help=__doc__, result_action="return_value")
 
 
-@app.command("labels", help="calculate projected hand-count labels without calling a model")
+@app.command(name="labels", help="calculate projected hand-count labels without calling a model")
 def labels_command(
     inputs: InputPathsArgument,
+    /,
+    *,
     camera: CameraView = CameraView.HEAD_LEFT,
     frame_stride: FrameStrideOption = 30,
     limit_per_episode: LimitPerEpisodeOption = None,
@@ -1736,9 +1731,11 @@ def labels_command(
         _exit_with_usage_error(str(error))
 
 
-@app.command("run", help="run the image-only VLM evaluation")
+@app.command(name="run", help="run the image-only VLM evaluation")
 def run_command(
     inputs: InputPathsArgument,
+    /,
+    *,
     camera: CameraView = CameraView.HEAD_LEFT,
     frame_stride: FrameStrideOption = 30,
     limit_per_episode: LimitPerEpisodeOption = None,
@@ -1749,7 +1746,7 @@ def run_command(
     model: str | None = os.environ.get("OPENAI_MODEL"),
     base_url: str | None = os.environ.get("OPENAI_BASE_URL"),
     api_key_env: str = "OPENAI_API_KEY",
-    allow_missing_api_key: Annotated[bool, typer.Option("--allow-missing-api-key")] = False,
+    allow_missing_api_key: bool = False,
     response_format: ResponseFormat = ResponseFormat.JSON_SCHEMA,
     temperature: float | None = None,
     max_tokens: MaxTokensOption = 512,
@@ -1789,8 +1786,8 @@ def run_command(
         _exit_with_usage_error(str(error))
 
 
-@app.command("compare", help="compare completed run summaries")
-def compare_command(summaries: list[Path]) -> None:
+@app.command(name="compare", help="compare completed run summaries")
+def compare_command(summaries: list[Path], /) -> None:
     try:
         compare_summaries(summaries)
     except (FileNotFoundError, RuntimeError, ValueError) as error:

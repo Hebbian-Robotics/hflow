@@ -24,12 +24,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from itertools import islice
 from pathlib import Path
-from typing import Any, assert_never, cast
+from typing import Annotated, Any, assert_never, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import duckdb
 import hflow
-import typer
+from cyclopts import App, Parameter
+from cyclopts.validators import Number
 from inspect_ai import SampleSource, Task, eval_set
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log
@@ -43,7 +44,6 @@ from inspect_ai.model import (
 from inspect_ai.scorer import Score, Scorer, Target, categorical, mean, scorer
 from inspect_ai.solver import TaskState
 from inspect_ai.util import JSONSchema
-from typer._click import exceptions as click_exceptions
 
 REPOSITORY_ROOT = str(Path(__file__).resolve().parents[2])
 if REPOSITORY_ROOT not in sys.path:
@@ -1028,120 +1028,94 @@ def build_evaluation_configuration(
     )
 
 
-app = typer.Typer(
-    help=__doc__,
-    no_args_is_help=True,
-    add_completion=False,
-)
+_ENUM_CHOICES = {
+    member.name: member.value
+    for enum_type in (DatasetVariant, SourceSelection, EvaluationTask, ResponseFormat)
+    for member in enum_type
+}
 
 
-@app.command("run", help="run an Inspect evaluation")
+def _enum_choice(name: str) -> str:
+    return _ENUM_CHOICES.get(name, name.lower())
+
+
+app = App(help=__doc__, help_on_error=True, result_action="return_value")
+
+
+@app.command(name="run", help="run an Inspect evaluation")
 def run_command(
-    dataset: DatasetVariant = typer.Option(
-        ...,
-        "--dataset",
-        help="Dataset variant to evaluate.",
-        case_sensitive=False,
-    ),
-    source: list[SourceSelection] | None = typer.Option(
-        None,
-        "--source",
-        help="repeat to select corpora; default: all three published corpora",
-        case_sensitive=False,
-    ),
-    task: list[EvaluationTask] | None = typer.Option(
-        None,
-        "--task",
-        help="repeat to select tasks; default: both published tasks",
-        case_sensitive=False,
-    ),
-    model: str | None = typer.Option(
-        None,
-        "--model",
-        envvar="OPENAI_MODEL",
-        help="Model name to evaluate (default: OPENAI_MODEL environment variable).",
-    ),
-    base_url: str | None = typer.Option(
-        None,
-        "--base-url",
-        envvar="OPENAI_BASE_URL",
-        help="Base URL for OpenAI-compatible endpoint (default: OPENAI_BASE_URL environment variable).",
-    ),
-    api_key_env: str = typer.Option(
-        "OPENAI_API_KEY",
-        "--api-key-env",
-        help="Environment variable name containing the API key.",
-    ),
-    allow_missing_api_key: bool = typer.Option(
-        False,
-        "--allow-missing-api-key",
-        help="Allow running without an API key.",
-    ),
-    response_format: ResponseFormat = typer.Option(
-        ResponseFormat.JSON_SCHEMA,
-        "--response-format",
-        help="Response format for model generation.",
-        case_sensitive=False,
-    ),
-    temperature: float | None = typer.Option(
-        None,
-        "--temperature",
-        help="Sampling temperature.",
-    ),
-    max_tokens: int = typer.Option(
-        32,
-        "--max-tokens",
-        min=1,
-        help="Maximum tokens per generation.",
-    ),
-    max_retries: int = typer.Option(
-        5,
-        "--max-retries",
-        min=1,
-        help="Maximum retry attempts on failure.",
-    ),
-    workers: int = typer.Option(
-        8,
-        "--workers",
-        min=1,
-        help="Worker concurrency.",
-    ),
-    limit: int | None = typer.Option(
-        None,
-        "--limit",
-        min=1,
-        help="evaluate only the first N pinned rows per source",
-    ),
-    data_directory: Path = typer.Option(
-        DEFAULT_DATA_DIRECTORY,
-        "--data-directory",
-        help="Directory where dataset files are stored.",
-    ),
-    download: bool = typer.Option(
-        False,
-        "--download",
-        help="Download dataset files if missing.",
-    ),
-    output: Path | None = typer.Option(
-        None,
-        "--output",
-        help="Directory to store evaluation run output.",
-    ),
-    label: str | None = typer.Option(
-        None,
-        "--label",
-        help="display label used by compare",
-    ),
-    hand_count_prompt: Path | None = typer.Option(
-        None,
-        "--hand-count-prompt",
-        help="Path to hand count prompt template.",
-    ),
-    active_manipulation_prompt: Path | None = typer.Option(
-        None,
-        "--active-manipulation-prompt",
-        help="Path to active manipulation prompt template.",
-    ),
+    *,
+    dataset: Annotated[
+        DatasetVariant, Parameter(help="Dataset variant to evaluate.", name_transform=_enum_choice)
+    ],
+    source: Annotated[
+        list[SourceSelection] | None,
+        Parameter(
+            help="repeat to select corpora; default: all three published corpora",
+            name_transform=_enum_choice,
+        ),
+    ] = None,
+    task: Annotated[
+        list[EvaluationTask] | None,
+        Parameter(
+            help="repeat to select tasks; default: both published tasks",
+            name_transform=_enum_choice,
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        Parameter(
+            help="Model name to evaluate (default: OPENAI_MODEL environment variable).",
+            env_var="OPENAI_MODEL",
+        ),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        Parameter(
+            help="Base URL for OpenAI-compatible endpoint (default: OPENAI_BASE_URL environment variable).",
+            env_var="OPENAI_BASE_URL",
+        ),
+    ] = None,
+    api_key_env: Annotated[
+        str, Parameter(help="Environment variable name containing the API key.")
+    ] = "OPENAI_API_KEY",
+    allow_missing_api_key: Annotated[
+        bool, Parameter(help="Allow running without an API key.")
+    ] = False,
+    response_format: Annotated[
+        ResponseFormat,
+        Parameter(
+            name="--response-format",
+            help="Response format for model generation.",
+            name_transform=_enum_choice,
+        ),
+    ] = ResponseFormat.JSON_SCHEMA,
+    temperature: Annotated[float | None, Parameter(help="Sampling temperature.")] = None,
+    max_tokens: Annotated[
+        int, Parameter(help="Maximum tokens per generation.", validator=Number(gte=1))
+    ] = 32,
+    max_retries: Annotated[
+        int, Parameter(help="Maximum retry attempts on failure.", validator=Number(gte=1))
+    ] = 5,
+    workers: Annotated[int, Parameter(help="Worker concurrency.", validator=Number(gte=1))] = 8,
+    limit: Annotated[
+        int | None,
+        Parameter(help="evaluate only the first N pinned rows per source", validator=Number(gte=1)),
+    ] = None,
+    data_directory: Annotated[
+        Path, Parameter(help="Directory where dataset files are stored.")
+    ] = DEFAULT_DATA_DIRECTORY,
+    download: Annotated[bool, Parameter(help="Download dataset files if missing.")] = False,
+    output: Annotated[
+        Path | None, Parameter(help="Directory to store evaluation run output.")
+    ] = None,
+    label: Annotated[str | None, Parameter(help="display label used by compare")] = None,
+    hand_count_prompt: Annotated[
+        Path | None, Parameter(help="Path to hand count prompt template.")
+    ] = None,
+    active_manipulation_prompt: Annotated[
+        Path | None, Parameter(help="Path to active manipulation prompt template.")
+    ] = None,
 ) -> None:
     configuration = build_evaluation_configuration(
         dataset=dataset,
@@ -1166,12 +1140,12 @@ def run_command(
     run_evaluation(configuration, download=download)
 
 
-@app.command("compare", help="compare completed run summaries")
+@app.command(name="compare", help="compare completed run summaries")
 def compare_command(
-    summaries: list[Path] = typer.Argument(
-        ...,
-        help="paths to evaluation run summary JSON files to compare",
-    ),
+    summaries: Annotated[
+        list[Path], Parameter(help="paths to evaluation run summary JSON files to compare")
+    ],
+    /,
 ) -> None:
     compare_summaries(summaries)
 
@@ -1179,12 +1153,7 @@ def compare_command(
 def main(argv: Sequence[str] | None = None) -> None:
     args = list(argv) if argv is not None else sys.argv[1:]
     try:
-        app(args=args, standalone_mode=False)
-    except typer.Exit as error:
-        sys.exit(error.exit_code)
-    except click_exceptions.ClickException as error:
-        error.show()
-        sys.exit(error.exit_code)
+        app(args)
     except (FileNotFoundError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(2)

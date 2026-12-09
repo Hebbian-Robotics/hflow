@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from httpx import Request, Response
+from httpx2 import Request, Response
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from lerobot_test_helpers import (
     V3_DATA_PATH_TEMPLATE,

@@ -117,7 +117,7 @@ _RAN_STATUSES = tuple(status.value for status in RAN_STATUSES)
 # advertise (issue #450, review of #453).
 _SUBQUERY_FORBIDDEN_LEADING_KEYWORDS = frozenset({"pragma", "describe", "show", "summarize"})
 # The first SQL identifier after any leading whitespace or comments.
-_LEADING_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LEADING_IDENTIFIER_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _column_ddl_for(directory_name: str) -> str:
@@ -649,23 +649,13 @@ def _leading_keyword(sql: str) -> str:
     asked for. Read-only introspection of an in-memory catalog was never the
     thing being kept out.
     """
-    stripped = sql.lstrip()
-    while True:
-        if stripped.startswith("--"):
-            newline = stripped.find("\n")
-            if newline == -1:
-                return ""
-            stripped = stripped[newline + 1 :].lstrip()
-            continue
-        if stripped.startswith("/*"):
-            end = stripped.find("*/")
-            if end == -1:
-                return ""
-            stripped = stripped[end + 2 :].lstrip()
-            continue
-        break
-    match = _LEADING_IDENTIFIER_RE.match(stripped)
-    return match.group(0).lower() if match else ""
+    # DuckDB's tokenizer understands nested comments and reports UTF-8 byte offsets.
+    encoded_sql = sql.encode()
+    for offset, token_type in duckdb.tokenize(sql):
+        if token_type is not duckdb.token_type.comment:
+            match = _LEADING_IDENTIFIER_RE.match(encoded_sql, offset)
+            return match.group(0).decode("ascii").lower() if match else ""
+    return ""
 
 
 def reject_non_single_select(sql: str) -> None:
@@ -695,10 +685,8 @@ def reject_non_single_select(sql: str) -> None:
         # labels them SELECT, and DESCRIBE/SHOW/SUMMARIZE even parse cleanly
         # as subqueries. This leading-keyword refusal is what keeps the gate in
         # step with what the endpoints advertise. Read the keyword off the
-        # parsed statement, not the raw input: the parser drops empty
-        # statements, a byte-order mark and nested block comments, so
-        # ``; SHOW TABLES`` or ``/* a /* b */ c */ SHOW TABLES`` would
-        # otherwise hide it.
+        # parsed statement so leading empty statements and a byte-order mark
+        # are handled by the parser. Tokenization skips any retained comments.
         if _leading_keyword(statements[0].query) in _SUBQUERY_FORBIDDEN_LEADING_KEYWORDS:
             raise NonSingleSelectQueryError("sql must be exactly one read-only SELECT statement")
     finally:
