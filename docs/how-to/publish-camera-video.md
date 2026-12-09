@@ -49,6 +49,10 @@ A declared camera topic with no messages has nothing to mux, so it gets only
 `<topic>/video_frame_count` of 0: no artifact, no `video_fps`, and no
 `video_start_s`.
 
+A camera with one message gets a frame count of 1 and, when the episode records
+time bounds, a `video_start_s` offset. A single frame has no inter-frame interval,
+so it produces no MP4 or `video_fps`.
+
 ## 3. Play it next to the evidence
 
 `hflow serve` serves every cataloged artifact by name, so the MP4 streams
