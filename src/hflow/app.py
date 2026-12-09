@@ -1170,6 +1170,48 @@ def _apply_gate(registered: RegisteredCheck, run: "CheckRunReport") -> None:
             )
 
 
+def _reconcile_quarantine_tags(
+    prior_tags: Sequence[str] | None,
+    current_tags: Sequence[str],
+    checks: Sequence["CheckRunReport"],
+    *,
+    partial_meta_run: bool,
+) -> list[str]:
+    """Reconcile prior cataloged quarantine tags with the current invocation's outcomes.
+
+    Partial metadata runs (including runs where ``Stage.META`` was omitted) replace
+    prior decisions only for checks that produced a result and retain all other
+    prior tags. Full metadata runs retain prior tags only for critical checks that
+    errored in this invocation, dropping removed, superseded, and newly non-critical
+    checks. Preserves tag ordering and deduplicates entries.
+    """
+    if prior_tags is None:
+        return list(current_tags)
+    if partial_meta_run:
+        successfully_rechecked_names = {run.check.name for run in checks if run.result is not None}
+        retained_tags = [
+            tag
+            for tag in prior_tags
+            if not (
+                tag.startswith("quarantined:")
+                and tag.removeprefix("quarantined:") in successfully_rechecked_names
+            )
+        ]
+    else:
+        errored_critical_check_names = {
+            run.check.name
+            for run in checks
+            if run.check.critical and run.status is CheckStatus.ERROR
+        }
+        retained_tags = [
+            tag
+            for tag in prior_tags
+            if tag.startswith("quarantined:")
+            and tag.removeprefix("quarantined:") in errored_critical_check_names
+        ]
+    return list(dict.fromkeys([*retained_tags, *current_tags]))
+
+
 def _status_mark(status: CheckStatus) -> str:
     match status:
         case CheckStatus.PASSED:
@@ -2869,56 +2911,27 @@ class App:
                         run.result.tags.append(f"failed:{registered.name}")
 
             # Quarantine gate for labels/media: meta's in-memory result when
-            # it ran completely in this invocation; otherwise combine it with
-            # the episode's latest cataloged state. A partial meta run replaces
-            # a selected check's prior quarantine only when that check actually
-            # produced a result. Unselected and errored gates retain their last
-            # known state, so selecting one check cannot silently clear another
-            # gate. On a full run, carry over only the quarantine tags for critical
-            # checks that ran in this invocation and errored, so an infrastructure
-            # crash does not silently clear an existing quarantine while still dropping
-            # tags for checks no longer registered, checks that were superseded, or
-            # checks changed to non-critical. No catalog row means no known quarantine.
-            errored_critical_check_names = {
-                run.check.name
-                for run in report.checks
-                if run.check.critical and run.status is CheckStatus.ERROR
-            }
-            if (
-                Stage.META not in enabled_stages
-                or isinstance(registered_step_selection, SelectedRegisteredSteps)
-                or errored_critical_check_names
-            ):
+            # it ran completely without critical errors; otherwise combine it
+            # with the episode's latest cataloged state. No catalog row means
+            # no known quarantine.
+            partial_meta_run = Stage.META not in enabled_stages or isinstance(
+                registered_step_selection, SelectedRegisteredSteps
+            )
+            has_errored_critical_check = any(
+                run.check.critical and run.status is CheckStatus.ERROR for run in report.checks
+            )
+            if partial_meta_run or has_errored_critical_check:
                 if quarantine_history is not None:
                     carried_tags = quarantine_history.quarantine_tags(episode_id)
                 else:
                     with QuarantineHistory(self.workspace.catalog_root) as history:
                         carried_tags = history.quarantine_tags(episode_id)
-                if carried_tags is not None:
-                    if Stage.META not in enabled_stages or isinstance(
-                        registered_step_selection, SelectedRegisteredSteps
-                    ):
-                        successfully_rechecked_names = {
-                            run.check.name for run in report.checks if run.result is not None
-                        }
-                        retained_tags = [
-                            tag
-                            for tag in carried_tags
-                            if not (
-                                tag.startswith("quarantined:")
-                                and tag.removeprefix("quarantined:") in successfully_rechecked_names
-                            )
-                        ]
-                    else:
-                        retained_tags = [
-                            tag
-                            for tag in carried_tags
-                            if tag.startswith("quarantined:")
-                            and tag.removeprefix("quarantined:") in errored_critical_check_names
-                        ]
-                    report.quarantine_tags = list(
-                        dict.fromkeys([*retained_tags, *report.quarantine_tags])
-                    )
+                report.quarantine_tags = _reconcile_quarantine_tags(
+                    carried_tags,
+                    report.quarantine_tags,
+                    report.checks,
+                    partial_meta_run=partial_meta_run,
+                )
             quarantine_skip = (
                 SkippedByQuarantine(tuple(report.quarantine_tags)) if report.quarantined else None
             )
