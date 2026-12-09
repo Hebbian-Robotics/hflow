@@ -875,6 +875,7 @@ def test_cli_help_lists_commands_and_parameters(capsys: pytest.CaptureFixture[st
         "--task",
         "--model",
         "--base-url",
+        "--response-format",
         "--max-tokens",
         "--limit",
     ):
@@ -884,7 +885,7 @@ def test_cli_help_lists_commands_and_parameters(capsys: pytest.CaptureFixture[st
     assert "summaries" in capsys.readouterr().out.lower()
 
 
-def test_cli_repeated_source_and_task_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_builds_configuration_from_documented_options(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_configurations: list[EvaluationConfiguration] = []
 
     def fake_run_evaluation(
@@ -913,11 +914,14 @@ def test_cli_repeated_source_and_task_preserved(monkeypatch: pytest.MonkeyPatch)
         "test-model",
         "--base-url",
         "http://localhost:8000/v1",
+        "--response-format",
+        "json-object",
     ]
     evaluate_app(arguments)
 
     assert len(captured_configurations) == 1
     config = captured_configurations[0]
+    assert config.response_format is ResponseFormat.JSON_OBJECT
     assert config.selected_sources == (SourceSelection.BUILD_AI, SourceSelection.EGO4D)
     assert config.selected_tasks == (
         EvaluationTask.HAND_COUNT,

@@ -1084,7 +1084,11 @@ def run_command(
     ] = False,
     response_format: Annotated[
         ResponseFormat,
-        Parameter(help="Response format for model generation.", name_transform=_enum_choice),
+        Parameter(
+            name="--response-format",
+            help="Response format for model generation.",
+            name_transform=_enum_choice,
+        ),
     ] = ResponseFormat.JSON_SCHEMA,
     temperature: Annotated[float | None, Parameter(help="Sampling temperature.")] = None,
     max_tokens: Annotated[
