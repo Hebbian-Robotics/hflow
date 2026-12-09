@@ -1076,7 +1076,11 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     def declares_a_ghost(ep: hflow.Episode) -> hflow.EnrichmentResult:
         return hflow.EnrichmentResult(
             labels={"ghost_step_label": "kept"},
-            artifacts={"ghost": tmp_path / "never-written.png", "written": written_artifact},
+            artifacts={
+                "ghost": tmp_path / "never-written.png",
+                "second_ghost": tmp_path / "also-missing.png",
+                "written": written_artifact,
+            },
         )
 
     @app.enrich(version="1")
@@ -1086,7 +1090,9 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     report = asyncio.run(app.process(episode_file, record=True))
     enrichment_run, sibling_run = report.enrichments
     assert enrichment_run.status is hflow.CheckStatus.ERROR
-    assert "never-written.png" in (enrichment_run.error or "")
+    error = enrichment_run.error
+    assert error is not None
+    assert error.index("never-written.png") < error.index("also-missing.png")
     assert Path(enrichment_run.artifact_uris["written"]).read_text() == "real output"
     assert "ghost" not in enrichment_run.artifact_uris
     assert sibling_run.status is hflow.CheckStatus.MEASURED
@@ -1108,13 +1114,14 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     assert "artifact/ghost" not in cataloged
     assert report.has_errors
     assert not report.quarantined
-    (record,) = caplog.records
-    assert record.levelno == logging.ERROR
-    assert "declares_a_ghost" in record.getMessage()
-    assert str(report.canonical_path) in record.getMessage()
-    assert "FileNotFoundError:" in record.getMessage()
-    assert "never-written.png" in record.getMessage()
-    assert "Traceback" not in record.getMessage()
+    first_error, second_error = caplog.records
+    assert "also-missing.png" in second_error.getMessage()
+    assert first_error.levelno == logging.ERROR
+    assert "declares_a_ghost" in first_error.getMessage()
+    assert str(report.canonical_path) in first_error.getMessage()
+    assert "FileNotFoundError:" in first_error.getMessage()
+    assert "never-written.png" in first_error.getMessage()
+    assert "Traceback" not in first_error.getMessage()
     assert capsys.readouterr().out == ""
 
 
