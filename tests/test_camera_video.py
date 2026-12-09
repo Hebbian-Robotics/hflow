@@ -76,7 +76,7 @@ def test_camera_video_on_a_camera_less_episode_records_nothing(tmp_path: Path) -
 
     report = asyncio.run(app.test(source, verbose=False))
 
-    (video_run,) = [run for run in report.enrichments if run.enrichment.name == "camera_video"]
+    (video_run,) = report.enrichments
     assert video_run.status is hflow.CheckStatus.MEASURED, video_run.error
     assert video_run.result == hflow.EnrichmentResult()
 
