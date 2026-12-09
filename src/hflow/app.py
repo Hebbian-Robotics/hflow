@@ -36,6 +36,12 @@ from typing import TYPE_CHECKING, Generic, NewType, TypeVar, assert_never
 if TYPE_CHECKING:
     from hflow.runtime import BundlePaths
 
+from hflow._artifact_publication import (
+    ArtifactPublication,
+    ArtifactPublicationFailed,
+    ArtifactPublished,
+    publish_enrichment_artifacts,
+)
 from hflow._pipeline_loader import DEFAULT_APP_VARIABLE as DEFAULT_APP_VARIABLE
 from hflow._pipeline_loader import ApplicationDiscovery as ApplicationDiscovery
 from hflow._pipeline_loader import NoApplicationDefined as NoApplicationDefined
@@ -946,6 +952,41 @@ def _execute_enrichment(
     return EnrichmentRunReport(
         enrichment=registered_enrichment, outcome=outcome, duration_s=duration_s
     )
+
+
+def _record_artifact_publications(
+    enrichment_run: EnrichmentRunReport,
+    enrichment_result: EnrichmentResult,
+    publications: Sequence[ArtifactPublication],
+    canonical_path: Path,
+) -> None:
+    """Fold one step's artifact publications into its run report.
+
+    Published URIs are kept even when a sibling artifact fails, and a failure
+    turns the step into ``PublishFailed`` so its labels are still recorded.
+    """
+    publication_errors: list[str] = []
+    for publication in publications:
+        match publication:
+            case ArtifactPublished(artifact_name=artifact_name, uri=uri):
+                enrichment_run.artifact_uris[artifact_name] = uri
+            case ArtifactPublicationFailed():
+                publication_errors.append(publication.error)
+                logger.error(
+                    "Enrichment %s errored on episode %s: artifact %r at %s "
+                    "could not be published: %s",
+                    enrichment_run.enrichment.name,
+                    canonical_path,
+                    publication.artifact_name,
+                    publication.artifact_path,
+                    publication.exception_summary,
+                )
+            case _ as unreachable:
+                assert_never(unreachable)
+    if publication_errors:
+        enrichment_run.outcome = PublishFailed(
+            result=enrichment_result, error="\n".join(publication_errors)
+        )
 
 
 def _check_run_rows(report: "ProcessReport") -> list[CheckRunRow]:
@@ -2915,78 +2956,19 @@ class App:
             enrichment_result = enrichment_run.result
             if enrichment_result is None:
                 continue
-            for artifact_name, artifact_path in enrichment_result.artifacts.items():
-                try:
-                    resolved_artifact_path = artifact_path.resolve()
-                    try:
-                        resolved_artifact_path.relative_to(scratch_dir.resolve())
-                        artifact_is_scratch_bound = True
-                    except ValueError:
-                        artifact_is_scratch_bound = False
-
-                    step_directory = (
-                        f"{_sanitize_topic(enrichment_run.enrichment.name)}-"
-                        f"{enrichment_run.enrichment.version}"
-                    )
-                    artifact_name_digest = hashlib.sha256(artifact_name.encode()).hexdigest()[:8]
-
-                    if artifact_is_scratch_bound:
-                        with resolved_artifact_path.open("rb") as artifact_stream:
-                            artifact_content_digest = hashlib.file_digest(
-                                artifact_stream, "sha256"
-                            ).hexdigest()
-                        artifact_key = (
-                            f"artifacts/{step_directory}/{_sanitize_topic(artifact_name)}-"
-                            f"{artifact_name_digest}/{artifact_content_digest}/"
-                            f"{artifact_path.name}"
-                        )
-                    else:
-                        try:
-                            artifact_relative_path = resolved_artifact_path.relative_to(
-                                run_dir.resolve()
-                            )
-                            artifact_key = artifact_relative_path.as_posix()
-                        except ValueError:
-                            # Preserve the established key layout for already-durable
-                            # artifacts; only scratch-bound outputs need content addressing.
-                            artifact_key = (
-                                f"artifacts/{step_directory}/{_sanitize_topic(artifact_name)}-"
-                                f"{artifact_name_digest}/{artifact_path.name}"
-                            )
-
-                    enrichment_run.artifact_uris[artifact_name] = run_storage_root.publish(
-                        resolved_artifact_path, artifact_key
-                    )
-                except Exception as error:
-                    # A missing or unreadable artifact file is the STEP's
-                    # failure (user code declared a path it never wrote), not
-                    # the run's: record it like any other step error and keep
-                    # every other step's completed results.
-                    publish_error = (
-                        f"artifact {artifact_name!r} at {artifact_path} could not be "
-                        f"published:\n{traceback.format_exc(limit=4)}"
-                    )
-                    combined_error = (
-                        f"{enrichment_run.error}\n{publish_error}"
-                        if enrichment_run.error
-                        else publish_error
-                    )
-                    enrichment_result_so_far = enrichment_run.result
-                    enrichment_run.outcome = (
-                        PublishFailed(result=enrichment_result_so_far, error=combined_error)
-                        if enrichment_result_so_far is not None
-                        else Errored(combined_error)
-                    )
-                    logger.error(
-                        "Enrichment %s errored on episode %s: artifact %r at %s "
-                        "could not be published: %s: %s",
-                        enrichment_run.enrichment.name,
-                        canonical_path,
-                        artifact_name,
-                        artifact_path,
-                        type(error).__name__,
-                        error,
-                    )
+            _record_artifact_publications(
+                enrichment_run,
+                enrichment_result,
+                publish_enrichment_artifacts(
+                    step_name=enrichment_run.enrichment.name,
+                    step_version=enrichment_run.enrichment.version,
+                    artifacts=enrichment_result.artifacts,
+                    storage_root=run_storage_root,
+                    scratch_dir=scratch_dir,
+                    run_dir=run_dir,
+                ),
+                canonical_path,
+            )
 
         # Assembled even when not recording, so the dev loop refuses a key
         # collision on episode one instead of at the first curation query.

@@ -1069,25 +1069,59 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     )
     app = hflow.App("artifact-crash", data_root=tmp_path / "data", default_checks=())
 
+    written_artifact = tmp_path / "written.txt"
+    written_artifact.write_text("real output")
+
     @app.enrich(version="1")
     def declares_a_ghost(ep: hflow.Episode) -> hflow.EnrichmentResult:
-        return hflow.EnrichmentResult(artifacts={"ghost": tmp_path / "never-written.png"})
+        return hflow.EnrichmentResult(
+            labels={"ghost_step_label": "kept"},
+            artifacts={
+                "ghost": tmp_path / "never-written.png",
+                "second_ghost": tmp_path / "also-missing.png",
+                "written": written_artifact,
+            },
+        )
+
+    @app.enrich(version="1")
+    def completes_normally(ep: hflow.Episode) -> hflow.EnrichmentResult:
+        return hflow.EnrichmentResult(labels={"sibling_step_label": "kept"})
 
     report = asyncio.run(app.process(episode_file, record=True))
-    (enrichment_run,) = report.enrichments
+    enrichment_run, sibling_run = report.enrichments
     assert enrichment_run.status is hflow.CheckStatus.ERROR
-    assert "never-written.png" in (enrichment_run.error or "")
+    error = enrichment_run.error
+    assert error is not None
+    assert error.index("never-written.png") < error.index("also-missing.png")
+    assert Path(enrichment_run.artifact_uris["written"]).read_text() == "real output"
+    assert "ghost" not in enrichment_run.artifact_uris
+    assert sibling_run.status is hflow.CheckStatus.MEASURED
     assert report.catalog_entry is not None
     assert report.catalog_entry.written
+    connection = hflow.open_catalog_connection(app.workspace.catalog_root)
+    try:
+        cataloged = dict(
+            connection.execute(
+                "SELECT key, value_text FROM measurements_latest WHERE episode_id = ?",
+                [report.catalog_entry.episode_id],
+            ).fetchall()
+        )
+    finally:
+        connection.close()
+    assert cataloged["ghost_step_label"] == "kept"
+    assert cataloged["sibling_step_label"] == "kept"
+    assert cataloged["artifact/written"] == enrichment_run.artifact_uris["written"]
+    assert "artifact/ghost" not in cataloged
     assert report.has_errors
     assert not report.quarantined
-    (record,) = caplog.records
-    assert record.levelno == logging.ERROR
-    assert "declares_a_ghost" in record.getMessage()
-    assert str(report.canonical_path) in record.getMessage()
-    assert "FileNotFoundError:" in record.getMessage()
-    assert "never-written.png" in record.getMessage()
-    assert "Traceback" not in record.getMessage()
+    first_error, second_error = caplog.records
+    assert "also-missing.png" in second_error.getMessage()
+    assert first_error.levelno == logging.ERROR
+    assert "declares_a_ghost" in first_error.getMessage()
+    assert str(report.canonical_path) in first_error.getMessage()
+    assert "FileNotFoundError:" in first_error.getMessage()
+    assert "never-written.png" in first_error.getMessage()
+    assert "Traceback" not in first_error.getMessage()
     assert capsys.readouterr().out == ""
 
 
