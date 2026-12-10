@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -10,22 +9,9 @@ from media_test_helpers import decoded_frame_count, run_ffmpeg
 
 import hflow.video as video
 
-_FFMPEG = shutil.which("ffmpeg")
-_FFPROBE = shutil.which("ffprobe")
-_requires_system_ffmpeg = pytest.mark.skipif(
-    _FFMPEG is None or _FFPROBE is None,
-    reason="system ffmpeg/ffprobe required for remux concurrency regression",
-)
 
-
-@_requires_system_ffmpeg
-def test_concurrent_remuxes_match_single_process_reference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert _FFMPEG is not None
-    system_ffmpeg = Path(_FFMPEG)
-    monkeypatch.setattr(video, "ffmpeg_path", lambda: system_ffmpeg)
-
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
+def test_concurrent_remuxes_match_single_process_reference(tmp_path: Path) -> None:
     encoded = run_ffmpeg(
         "-hide_banner",
         "-loglevel",
