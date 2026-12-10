@@ -19,7 +19,7 @@ from mcap_test_helpers import (
 )
 
 from hflow.cli import main as cli_main
-from hflow.doctor import DiagnosticLevel, _unreadable_message, diagnose
+from hflow.doctor import DiagnosticCode, DiagnosticLevel, _unreadable_message, diagnose
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
 
@@ -772,3 +772,26 @@ def test_duplicate_metadata_record_is_reported_by_doctor(tmp_path: Path) -> None
     assert dup_finding.level is DiagnosticLevel.ERROR
     assert "episode/v1" in dup_finding.message
     assert "2 occurrences" in dup_finding.message
+
+
+def test_finding_codes_and_suppressed_counts_use_public_diagnostic_code(tmp_path: Path) -> None:
+    import hflow
+
+    assert hflow.DiagnosticCode is DiagnosticCode
+    path = tmp_path / "out_of_order.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream)
+        writer.start(profile="", library="test")
+        schema_id = writer.register_schema(name="dummy", encoding="json", data=b"{}")
+        channel_id = writer.register_channel(
+            topic="/state", message_encoding="json", schema_id=schema_id
+        )
+        for log_time in (500, 400, 300, 200, 100):
+            writer.add_message(channel_id, log_time=log_time, data=b"{}", publish_time=log_time)
+        writer.finish()
+
+    report = diagnose(path)
+    assert all(isinstance(finding.code, DiagnosticCode) for finding in report.findings)
+    assert DiagnosticCode.TOPIC_TIME_ORDER in {finding.code for finding in report.findings}
+    assert report.suppressed_counts.get(DiagnosticCode.TOPIC_TIME_ORDER) == 1
+    assert report.suppressed_counts.get("topic-time-order") == 1
