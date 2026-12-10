@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: cargo install lychee --version 0.24.2 --locked
-      - run: git ls-files -z '*.md' ':!references/mcap-spec.md' | xargs -0 lychee --offline --include-fragments
+      - run: git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments
 
   examples:
     runs-on: nscloud-ubuntu-24.04-amd64-4x16

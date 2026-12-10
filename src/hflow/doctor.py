@@ -38,7 +38,7 @@ from hflow.format import (
 )
 from hflow.storage import fetch_uri
 
-# Every complete MCAP file starts and ends with these bytes (references/mcap-spec.md, "Magic").
+# Every complete MCAP file starts and ends with these bytes (MCAP spec, "Magic").
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 _MAX_FINDINGS_PER_CODE = 3

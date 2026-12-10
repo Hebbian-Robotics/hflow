@@ -289,7 +289,7 @@ CI checks local Markdown links and the generated Doctor finding table. Run
 the same documentation checks locally:
 
 ```bash
-git ls-files -z '*.md' ':!references/mcap-spec.md' | xargs -0 lychee --offline --include-fragments
+git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments
 uv run --locked python scripts/update_doctor_reference.py --check
 ```
 

@@ -20,8 +20,8 @@ Output directory contents:
   the ``HFLOW_USER_DIR`` environment variable (default ``/opt/user``).
 - ``DEPLOY.md`` -- concrete instructions: where dags/ and user/ go per
   platform, the ``AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST`` JSON for
-  self-managed deployments (references/airflow3-notes.md, "DAG bundles"), the
-  external-python venv's package list, and the environment the DAG expects.
+  self-managed deployments, the external-python venv's package list, and the
+  environment the DAG expects.
 
 The data root is either an absolute filesystem path every worker sees or a
 supported object-store prefix. Object roots use hflow's obstore-backed
@@ -58,9 +58,7 @@ from hflow.storage import _refuse_unusable_file_path, is_bucket_url, parse_stora
 # drop-in there too; every platform can override it (--venv-python).
 DEFAULT_DEPLOY_VENV_PYTHON = "/opt/venvs/user/bin/python"
 
-# What the external-python venv must contain besides the user's requirements
-# (references/airflow3-notes.md, "External-python": virtualenv preinstalled;
-# pendulum + lazy_object_proxy for the operator's datetime context probes).
+# What the external-python venv must contain besides the user's requirements.
 # One owner with the Compose renderer, and pinned: an unpinned pendulum here
 # against a pinned one there is a task that fails its bootstrap probe on one
 # deployment path only. virtualenv and lazy_object_proxy are deliberately
