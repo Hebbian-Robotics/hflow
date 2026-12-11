@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         open_catalog_connection,
         stale_episodes,
     )
-    from hflow.doctor import DiagnosticLevel, DoctorReport, Finding, diagnose
+    from hflow.doctor import DiagnosticCode, DiagnosticLevel, DoctorReport, Finding, diagnose
     from hflow.episode import ChannelData, DecodedMessageBatch, Episode, ExtractedFrame
     from hflow.fingerprints import (
         ContractFingerprint,
@@ -227,6 +227,7 @@ _ATTRIBUTE_NAMES_BY_MODULE: dict[str, tuple[str, ...]] = {
         "stale_episodes",
     ),
     "hflow.doctor": (
+        "DiagnosticCode",
         "DiagnosticLevel",
         "DoctorReport",
         "Finding",
@@ -410,6 +411,7 @@ __all__ = [
     "DerivedChannel",
     "DerivedChannelManifest",
     "DerivedSeries",
+    "DiagnosticCode",
     "DiagnosticLevel",
     "DoctorReport",
     "EnrichmentOutcome",

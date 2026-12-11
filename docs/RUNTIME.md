@@ -581,5 +581,3 @@ Two consequences to act on:
 - [Catalog and curation](./CATALOG.md): querying what the runs recorded
 - [How HFlow fits the robotics data stack](./INTEGRATIONS.md): the boundary
   between HFlow, Airflow, object storage, and downstream tools
-- [`references/airflow3-notes.md`](../references/airflow3-notes.md): the
-  cited Airflow 3.3.1 facts the bundle encodes

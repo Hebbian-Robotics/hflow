@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from hflow.doctor import _DiagnosticCode
+from hflow.doctor import DiagnosticCode
 
 _BEGIN = "<!-- BEGIN GENERATED DOCTOR FINDINGS -->"
 _END = "<!-- END GENERATED DOCTOR FINDINGS -->"
@@ -25,7 +25,7 @@ def main() -> int:
             "|---|---|---|",
             *(
                 f"| `{code.value}` | {code.level.value} | {code.description} |"
-                for code in _DiagnosticCode
+                for code in DiagnosticCode
             ),
         ]
     )

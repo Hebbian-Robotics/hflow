@@ -230,8 +230,7 @@ def test_code_smuggling_values_are_refused(config: DeployConfig, tmp_path: Path)
 
 def test_deploy_md_contents(config: DeployConfig, tmp_path: Path) -> None:
     deploy_md = render_deploy_bundle(config, tmp_path / "deploy").deploy_md.read_text()
-    # The self-managed bundle-config JSON, verbatim from the shared constant
-    # (references/airflow3-notes.md, "DAG bundles").
+    # The self-managed bundle-config JSON, verbatim from the shared constant.
     assert DAG_BUNDLE_CONFIG_LIST_JSON in deploy_md
     assert "AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST" in deploy_md
     assert "my_pipeline_ingest" in deploy_md

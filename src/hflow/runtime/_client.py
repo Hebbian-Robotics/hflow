@@ -1,6 +1,6 @@
 """Airflow REST API v2 client.
 
-Facts this encodes (references/airflow3-notes.md):
+Airflow 3.x API contracts this encodes:
 
 - Every ``/api/v2`` request carries ``Authorization: Bearer <JWT>``; the token
   comes from ``POST {base}/auth/token`` (NOT under ``/api/v2``) with
