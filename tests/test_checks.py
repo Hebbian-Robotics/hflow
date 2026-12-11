@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import math
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -21,6 +20,8 @@ from mcap_test_helpers import write_compressed_video_mcap
 
 import hflow
 import hflow.checks as checks_module
+from hflow.app import _raise_if_measurement_keys_claim_artifact_namespace
+from hflow.catalog import _normalized_measurements
 from hflow.checks import (
     action_integrity,
     action_rate,
@@ -120,12 +121,8 @@ def test_builtin_check_contract(
         assert isinstance(result, hflow.CheckResult)
         assert result.verdict is None, f"{check_name} must emit evidence only (verdict=None)"
         assert result.measurements, f"{check_name} returned no measurements"
-        for key, value in result.measurements.items():
-            assert isinstance(key, str)
-            assert key
-            assert not key.startswith("artifact/"), f"{check_name} used reserved prefix: {key}"
-            if isinstance(value, float):
-                assert math.isfinite(value), f"{check_name} emitted non-finite {key}={value!r}"
+        normalized = _normalized_measurements(check_name, result.measurements)
+        _raise_if_measurement_keys_claim_artifact_namespace((check_name, key) for key in normalized)
         if check_name in _STREAMING_BUILTIN_CHECKS:
             assert episode._channel_data_by_id == {}, (
                 f"{check_name} materialized channels into _channel_data_by_id"
