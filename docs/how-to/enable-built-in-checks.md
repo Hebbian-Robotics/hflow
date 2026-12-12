@@ -76,7 +76,7 @@ app = hflow.App("my-pipeline")
 # content_digest, and media_digest already run.
 app.check(version="1")(joint_discontinuity)
 app.check(version="1")(idle_fraction)
-app.check(version="1")(action_integrity)
+app.check(version="2")(action_integrity)
 ```
 
 To pass configuration, bind it -- either with `functools.partial` or a wrapper,
@@ -152,7 +152,7 @@ query later rather than pass/fail decisions baked into your corpus.
 | `idle_fraction` | How much of the episode had nothing moving? |
 | `camera_signal_quality` | Coding range, range-gated exposure, impulse noise, and stillness. Shares the same one ffmpeg decode pass per camera per episode as `camera_frame_stats` -- the instrument's raw output is cached in the workdir, so registering both checks against one episode pays a single decode, not two. |
 | `camera_stability` | How much footage is shaky rather than deliberately moving. Needs the `motion` extra. |
-| `action_integrity` | Are the recorded values sound -- no NaNs, no publisher stalls repeating a sample, no dimension that never moves? |
+| `action_integrity` | Are the recorded values sound? NaN and infinity are counted separately from stalls, which require repeated finite samples. Also checks for dimensions that never move. |
 | `trajectory_metrics` | How far and fast did it move, how much stood still, was it still settling when recording stopped? |
 | `trajectory_segments` | When inside the episode did it hold still, change direction sharply, or hit peak speed? |
 | `keyframe_interval` | How seekable is the footage, and can it be cut without re-encoding? |
