@@ -1775,9 +1775,9 @@ async def action_integrity(
       usually a miswired or unpublished channel rather than a task that held
       one axis still.
 
-    Equality is exact IEEE, deliberately: a tolerance would dissolve the very
-    runs this looks for, and NaN != NaN correctly breaks a run rather than
-    extending it. Run this on raw channels only -- a resampled channel carrying
+    Frozen runs require exactly equal finite samples. A sample containing NaN
+    or infinity breaks the run and still contributes to the non-finite counts.
+    Run this on raw channels only -- a resampled channel carrying
     a hold policy manufactures exactly-repeated samples, which is a fabricated
     frozen run rather than a recorded one. An empty selected field records
     only ``integrity_sample_count``; absent components are not frozen values.
@@ -1819,9 +1819,8 @@ def _measure_action_integrity(
         f"{topic}/frozen_run_min_fraction": min_frozen_run_fraction,
     }
 
-    # A step is frozen when every dimension repeats exactly. NaN != NaN, so a
-    # non-finite sample breaks the run instead of silently extending it.
-    repeats_previous = np.all(samples[1:] == samples[:-1], axis=1)
+    previous = samples[:-1]
+    repeats_previous = np.all(np.isfinite(previous) & (samples[1:] == previous), axis=1)
     frozen_intervals = _mask_run_intervals(
         stamps_ns,
         repeats_previous,
