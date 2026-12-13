@@ -98,6 +98,27 @@ def _assert_all_measurements_finite(*results: CheckResult) -> None:
                 assert math.isfinite(value), f"{key} left the check non-finite"
 
 
+@pytest.mark.parametrize("nonfinite", [float("inf"), float("-inf")])
+def test_action_integrity_breaks_frozen_runs_at_repeated_infinities(
+    tmp_path: Path, nonfinite: float
+) -> None:
+    stamps = [index * NS_PER_S for index in range(7)]
+    positions = [1.0, 1.0, nonfinite, nonfinite, 2.0, 2.0, 2.0]
+    with _joint_states_episode(tmp_path / "infinite.mcap", stamps, positions) as episode:
+        result = asyncio.run(action_integrity(episode))
+
+    assert result.measurements[f"{TOPIC}/inf_count"] == 2
+    assert result.measurements[f"{TOPIC}/frozen_run_count"] == 2
+    assert result.measurements[f"{TOPIC}/frozen_longest_run_fraction"] == pytest.approx(2 / 6)
+    assert result.measurements[f"{TOPIC}/frozen_step_pct"] == pytest.approx(50.0)
+    assert [
+        (interval.start_ns, interval.end_ns, interval.label) for interval in result.intervals
+    ] == [
+        (0, NS_PER_S, f"frozen:{TOPIC}"),
+        (4 * NS_PER_S, 6 * NS_PER_S, f"frozen:{TOPIC}"),
+    ]
+
+
 def test_duplicate_stamp_stream_refuses_instead_of_reporting_zero_violations(
     tmp_path: Path,
 ) -> None:
