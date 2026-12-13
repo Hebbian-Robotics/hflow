@@ -22,7 +22,9 @@ consumed from the ``_lerobot_cache`` artifacts that entry point writes.
 Failures fail before any publishable output is written: mixed source
 repositories or revisions, missing provenance, missing source episodes,
 duplicate selections, and incompatible feature schemas all abort without
-replacing a previously valid destination.
+replacing a previously valid destination. Publication is interruption-safe:
+the destination holds either the previous export or the new one, and
+overlapping exports to one destination each stage in their own directory.
 
 Uploading to the Hugging Face Hub is out of scope; output is local only.
 """
@@ -30,6 +32,7 @@ Uploading to the Hugging Face Hub is out of scope; output is local only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import re
@@ -961,16 +964,44 @@ def export(
         _write_dataset_card(stage, provenance, sql, manifest.name if manifest else None)
         (stage / "export-provenance.json").write_text(json.dumps(provenance, indent=2))
 
-        # publish atomically
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dest = destination.parent / f".{destination.name}.export-tmp"
-        if tmp_dest.exists():
-            shutil.rmtree(tmp_dest)
-        shutil.copytree(stage, tmp_dest)
-        if destination.exists():
-            shutil.rmtree(destination)
-        tmp_dest.rename(destination)
+        _publish_staged_export(stage, destination)
     return destination
+
+
+def _publish_staged_export(stage: Path, destination: Path) -> None:
+    """Replace ``destination`` with the validated ``stage`` directory.
+
+    Each export copies into its own hidden sibling of ``destination``, so
+    overlapping exports never share or delete each other's staging. The
+    previous export moves aside before the new one moves in and is restored
+    if either rename fails or is interrupted, so a published destination
+    always holds one complete export.
+    """
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise ValueError(f"export destination is not a directory: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    publication_directory = Path(
+        tempfile.mkdtemp(
+            dir=destination.parent, prefix=f".{destination.name}.", suffix=".export-tmp"
+        )
+    )
+    try:
+        staged_destination = publication_directory / "dataset"
+        shutil.copytree(stage, staged_destination)
+        previous_destination = publication_directory / "previous"
+        try:
+            # Absent on a first export, or when an overlapping export moved it.
+            with contextlib.suppress(FileNotFoundError):
+                destination.replace(previous_destination)
+            staged_destination.replace(destination)
+        except BaseException:
+            # A signal can arrive after either rename succeeds. Restore the
+            # previous export only while nothing else occupies the destination.
+            if previous_destination.exists() and not destination.exists():
+                previous_destination.replace(destination)
+            raise
+    finally:
+        shutil.rmtree(publication_directory, ignore_errors=True)
 
 
 def main() -> None:

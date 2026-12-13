@@ -14,7 +14,9 @@ import hashlib
 import json
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -518,6 +520,127 @@ def _exported_dataset(fake_corpus: dict, tmp_path: Path) -> Path:
     dest = tmp_path / "out"
     export.export(dest, manifest=manifest, camera_keys=CAMS)
     return dest
+
+
+def _dataset_files(dataset: Path) -> dict[Path, bytes]:
+    return {
+        path.relative_to(dataset): path.read_bytes()
+        for path in dataset.rglob("*")
+        if path.is_file()
+    }
+
+
+def _publication_residue(destination: Path) -> list[str]:
+    """Hidden siblings an export leaves next to ``destination``."""
+    return sorted(
+        path.name
+        for path in destination.parent.iterdir()
+        if path.name.startswith(f".{destination.name}.")
+    )
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, OSError])
+@pytest.mark.parametrize("moved_path", ["previous", "replacement"])
+@pytest.mark.parametrize("after_move", [False, True])
+def test_export_keeps_a_complete_dataset_when_publication_is_interrupted(
+    fake_corpus: dict,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+    moved_path: str,
+    after_move: bool,
+) -> None:
+    """An interrupted replacement leaves one complete export, and a rerun succeeds.
+
+    ``moved_path`` picks the move that is interrupted: the previous export
+    leaving ``dest``, or the replacement arriving there. ``after_move`` lets
+    that move finish first, as when a signal lands just after the rename.
+    """
+    dest = _exported_dataset(fake_corpus, tmp_path)
+    previous_files = _dataset_files(dest)
+    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(2, task="task-2")}])
+    real_rename, real_replace = Path.rename, Path.replace
+    interrupted = False
+
+    def interrupt_first_matching_move(move: Callable[[Path, Path], Path]) -> Callable[..., Path]:
+        def move_or_interrupt(path: Path, target: Path) -> Path:
+            nonlocal interrupted
+            moving_previous = moved_path == "previous" and Path(path) == dest
+            moving_replacement = moved_path == "replacement" and Path(target) == dest
+            if interrupted or not (moving_previous or moving_replacement):
+                return move(path, target)
+            interrupted = True
+            if after_move:
+                move(path, target)
+            raise error_type("interrupted while publishing")
+
+        return move_or_interrupt
+
+    monkeypatch.setattr(Path, "rename", interrupt_first_matching_move(real_rename))
+    monkeypatch.setattr(Path, "replace", interrupt_first_matching_move(real_replace))
+    with pytest.raises(error_type, match="interrupted while publishing"):
+        export.export(dest, manifest=manifest, camera_keys=CAMS)
+    monkeypatch.setattr(Path, "rename", real_rename)
+    monkeypatch.setattr(Path, "replace", real_replace)
+
+    assert interrupted
+    if moved_path == "replacement" and after_move:
+        export._validate_v3(dest)
+        assert json.loads((dest / "meta" / "info.json").read_text())["total_frames"] == LENGTHS[2]
+    else:
+        assert _dataset_files(dest) == previous_files
+    assert _publication_residue(dest) == []
+
+    export.export(dest, manifest=manifest, camera_keys=CAMS)
+    assert json.loads((dest / "meta" / "info.json").read_text())["total_frames"] == LENGTHS[2]
+
+
+def test_export_refuses_a_destination_that_is_not_a_directory(
+    fake_corpus: dict, tmp_path: Path
+) -> None:
+    """A file at the destination path is reported, not replaced."""
+    dest = tmp_path / "out"
+    dest.write_text("not an export")
+    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(0)}])
+
+    with pytest.raises(ValueError, match="export destination is not a directory"):
+        export.export(dest, manifest=manifest, camera_keys=CAMS)
+
+    assert dest.read_text() == "not an export"
+    assert _publication_residue(dest) == []
+
+
+def test_overlapping_exports_to_one_destination_publish_a_complete_dataset(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second export finishing mid-publication cannot delete the first one's staging."""
+    dest = tmp_path / "out"
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first_manifest = _fake_manifest(
+        tmp_path / "first", [{"metadata_json": _provenance_meta(2, task="task-2")}]
+    )
+    second_manifest = _fake_manifest(tmp_path / "second", [{"metadata_json": _provenance_meta(0)}])
+    real_copytree = shutil.copytree
+    overlapping_export_ran = False
+
+    def copy_then_finish_overlapping_export(
+        source: Path, target: Path, *args: Any, **kwargs: Any
+    ) -> Path:
+        nonlocal overlapping_export_ran
+        copied = real_copytree(source, target, *args, **kwargs)
+        if str(target).startswith(str(tmp_path / f".{dest.name}.")) and not overlapping_export_ran:
+            overlapping_export_ran = True
+            export.export(dest, manifest=second_manifest, camera_keys=CAMS)
+        return copied
+
+    monkeypatch.setattr(shutil, "copytree", copy_then_finish_overlapping_export)
+    export.export(dest, manifest=first_manifest, camera_keys=CAMS)
+
+    assert overlapping_export_ran
+    export._validate_v3(dest)
+    assert json.loads((dest / "meta" / "info.json").read_text())["total_frames"] == LENGTHS[2]
+    assert _publication_residue(dest) == []
 
 
 def test_export_provenance_digests_match_bytes(fake_corpus: dict, tmp_path: Path) -> None:
