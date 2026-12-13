@@ -359,6 +359,9 @@ or revisions, non-immutable revisions, missing provenance, missing source
 episodes, duplicate selections, and a staged dataset that fails structural
 validation never replace a
 previously valid destination.
+Publication is interruption-safe: the destination holds either the previous
+export or the new one, and overlapping exports to one destination each stage
+in their own directory. A file or symlink at the destination is refused.
 
 Code: [`lerobot/export.py`](./lerobot/export.py)
 
