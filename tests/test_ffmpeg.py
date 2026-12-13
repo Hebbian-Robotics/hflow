@@ -515,7 +515,7 @@ def test_pinned_release_assets_available(machine: str) -> None:
     """Probe both remote pins without downloading either archive or using the cache."""
     build = _binary.PINNED_BUILDS_BY_MACHINE[machine]
     try:
-        # Preserve HEAD across GitHub's redirect, including on Python 3.11.
+        # Preserve HEAD across GitHub's redirect, including on older Pythons.
         response = httpx2.head(build.url, follow_redirects=True, timeout=30)
     except httpx2.HTTPError as error:
         pytest.fail(f"pinned FFmpeg asset unavailable for {machine}: {build.url}: {error}")

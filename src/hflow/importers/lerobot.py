@@ -736,9 +736,6 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
                 f"SELECT * FROM {episode_metadata_relation} LIMIT 1"
             ).description
         ]
-        # Built outside the f-string below: a quoted identifier cannot be
-        # nested in a same-quoted f-string on Python 3.11, which this repo
-        # still supports.
         has_outcome_aggregate = _OUTCOME_AGGREGATE_COLUMN in episodes_columns
         outcome_aggregate_selector = (
             f', "{_OUTCOME_AGGREGATE_COLUMN}"' if has_outcome_aggregate else ""

@@ -25,15 +25,15 @@ jobs:
       matrix:
         include:
           - platform: Linux
-            python-version: "3.11"
+            python-version: "3.12"
             namespace-runner: nscloud-ubuntu-24.04-amd64-4x16
             cache-tag-prefix: hflow-ci-uv
           - platform: Linux
-            python-version: "3.14"
+            python-version: "3.15"
             namespace-runner: nscloud-ubuntu-24.04-amd64-4x16
             cache-tag-prefix: hflow-ci-uv
           - platform: macOS
-            python-version: "3.14"
+            python-version: "3.15"
             namespace-runner: nscloud-macos-sequoia-arm64-6x14
             cache-tag-prefix: hflow-ci-macos-arm64-uv
     steps:
@@ -57,24 +57,24 @@ jobs:
       - name: Sync environment
         run: uv sync --locked
       - name: Lint
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: uv run ruff check
       - name: Format check
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: uv run ruff format --check
       - name: Typecheck
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: uv run ty check
       - name: Check the Doctor reference
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: uv run --locked python scripts/update_doctor_reference.py --check
       - name: Tests
         run: uv run pytest -q -n 4
       - name: Install minimum supported NumPy
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: uv pip install "numpy==2.3.5"
       - name: Test minimum NumPy compatibility
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.14'
+        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
         run: >-
           uv run --no-sync pytest -q -n 4
           tests/test_resample_derive.py tests/test_episode_to_arrow.py tests/test_video_import.py
@@ -113,7 +113,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         if: steps.changes.outputs.affected == 'true'
         with:
-          python-version: "3.14"
+          python-version: "3.15"
           enable-cache: false
       - name: Check the example in its own environment
         if: steps.changes.outputs.affected == 'true'

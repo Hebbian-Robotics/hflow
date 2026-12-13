@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, NewType, TypeVar, assert_never
+from typing import TYPE_CHECKING, NewType, TypeVar, assert_never
 
 if TYPE_CHECKING:
     from hflow.runtime import BundlePaths
@@ -523,8 +523,6 @@ def _resolve_stages(stages: Iterable[Stage] | str | None) -> frozenset[Stage]:
 
 _ConcurrentEpisodeLimit = NewType("_ConcurrentEpisodeLimit", int)
 _ConcurrentEpisodeLimit.__module__ = __name__
-_ConcurrentInputT = TypeVar("_ConcurrentInputT")
-_ConcurrentResultT = TypeVar("_ConcurrentResultT")
 _CheckFunctionT = TypeVar("_CheckFunctionT", bound=CheckFunction)
 
 
@@ -536,19 +534,19 @@ def _parse_concurrent_episode_limit(max_workers: int) -> _ConcurrentEpisodeLimit
     return _ConcurrentEpisodeLimit(max_workers)
 
 
-async def _run_with_bounded_concurrency(
-    inputs: Sequence[_ConcurrentInputT],
-    operation: Callable[[_ConcurrentInputT], Awaitable[_ConcurrentResultT]],
+async def _run_with_bounded_concurrency[ConcurrentInputT, ConcurrentResultT](
+    inputs: Sequence[ConcurrentInputT],
+    operation: Callable[[ConcurrentInputT], Awaitable[ConcurrentResultT]],
     *,
     concurrency_limit: _ConcurrentEpisodeLimit,
-    on_completion: Callable[[int, _ConcurrentResultT, int, int], None] | None = None,
-) -> list[_ConcurrentResultT]:
+    on_completion: Callable[[int, ConcurrentResultT, int, int], None] | None = None,
+) -> list[ConcurrentResultT]:
     """Bound admission, preserve input order, and drain cancelled siblings on failure."""
-    results_by_input_index: dict[int, _ConcurrentResultT] = {}
+    results_by_input_index: dict[int, ConcurrentResultT] = {}
     next_input_index = 0
-    input_index_by_task: dict[asyncio.Task[_ConcurrentResultT], int] = {}
+    input_index_by_task: dict[asyncio.Task[ConcurrentResultT], int] = {}
 
-    async def execute_input(value: _ConcurrentInputT) -> _ConcurrentResultT:
+    async def execute_input(value: ConcurrentInputT) -> ConcurrentResultT:
         return await operation(value)
 
     def submit_next_input() -> None:
@@ -660,14 +658,11 @@ class SkippedByQuarantine:
 StepNotRun = SupersededByPipeline | SkippedByQuarantine
 
 
-_ResultT = TypeVar("_ResultT")
-
-
 @dataclass(frozen=True)
-class Measured(Generic[_ResultT]):
+class Measured[ResultT]:
     """The step ran and returned a result."""
 
-    result: _ResultT
+    result: ResultT
 
 
 @dataclass(frozen=True)

@@ -193,7 +193,7 @@ def test_infer_hflow_source_ignores_wheel_venv_inside_checkout(
         checkout_directory
         / ".release-venv"
         / "lib"
-        / "python3.11"
+        / "python3.12"
         / "site-packages"
         / "hflow"
         / "__init__.py"
@@ -987,7 +987,7 @@ class _Port(IntEnum):
         (65535, 65535),
         # An IntEnum member is an int, and CONTRIBUTING asks for typed variants.
         # This is why the check is `isinstance` and not `type(...) is int`. The
-        # member renders as bare digits on 3.11+, so the .env it produces is
+        # member renders as bare digits, so the .env it produces is
         # identical to the one a plain int produces.
         pytest.param(_Port.API, 9090, id="int-enum-member"),
     ],

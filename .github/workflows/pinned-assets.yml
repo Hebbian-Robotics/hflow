@@ -12,7 +12,7 @@ jobs:
   availability:
     runs-on:
       - nscloud-ubuntu-24.04-amd64-2x4-with-cache
-      - nscloud-cache-tag-hflow-ci-uv-3.11
+      - nscloud-cache-tag-hflow-ci-uv-3.12
       - nscloud-cache-allow-commit-from-main
     timeout-minutes: 5
     steps:
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           enable-cache: false
       - name: Attach the uv cache volume
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0

@@ -12,7 +12,7 @@ import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
 from catalog_test_helpers import append_snapshot_episode
@@ -87,10 +87,7 @@ def _flip_middle_byte(path: Path) -> None:
     path.write_bytes(bytes(data))
 
 
-EditResult = TypeVar("EditResult")
-
-
-def _edit_marker(
+def _edit_marker[EditResult](
     output_directory: Path, edit: Callable[[dict[str, Any]], EditResult]
 ) -> EditResult:
     """Apply ``edit`` to format.json in place and rewrite it as hflow does."""

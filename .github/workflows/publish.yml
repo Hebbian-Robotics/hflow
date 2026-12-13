@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Verify the release tag matches the package version
         run: |
           package_version="$(uv version --short)"
@@ -36,7 +36,7 @@ jobs:
         run: uv build
       - name: Smoke-test the wheel in a clean environment
         run: |
-          uv venv --python 3.11 .release-venv
+          uv venv --python 3.12 .release-venv
           wheel_path="$(printf '%s\n' dist/*.whl)"
           uv pip install --python .release-venv/bin/python "${wheel_path}[native-build]"
           .release-venv/bin/hflow --help

@@ -5,7 +5,7 @@ description = "Local web UI for HFlow: browse episodes, quality evidence, and th
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Hebbian Robotics" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     # The floor is a real one, not a formality: this package imports
     # hflow.workspace, hflow.import_pipeline_application,

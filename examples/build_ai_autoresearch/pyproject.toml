@@ -2,7 +2,7 @@
 name = "hflow-example-build-ai-autoresearch"
 version = "0.1.0"
 description = "Frozen public teacher-labelled data for egocentric VLM autoresearch"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.0",
     "hflow",
