@@ -118,7 +118,9 @@ def test_legacy_cache_reuse_and_migration(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_legacy_cache_migration_merges_without_overwriting(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     legacy_dir = tmp_path / "legacy" / "hflow"
     target_dir = tmp_path / "target" / "hflow"
 
