@@ -968,6 +968,23 @@ def export(
     return destination
 
 
+_PUBLICATION_ATTEMPTS = 3
+
+
+def _refuse_non_directory(path: Path, destination: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise ValueError(f"export destination is not a directory: {destination}")
+
+
+def _newest_displaced(publication_directory: Path) -> Path | None:
+    """The export most recently moved out of the destination, if any."""
+    for attempt in reversed(range(_PUBLICATION_ATTEMPTS)):
+        displaced = publication_directory / f"previous-{attempt}"
+        if displaced.is_symlink() or displaced.exists():
+            return displaced
+    return None
+
+
 def _publish_staged_export(stage: Path, destination: Path) -> None:
     """Replace ``destination`` with the validated ``stage`` directory.
 
@@ -975,10 +992,11 @@ def _publish_staged_export(stage: Path, destination: Path) -> None:
     overlapping exports never share or delete each other's staging. The
     previous export moves aside before the new one moves in and is restored
     if either rename fails or is interrupted, so a published destination
-    always holds one complete export.
+    always holds one complete export. If an overlapping export publishes
+    between those two renames, its export moves aside too and this one
+    retries, so the export that finishes last wins, as in sequential runs.
     """
-    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
-        raise ValueError(f"export destination is not a directory: {destination}")
+    _refuse_non_directory(destination, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     publication_directory = Path(
         tempfile.mkdtemp(
@@ -988,20 +1006,39 @@ def _publish_staged_export(stage: Path, destination: Path) -> None:
     try:
         staged_destination = publication_directory / "dataset"
         shutil.copytree(stage, staged_destination)
-        previous_destination = publication_directory / "previous"
         try:
-            # Absent on a first export, or when an overlapping export moved it.
-            with contextlib.suppress(FileNotFoundError):
-                destination.replace(previous_destination)
-            staged_destination.replace(destination)
-        except BaseException:
-            # A signal can arrive after either rename succeeds. Restore the
-            # previous export only while nothing else occupies the destination.
-            if previous_destination.exists() and not destination.exists():
-                previous_destination.replace(destination)
+            for attempt in range(_PUBLICATION_ATTEMPTS):
+                displaced = publication_directory / f"previous-{attempt}"
+                # Absent on a first export, or when an overlapping export moved it.
+                with contextlib.suppress(FileNotFoundError):
+                    destination.replace(displaced)
+                # Check what was moved, not the earlier look: something else
+                # may have appeared at the destination during the copy.
+                _refuse_non_directory(displaced, destination)
+                try:
+                    staged_destination.replace(destination)
+                    return
+                except OSError:
+                    # Retry only when an overlapping export published first:
+                    # our copy is still staged and the destination is taken.
+                    overlapped = staged_destination.exists() and destination.exists()
+                    if not overlapped or attempt == _PUBLICATION_ATTEMPTS - 1:
+                        raise
+        except BaseException as error:
+            # A signal can arrive after any rename succeeds. Restore the newest
+            # displaced export only while nothing else occupies the destination.
+            displaced = _newest_displaced(publication_directory)
+            if displaced is not None and not destination.exists():
+                try:
+                    displaced.replace(destination)
+                except OSError:
+                    error.add_note(f"the previous export is kept at {displaced}")
             raise
     finally:
-        shutil.rmtree(publication_directory, ignore_errors=True)
+        # Never delete the only remaining copy of the previous export.
+        displaced = _newest_displaced(publication_directory)
+        if displaced is None or destination.exists() or destination.is_symlink():
+            shutil.rmtree(publication_directory, ignore_errors=True)
 
 
 def main() -> None:

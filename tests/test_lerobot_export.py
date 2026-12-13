@@ -643,6 +643,90 @@ def test_overlapping_exports_to_one_destination_publish_a_complete_dataset(
     assert _publication_residue(dest) == []
 
 
+def test_export_keeps_the_previous_export_when_restoring_it_fails(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the replacement and the restore both fail, the old export is kept and named."""
+    dest = _exported_dataset(fake_corpus, tmp_path)
+    previous_files = _dataset_files(dest)
+    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(2, task="task-2")}])
+    real_replace = Path.replace
+
+    def fail_moves_into_destination(path: Path, target: Path) -> Path:
+        if Path(target) == dest:
+            raise OSError("disk went away")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_moves_into_destination)
+    with pytest.raises(OSError, match="disk went away") as raised:
+        export.export(dest, manifest=manifest, camera_keys=CAMS)
+    monkeypatch.setattr(Path, "replace", real_replace)
+
+    assert not dest.exists()
+    [note] = raised.value.__notes__
+    kept = Path(note.removeprefix("the previous export is kept at "))
+    assert kept.parent.name in _publication_residue(dest)
+    assert _dataset_files(kept) == previous_files
+
+
+def test_overlapping_export_publishing_between_the_moves_is_replaced(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An export that lands after this one moved the old export aside does not fail it."""
+    dest = _exported_dataset(fake_corpus, tmp_path)
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    first_manifest = _fake_manifest(
+        tmp_path / "first", [{"metadata_json": _provenance_meta(2, task="task-2")}]
+    )
+    second_manifest = _fake_manifest(tmp_path / "second", [{"metadata_json": _provenance_meta(1)}])
+    real_replace = Path.replace
+    overlapping_export_ran = False
+
+    def move_then_finish_overlapping_export(path: Path, target: Path) -> Path:
+        nonlocal overlapping_export_ran
+        moved = real_replace(path, target)
+        if Path(path) == dest and not overlapping_export_ran:
+            overlapping_export_ran = True
+            export.export(dest, manifest=second_manifest, camera_keys=CAMS)
+            assert (
+                json.loads((dest / "meta" / "info.json").read_text())["total_frames"] == LENGTHS[1]
+            )
+        return moved
+
+    monkeypatch.setattr(Path, "replace", move_then_finish_overlapping_export)
+    export.export(dest, manifest=first_manifest, camera_keys=CAMS)
+
+    assert overlapping_export_ran
+    export._validate_v3(dest)
+    assert json.loads((dest / "meta" / "info.json").read_text())["total_frames"] == LENGTHS[2]
+    assert _publication_residue(dest) == []
+
+
+def test_export_refuses_a_file_created_at_the_destination_during_the_copy(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file that appears while the dataset copies is put back and reported."""
+    dest = tmp_path / "out"
+    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(0)}])
+    real_copytree = shutil.copytree
+
+    def copy_then_create_destination_file(
+        source: Path, target: Path, *args: Any, **kwargs: Any
+    ) -> Path:
+        copied = real_copytree(source, target, *args, **kwargs)
+        if str(target).startswith(str(tmp_path / f".{dest.name}.")):
+            dest.write_text("created during the copy")
+        return copied
+
+    monkeypatch.setattr(shutil, "copytree", copy_then_create_destination_file)
+    with pytest.raises(ValueError, match="export destination is not a directory"):
+        export.export(dest, manifest=manifest, camera_keys=CAMS)
+
+    assert dest.read_text() == "created during the copy"
+    assert _publication_residue(dest) == []
+
+
 def test_export_provenance_digests_match_bytes(fake_corpus: dict, tmp_path: Path) -> None:
     """Provenance digests correspond to the bytes on disk.
 
