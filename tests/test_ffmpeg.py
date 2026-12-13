@@ -429,7 +429,8 @@ def test_linux_unsupported_machine_raises_instead_of_path_fallback(
     monkeypatch.delenv(FFMPEG_ENV_VAR, raising=False)
     monkeypatch.setattr(_binary, "PINNED_BUILDS_BY_MACHINE", {})
     # ffmpeg IS on PATH here; on Linux we still must refuse to use it.
-    assert shutil.which("ffmpeg") is not None
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("requires system ffmpeg on PATH")
     with pytest.raises(FfmpegNotFoundError, match=FFMPEG_ENV_VAR):
         ffmpeg_path()
 
@@ -461,7 +462,8 @@ def test_ffprobe_without_sibling_falls_back_to_path_with_warning(
     monkeypatch.delenv(FFPROBE_ENV_VAR, raising=False)
     monkeypatch.setenv(FFMPEG_ENV_VAR, str(lone_ffmpeg_dir / "ffmpeg"))
     system_ffprobe = shutil.which("ffprobe")
-    assert system_ffprobe is not None, "ffprobe required on PATH for tests"
+    if system_ffprobe is None:
+        pytest.skip("requires system ffprobe on PATH")
     with caplog.at_level(logging.WARNING, logger="hflow.ffmpeg._binary"):
         resolved = ffprobe_path()
     assert resolved == Path(system_ffprobe)
