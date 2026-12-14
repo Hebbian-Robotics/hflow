@@ -2,8 +2,8 @@
 verdicts; thresholds user-owned). Wrap them to register::
 
     @app.check(version="1")
-    def timestamps(ep: hflow.Episode) -> hflow.CheckResult:
-        return hflow.checks.timestamp_regularity(ep, tolerance_s=0.010)
+    async def timestamps(ep: hflow.Episode) -> hflow.CheckResult:
+        return await hflow.checks.timestamp_regularity(ep, tolerance_s=0.010)
 
 No two checks here may claim the same measurement key. The catalog ranks
 measurement rows per ``(episode_id, key)`` and every step of one run shares

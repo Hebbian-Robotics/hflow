@@ -29,6 +29,14 @@ def ffmpeg_with_fps_mode() -> None:
     ffmpeg = os.environ.get("HFLOW_FFMPEG") or _system_ffmpeg
     if ffmpeg is None:
         pytest.skip("FFmpeg with -fps_mode is required")
+    sibling_ffprobe = Path(ffmpeg).with_name("ffprobe")
+    ffprobe = (
+        os.environ.get("HFLOW_FFPROBE")
+        or (str(sibling_ffprobe) if sibling_ffprobe.is_file() else None)
+        or shutil.which("ffprobe")
+    )
+    if ffprobe is None:
+        pytest.skip("ffprobe is required alongside FFmpeg")
     try:
         help_output = subprocess.run(
             [ffmpeg, "-hide_banner", "-h", "full"],

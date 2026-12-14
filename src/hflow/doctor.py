@@ -38,7 +38,7 @@ from hflow.format import (
 )
 from hflow.storage import fetch_uri
 
-# Every complete MCAP file starts and ends with these bytes (references/mcap-spec.md, "Magic").
+# Every complete MCAP file starts and ends with these bytes (MCAP spec, "Magic").
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 _MAX_FINDINGS_PER_CODE = 3
@@ -51,7 +51,7 @@ class DiagnosticLevel(StrEnum):
     WARNING = "warning"
 
 
-class _DiagnosticCode(StrEnum):
+class DiagnosticCode(StrEnum):
     level: DiagnosticLevel
     description: str
 
@@ -193,7 +193,7 @@ class _DiagnosticCode(StrEnum):
 @dataclass(frozen=True)
 class Finding:
     level: DiagnosticLevel
-    code: str  # stable kebab-case identifier
+    code: DiagnosticCode
     message: str
 
 
@@ -201,7 +201,7 @@ class Finding:
 class DoctorReport:
     path: Path
     findings: list[Finding] = field(default_factory=list)
-    suppressed_counts: dict[str, int] = field(default_factory=dict)
+    suppressed_counts: dict[DiagnosticCode, int] = field(default_factory=dict)
 
     @property
     def conforming(self) -> bool:
@@ -226,17 +226,16 @@ class DoctorReport:
 class _FindingCollector:
     def __init__(self) -> None:
         self.findings: list[Finding] = []
-        self.suppressed_counts: dict[str, int] = {}
-        self._counts: dict[str, int] = {}
+        self.suppressed_counts: dict[DiagnosticCode, int] = {}
+        self._counts: dict[DiagnosticCode, int] = {}
 
-    def add(self, diagnostic: _DiagnosticCode, message: str) -> None:
-        code = diagnostic.value
-        seen = self._counts.get(code, 0)
-        self._counts[code] = seen + 1
+    def add(self, diagnostic: DiagnosticCode, message: str) -> None:
+        seen = self._counts.get(diagnostic, 0)
+        self._counts[diagnostic] = seen + 1
         if seen < _MAX_FINDINGS_PER_CODE:
-            self.findings.append(Finding(level=diagnostic.level, code=code, message=message))
+            self.findings.append(Finding(level=diagnostic.level, code=diagnostic, message=message))
         else:
-            self.suppressed_counts[code] = self.suppressed_counts.get(code, 0) + 1
+            self.suppressed_counts[diagnostic] = self.suppressed_counts.get(diagnostic, 0) + 1
 
 
 def _check_video_payload(
@@ -249,7 +248,7 @@ def _check_video_payload(
 ) -> bool | None:
     if video_format != "h264":
         collector.add(
-            _DiagnosticCode.VIDEO_FORMAT,
+            DiagnosticCode.VIDEO_FORMAT,
             f"{topic} message {message_index}: format {video_format!r}, convention requires 'h264'",
         )
         return None
@@ -271,7 +270,7 @@ def _check_video_payload(
             b_picture_count = coding_scan.b_picture_count
     except ValueError as error:
         collector.add(
-            _DiagnosticCode.VIDEO_INVALID_SLICE_HEADER,
+            DiagnosticCode.VIDEO_INVALID_SLICE_HEADER,
             f"{topic} message {message_index}: {error}",
         )
         return None
@@ -280,13 +279,13 @@ def _check_video_payload(
         pass
     elif b_picture_count > 0:
         collector.add(
-            _DiagnosticCode.VIDEO_B_PICTURE,
+            DiagnosticCode.VIDEO_B_PICTURE,
             f"{topic} message {message_index}: {b_picture_count} B picture(s), "
             "canonical video requires no B-frames; a remux would drop the reorder tail",
         )
     if picture_count > 1:
         collector.add(
-            _DiagnosticCode.VIDEO_MULTIPLE_ACCESS_UNITS,
+            DiagnosticCode.VIDEO_MULTIPLE_ACCESS_UNITS,
             f"{topic} message {message_index}: {picture_count} pictures, "
             "convention requires exactly one decodable frame per message",
         )
@@ -295,13 +294,13 @@ def _check_video_payload(
         access_units = video_module.split_annex_b_stream(payload)
     except ValueError as error:
         collector.add(
-            _DiagnosticCode.VIDEO_NOT_AUD_DELIMITED,
+            DiagnosticCode.VIDEO_NOT_AUD_DELIMITED,
             f"{topic} message {message_index}: {error}",
         )
         return None
     if len(access_units) != 1:
         collector.add(
-            _DiagnosticCode.VIDEO_MULTIPLE_ACCESS_UNITS,
+            DiagnosticCode.VIDEO_MULTIPLE_ACCESS_UNITS,
             f"{topic} message {message_index}: {len(access_units)} access units, "
             "convention requires exactly one decodable frame per message",
         )
@@ -309,12 +308,12 @@ def _check_video_payload(
     unit = access_units[0]
     if unit.is_keyframe and not unit.has_parameter_sets:
         collector.add(
-            _DiagnosticCode.VIDEO_KEYFRAME_MISSING_PARAMETER_SETS,
+            DiagnosticCode.VIDEO_KEYFRAME_MISSING_PARAMETER_SETS,
             f"{topic} message {message_index}: keyframe without SPS/PPS",
         )
     if is_first_message and not unit.is_keyframe:
         collector.add(
-            _DiagnosticCode.VIDEO_STREAM_STARTS_MID_GOP,
+            DiagnosticCode.VIDEO_STREAM_STARTS_MID_GOP,
             f"{topic}: first message is not a keyframe; the stream is not decodable from the start",
         )
     return unit.is_keyframe
@@ -386,13 +385,13 @@ def diagnose(path: Path | str) -> DoctorReport:
             reader = make_reader(stream, validate_crcs=True)
             summary = reader.get_summary()
         except Exception as error:
-            collector.add(_DiagnosticCode.UNREADABLE, _unreadable_message(stream, error))
+            collector.add(DiagnosticCode.UNREADABLE, _unreadable_message(stream, error))
             report.findings = collector.findings
             return report
 
         if summary is None:
             collector.add(
-                _DiagnosticCode.NO_SUMMARY,
+                DiagnosticCode.NO_SUMMARY,
                 "no summary section: the file is unindexed (or truncated)",
             )
             report.findings = collector.findings
@@ -415,7 +414,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                 continue
             ids = ", ".join(str(channel_id) for channel_id in sorted(channel_ids))
             collector.add(
-                _DiagnosticCode.MULTIPLE_CHANNELS_FOR_TOPIC,
+                DiagnosticCode.MULTIPLE_CHANNELS_FOR_TOPIC,
                 f"{topic}: {len(channel_ids)} channels (ids {ids}); "
                 "topic-keyed reads cannot represent them",
             )
@@ -434,7 +433,7 @@ def diagnose(path: Path | str) -> DoctorReport:
         for record_name, count in sorted(metadata_name_counts.items()):
             if count > 1:
                 collector.add(
-                    _DiagnosticCode.DUPLICATE_METADATA,
+                    DiagnosticCode.DUPLICATE_METADATA,
                     f"duplicate metadata record {record_name!r} ({count} occurrences); "
                     "convention requires unique metadata record names",
                 )
@@ -474,7 +473,7 @@ def diagnose(path: Path | str) -> DoctorReport:
         ]
         for topic in topics_with_missing_schema:
             collector.add(
-                _DiagnosticCode.CHANNEL_SCHEMA_MISSING,
+                DiagnosticCode.CHANNEL_SCHEMA_MISSING,
                 f"{topic}: channel names a schema id that has no schema record in "
                 "the file; its messages are unreadable and its checks are skipped",
             )
@@ -487,10 +486,10 @@ def diagnose(path: Path | str) -> DoctorReport:
                     group_by_topic[topic_name] = provenance_value
 
         if summary.statistics is None:
-            collector.add(_DiagnosticCode.NO_STATISTICS, "summary has no Statistics record")
+            collector.add(DiagnosticCode.NO_STATISTICS, "summary has no Statistics record")
         if not summary.chunk_indexes:
             collector.add(
-                _DiagnosticCode.NO_CHUNK_INDEXES,
+                DiagnosticCode.NO_CHUNK_INDEXES,
                 "no ChunkIndex records: the file is unchunked or unindexed",
             )
         last_chunk_start_by_group: dict[str, int] = {}
@@ -500,7 +499,7 @@ def diagnose(path: Path | str) -> DoctorReport:
             chunk_channel_ids = set(chunk_index.message_index_offsets.keys())
             if not chunk_channel_ids:
                 collector.add(
-                    _DiagnosticCode.CHUNK_MISSING_MESSAGE_INDEXES,
+                    DiagnosticCode.CHUNK_MISSING_MESSAGE_INDEXES,
                     f"chunk {chunk_number} has no MessageIndex records",
                 )
                 continue
@@ -511,7 +510,7 @@ def diagnose(path: Path | str) -> DoctorReport:
             if missing_channel_ids:
                 for channel_id in missing_channel_ids:
                     collector.add(
-                        _DiagnosticCode.CHUNK_CHANNEL_MISSING,
+                        DiagnosticCode.CHUNK_CHANNEL_MISSING,
                         f"chunk {chunk_number} references channel id {channel_id} which has no "
                         "Channel record in the summary section",
                     )
@@ -540,7 +539,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                         topics_by_channel_id[channel_id] for channel_id in valid_chunk_channel_ids
                     )
                     collector.add(
-                        _DiagnosticCode.CHUNK_MIXES_GROUPS,
+                        DiagnosticCode.CHUNK_MIXES_GROUPS,
                         f"chunk {chunk_number} mixes groups {sorted(chunk_groups)} (channels {mixed_topics}); "
                         "the default convention separates them",
                     )
@@ -558,32 +557,32 @@ def diagnose(path: Path | str) -> DoctorReport:
                     collector.add(
                         # A custom topic-group assignment could legally do this;
                         # the file alone cannot distinguish that from a writer bug.
-                        _DiagnosticCode.CHUNK_MIXES_VIDEO_AND_STATE,
+                        DiagnosticCode.CHUNK_MIXES_VIDEO_AND_STATE,
                         f"chunk {chunk_number} mixes video and state channels {mixed_topics}; "
                         "the default convention separates them",
                     )
 
         for group in sorted(out_of_order_groups):
             collector.add(
-                _DiagnosticCode.GROUP_CHUNKS_OUT_OF_ORDER,
+                DiagnosticCode.GROUP_CHUNKS_OUT_OF_ORDER,
                 f"chunks for group {group!r} are not time-ordered",
             )
 
         if provenance is None:
             collector.add(
-                _DiagnosticCode.MISSING_PROVENANCE,
+                DiagnosticCode.MISSING_PROVENANCE,
                 f"no {METADATA_RECORD_PROVENANCE!r} metadata record (version stamps)",
             )
         else:
             for required_key in (PROVENANCE_KEY_SCHEMA_VERSION, PROVENANCE_KEY_PIPELINE_VERSION):
                 if required_key not in provenance:
                     collector.add(
-                        _DiagnosticCode.PROVENANCE_MISSING_KEY,
+                        DiagnosticCode.PROVENANCE_MISSING_KEY,
                         f"{METADATA_RECORD_PROVENANCE} lacks {required_key!r}",
                     )
         if METADATA_RECORD_EPISODE not in metadata_records:
             collector.add(
-                _DiagnosticCode.MISSING_EPISODE_RECORD,
+                DiagnosticCode.MISSING_EPISODE_RECORD,
                 f"no {METADATA_RECORD_EPISODE!r} metadata record (task/operator/success "
                 "semantics live there)",
             )
@@ -612,7 +611,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                 previous = last_log_time_by_channel.get(channel_id)
                 if previous is not None and log_time < previous:
                     collector.add(
-                        _DiagnosticCode.TOPIC_TIME_ORDER,
+                        DiagnosticCode.TOPIC_TIME_ORDER,
                         f"{topics_by_channel_id[channel_id]}: log_time decreases "
                         f"({previous} -> {log_time})",
                     )
@@ -634,7 +633,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                         except VideoEncodingUnsupported as error:
                             video_check_skipped_topics.add(topics_by_channel_id[channel_id])
                             collector.add(
-                                _DiagnosticCode.VIDEO_ENCODING_UNSUPPORTED,
+                                DiagnosticCode.VIDEO_ENCODING_UNSUPPORTED,
                                 f"{topics_by_channel_id[channel_id]}: {error}; video checks "
                                 "cannot run on this topic (the file bytes are not implicated)",
                             )
@@ -653,7 +652,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                     video_keyframes.setdefault(channel_id, []).append(is_keyframe)
         except Exception as error:
             collector.add(
-                _DiagnosticCode.READ_FAILED,
+                DiagnosticCode.READ_FAILED,
                 f"reading messages failed (corrupt chunk or bad CRC?): {error}",
             )
         else:
@@ -679,7 +678,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                         fps = video_module.estimate_fps_from_log_times(log_times, topic=topic)
                     except ValueError as error:
                         collector.add(
-                            _DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
+                            DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
                             f"{topic} channel {channel_id}: cannot validate fixed GOP cadence: "
                             f"{error}",
                         )
@@ -687,7 +686,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                     gop_frames_value = cadence_seconds * fps
                     if not math.isfinite(gop_frames_value):
                         collector.add(
-                            _DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
+                            DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
                             f"{topic} channel {channel_id}: cannot validate fixed GOP cadence: "
                             f"keyframe interval={cadence_seconds:g} and fps={fps:g} produce a "
                             "non-finite GOP frame count",
@@ -700,7 +699,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                         keyframe_expected = message_index % gop_frames == 0
                         if is_keyframe != keyframe_expected:
                             collector.add(
-                                _DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
+                                DiagnosticCode.VIDEO_KEYFRAME_CADENCE,
                                 f"{topic} channel {channel_id} message {message_index}: "
                                 f"is_keyframe={is_keyframe}, expected {keyframe_expected} "
                                 f"(gop_frames={gop_frames})",

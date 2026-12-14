@@ -3,8 +3,7 @@
 ``render_bundle`` writes a self-contained directory a user can inspect, edit,
 and run with plain ``docker compose`` -- the SDK provisions the runtime, it
 never becomes the runtime (Airflow is not a pip dependency; see
-docs/ARCHITECTURE.md "Deployment modes" and references/airflow3-notes.md for
-the Airflow 3.3.1 facts this encodes).
+docs/ARCHITECTURE.md "Deployment modes").
 
 Bundle contents:
 

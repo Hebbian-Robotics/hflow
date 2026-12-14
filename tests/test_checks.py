@@ -1,7 +1,9 @@
 """Direct unit tests for the built-in checks (paths e2e only grazes)."""
 
 import asyncio
+import inspect
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -17,6 +19,9 @@ from mcap.writer import Writer as StockWriter
 from mcap_test_helpers import write_compressed_video_mcap
 
 import hflow
+import hflow.checks as checks_module
+from hflow.app import _raise_if_measurement_keys_claim_artifact_namespace
+from hflow.catalog import _normalized_measurements
 from hflow.checks import (
     action_integrity,
     action_rate,
@@ -50,35 +55,46 @@ TINY_STATE_ONLY_SPEC = SyntheticEpisodeSpec(
 )
 
 
-def test_no_two_builtin_checks_claim_the_same_measurement_key(tmp_path: Path) -> None:
+_PUBLIC_BUILTIN_CHECKS: dict[str, Callable[..., Any]] = {
+    name: fn
+    for name, fn in inspect.getmembers(checks_module, inspect.isfunction)
+    if not name.startswith("_") and fn.__module__ == checks_module.__name__
+}
+
+# Built-in checks whose required keyword arguments must be supplied for contract runs.
+_REQUIRED_CHECK_KWARGS: dict[str, dict[str, Any]] = {
+    "action_rate": {"topics": ["/joint_states"]},
+    "required_topics": {"topics": ["/rig/required"]},
+}
+
+# Built-in checks that stream MCAP batches directly and must never populate
+# Episode._channel_data_by_id with full materialized payloads.
+_STREAMING_BUILTIN_CHECKS = frozenset(
+    {"camera_signal_quality", "episode_duration", "required_topics"}
+)
+
+
+@pytest.fixture(scope="module")
+def canonical_contract_episode(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return synthesize_canonical_episode(
+        tmp_path_factory.mktemp("check_contracts"),
+        SyntheticEpisodeSpec(duration_s=3.0, cameras=("wrist_cam",), joint_jump_at_s=1.5),
+    )
+
+
+def test_no_two_builtin_checks_claim_the_same_measurement_key(
+    canonical_contract_episode: Path,
+) -> None:
     """The catalog ranks measurement rows per (episode_id, key) and every step of
     one run shares that run's fingerprint and timestamp, so two checks emitting
     one key on one episode is a tie one of them silently loses. Registering the
     built-ins together is the documented path (examples/stress/synthetic.py), so
     their key namespaces must not overlap.
     """
-    canonical = synthesize_canonical_episode(
-        tmp_path,
-        SyntheticEpisodeSpec(duration_s=3.0, cameras=("wrist_cam",), joint_jump_at_s=1.5),
-    )
-    with hflow.Episode(canonical) as episode:
+    with hflow.Episode(canonical_contract_episode) as episode:
         results_by_check = {
-            "timestamp_regularity": asyncio.run(timestamp_regularity(episode)),
-            "joint_discontinuity": asyncio.run(joint_discontinuity(episode)),
-            "idle_fraction": asyncio.run(idle_fraction(episode)),
-            "camera_frame_stats": asyncio.run(camera_frame_stats(episode)),
-            "episode_duration": asyncio.run(episode_duration(episode)),
-            "action_rate": asyncio.run(action_rate(episode, topics=["/joint_states"])),
-            "required_topics": asyncio.run(required_topics(episode, topics=["/rig/required"])),
-            "content_digest": asyncio.run(content_digest(episode)),
-            "media_digest": asyncio.run(media_digest(episode)),
-            "keyframe_interval": asyncio.run(keyframe_interval(episode)),
-            "camera_fps_conformance": asyncio.run(camera_fps_conformance(episode)),
-            "action_integrity": asyncio.run(action_integrity(episode)),
-            "camera_signal_quality": asyncio.run(camera_signal_quality(episode)),
-            "trajectory_metrics": asyncio.run(trajectory_metrics(episode)),
-            "trajectory_segments": asyncio.run(trajectory_segments(episode)),
-            "camera_stability": asyncio.run(camera_stability(episode)),
+            check_name: asyncio.run(check_fn(episode, **_REQUIRED_CHECK_KWARGS.get(check_name, {})))
+            for check_name, check_fn in _PUBLIC_BUILTIN_CHECKS.items()
         }
 
     producers_by_key: dict[str, list[str]] = {}
@@ -87,6 +103,30 @@ def test_no_two_builtin_checks_claim_the_same_measurement_key(tmp_path: Path) ->
             producers_by_key.setdefault(key, []).append(check_name)
     collisions = {key: names for key, names in producers_by_key.items() if len(names) > 1}
     assert collisions == {}
+
+
+@pytest.mark.parametrize("check_name", sorted(_PUBLIC_BUILTIN_CHECKS))
+def test_builtin_check_contract(
+    check_name: str,
+    canonical_contract_episode: Path,
+) -> None:
+    """Every public check in hflow.checks obeys the async, evidence-only,
+    key-hygiene, and (where applicable) streaming contracts."""
+    check_fn = _PUBLIC_BUILTIN_CHECKS[check_name]
+    assert inspect.iscoroutinefunction(check_fn), f"{check_name} must be async def"
+
+    kwargs = _REQUIRED_CHECK_KWARGS.get(check_name, {})
+    with hflow.Episode(canonical_contract_episode) as episode:
+        result = asyncio.run(check_fn(episode, **kwargs))
+        assert isinstance(result, hflow.CheckResult)
+        assert result.verdict is None, f"{check_name} must emit evidence only (verdict=None)"
+        assert result.measurements, f"{check_name} returned no measurements"
+        normalized = _normalized_measurements(check_name, result.measurements)
+        _raise_if_measurement_keys_claim_artifact_namespace((check_name, key) for key in normalized)
+        if check_name in _STREAMING_BUILTIN_CHECKS:
+            assert episode._channel_data_by_id == {}, (
+                f"{check_name} materialized channels into _channel_data_by_id"
+            )
 
 
 def test_every_builtin_check_registers_bare_and_runs(tmp_path: Path) -> None:

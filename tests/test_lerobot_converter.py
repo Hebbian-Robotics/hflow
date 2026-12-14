@@ -34,6 +34,7 @@ from lerobot_test_helpers import (
 
 import hflow.importers.lerobot as prep
 from hflow.cli import main as cli_main
+from hflow.ffmpeg import ffmpeg_path, ffprobe_path
 from hflow.reader import open_reader
 from hflow.storage import LocalStorageRoot, StorageRoot
 
@@ -100,17 +101,6 @@ def _single_camera_episode_row(
             )
         },
     )
-
-
-_FFMPEG = shutil.which("ffmpeg")
-_FFPROBE = shutil.which("ffprobe")
-
-# Only the remux and frame-slicing tests below shell out. Scoping this to the
-# module would skip the metadata tests too, and none of those touch ffmpeg.
-_requires_system_ffmpeg = pytest.mark.skipif(
-    _FFMPEG is None or _FFPROBE is None,
-    reason="system ffmpeg/ffprobe required to construct and inspect the test video",
-)
 
 
 def _build_fake_corpus(corpus_root: Path) -> dict:
@@ -503,11 +493,8 @@ def test_cli_routes_lerobot_import_refusals_without_a_traceback(
     assert captured.err == "import lerobot: dataset_repo must not be empty\n"
 
 
-@_requires_system_ffmpeg
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
-def test_converter_output_remuxes_without_tail_loss(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_converter_output_remuxes_without_tail_loss(tmp_path: Path) -> None:
     """The converter's stream must decode in full through the hflow remux.
 
     B-frame H.264 loses its reorder-buffer tail when remuxed from raw Annex
@@ -516,17 +503,10 @@ def test_converter_output_remuxes_without_tail_loss(
     every source frame.
     """
 
-    assert _FFMPEG is not None
-    assert _FFPROBE is not None
-    system_ffmpeg_path = Path(_FFMPEG)
-    system_ffprobe_path = Path(_FFPROBE)
-    monkeypatch.setattr(prep, "ffmpeg_path", lambda: system_ffmpeg_path)
-    monkeypatch.setattr(prep, "ffprobe_path", lambda: system_ffprobe_path)
-
     source = tmp_path / "source.mp4"
     subprocess.run(
         [
-            _FFMPEG,
+            str(ffmpeg_path()),
             "-hide_banner",
             "-y",
             "-f",
@@ -556,7 +536,7 @@ def test_converter_output_remuxes_without_tail_loss(
 
     probe = subprocess.run(
         [
-            _FFPROBE,
+            str(ffprobe_path()),
             "-v",
             "error",
             "-count_frames",
@@ -579,7 +559,7 @@ def _decoded_gray_frame_stdin(access_units: "list[bytes]") -> bytes:
     """Decode the first frame of an Annex B H.264 stream fed on stdin."""
     completed = subprocess.run(
         [
-            str(_FFMPEG),
+            str(ffmpeg_path()),
             "-v",
             "error",
             "-f",
@@ -605,7 +585,7 @@ def _source_gray_frame(video: Path, index: int) -> bytes:
     """Decode one frame of the source video by its absolute frame index."""
     completed = subprocess.run(
         [
-            str(_FFMPEG),
+            str(ffmpeg_path()),
             "-v",
             "error",
             "-i",
@@ -651,22 +631,17 @@ def _episode_video_access_units(mcap: Path, camera_key: str) -> "list[bytes]":
     return units
 
 
-@_requires_system_ffmpeg
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
-def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(tmp_path: Path) -> None:
     """A source encoded with B-frames (libx264's default, and what an H.264
     LeRobot dataset carries) stores packets in decode order. The packet times
     are matched index-by-index against the parquet rows, so they must come
     back in presentation order or frame 1 is compared with a later frame.
     """
-    assert _FFMPEG is not None
-    assert _FFPROBE is not None
     source = tmp_path / "source.mp4"
     subprocess.run(
         [
-            _FFMPEG,
+            str(ffmpeg_path()),
             "-hide_banner",
             "-y",
             "-f",
@@ -686,7 +661,7 @@ def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
     )
     decode_order = subprocess.run(
         [
-            _FFPROBE,
+            str(ffprobe_path()),
             "-v",
             "error",
             "-select_streams",
@@ -704,9 +679,6 @@ def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
     decode_order_times = [float(time) for time in decode_order]
     assert decode_order_times != sorted(decode_order_times), "source has no B-frames"
 
-    system_ffprobe_path = Path(_FFPROBE)
-    monkeypatch.setattr(prep, "ffprobe_path", lambda: system_ffprobe_path)
-
     times = prep._get_video_pts_times(source)
     assert times == pytest.approx([index / 30 for index in range(60)], abs=1e-3)
 
@@ -714,7 +686,6 @@ def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(
     assert rebased == pytest.approx([index / 30 for index in range(15)], abs=1e-3)
 
 
-@_requires_system_ffmpeg
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_converter_slices_exactly_the_declared_frame_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -730,12 +701,10 @@ def test_converter_slices_exactly_the_declared_frame_count(
     disagree by one. The first episode of the pinned svla corpus reproduces
     this on real recordings (length 226 vs 227 access units).
     """
-    assert _FFMPEG is not None
-    assert _FFPROBE is not None
     source = tmp_path / "source.mp4"
     subprocess.run(
         [
-            _FFMPEG,
+            str(ffmpeg_path()),
             "-hide_banner",
             "-y",
             "-f",
@@ -759,10 +728,6 @@ def test_converter_slices_exactly_the_declared_frame_count(
         capture_output=True,
         check=True,
     )
-    system_ffmpeg_path = Path(_FFMPEG)
-    system_ffprobe_path = Path(_FFPROBE)
-    monkeypatch.setattr(prep, "ffmpeg_path", lambda: system_ffmpeg_path)
-    monkeypatch.setattr(prep, "ffprobe_path", lambda: system_ffprobe_path)
     monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
 
     camera_key = "observation.images.up"
@@ -855,7 +820,6 @@ def test_converter_slices_exactly_the_declared_frame_count(
     )
 
 
-@_requires_system_ffmpeg
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 @pytest.mark.parametrize("video_file_suffix", [".mkv", ".mp4"])
 @pytest.mark.parametrize("windowed", [False, True])
@@ -875,12 +839,6 @@ def test_import_refuses_a_non_mp4_camera_file_without_publishing(
     refusal follows the bytes rather than the name. ``windowed`` covers the
     seeking command as well as the whole-file one.
     """
-    assert _FFMPEG is not None
-    assert _FFPROBE is not None
-    system_ffmpeg_path = Path(_FFMPEG)
-    system_ffprobe_path = Path(_FFPROBE)
-    monkeypatch.setattr(prep, "ffmpeg_path", lambda: system_ffmpeg_path)
-    monkeypatch.setattr(prep, "ffprobe_path", lambda: system_ffprobe_path)
     monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
 
     frames_per_second = 10
@@ -889,7 +847,7 @@ def test_import_refuses_a_non_mp4_camera_file_without_publishing(
     matroska_video = tmp_path / "camera.mkv"
     subprocess.run(
         [
-            _FFMPEG,
+            str(ffmpeg_path()),
             "-hide_banner",
             "-loglevel",
             "error",
@@ -2458,10 +2416,8 @@ def test_source_download_refuses_symlink_outside_its_cache(tmp_path: Path) -> No
     assert list(outside_directory.iterdir()) == []
 
 
-@_requires_system_ffmpeg
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_transcode_mp4_to_h264_preserves_aud_and_annex_b_structure(tmp_path: Path) -> None:
-    from hflow.ffmpeg import ffmpeg_path
     from hflow.video import split_annex_b_stream
 
     mp4_path = tmp_path / "synthetic.mp4"

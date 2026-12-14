@@ -148,16 +148,10 @@ uv run --no-sync pytest -q -n 4 \
 `--no-sync` retains the minimum version instead of restoring the lockfile's
 NumPy. Run `uv sync --locked` afterwards to restore the normal environment.
 
-Four integration test suites are intentionally opt-in because they need network
-access, Docker, a writable object-store prefix, or a model outside the default
-environment:
-
-```bash
-HFLOW_NETWORK_TESTS=1 uv run pytest tests/test_ffmpeg.py -q
-HFLOW_DOCKER_TESTS=1 uv run pytest tests/test_runtime_integration.py -q
-HFLOW_TEST_BUCKET_URL=gs://your-bucket/tmp-prefix uv run pytest tests/test_storage.py -q
-HFLOW_MEDIAPIPE_TESTS=1 uv run --extra mediapipe pytest tests/test_mediapipe_hands.py -q
-```
+Opt-in integration test suites (network, Docker, object-store, MediaPipe, and
+LeRobot compatibility gates) are skipped by default; see
+[Environment variables](./docs/ENVIRONMENT.md#test-only-gates) for the full
+list of test environment gates and how to enable each suite.
 
 Normal CI uses system FFmpeg and does not check the managed Linux download.
 For a cheap availability check of both pinned Linux archives, run:
@@ -295,7 +289,7 @@ CI checks local Markdown links and the generated Doctor finding table. Run
 the same documentation checks locally:
 
 ```bash
-git ls-files -z '*.md' ':!references/mcap-spec.md' | xargs -0 lychee --offline --include-fragments
+git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments
 uv run --locked python scripts/update_doctor_reference.py --check
 ```
 
