@@ -1,6 +1,7 @@
 """Direct unit tests for the built-in checks (paths e2e only grazes)."""
 
 import asyncio
+import hashlib
 import inspect
 import re
 from collections.abc import Callable
@@ -1043,6 +1044,102 @@ def test_keyframe_interval_preserves_measurements_with_one_scan_per_camera(
         assert channel_calls == list(dict.fromkeys(episode.cameras if cameras is None else cameras))
         # App's supersession path asks for keys without precomputed records.
         assert hflow.checks._keyframe_interval_keys(episode, cameras=cameras) == set(expected)
+
+
+_PREFIX_TOPIC_PAIRS = [
+    pytest.param(("/cam", "/cam/depth"), id="bare-parent"),
+    pytest.param(("/cam/compressed", "/cam/compressed/depth"), id="compressed-parent"),
+]
+
+
+@pytest.mark.parametrize("topics", _PREFIX_TOPIC_PAIRS)
+def test_media_digest_keeps_camera_topics_that_share_a_path_prefix_apart(
+    topics: tuple[str, str], tmp_path: Path
+) -> None:
+    """A camera topic that is a path prefix of another (``/cam`` and
+    ``/cam/depth``) must not claim the other's keys as its own.
+    """
+    parent, child = topics
+    aud = b"\x00\x00\x00\x01\x09\xf0"
+    keyframe = aud + b"\x00\x00\x00\x01\x65\xb0"
+    non_keyframe = aud + b"\x00\x00\x00\x01\x41\xc0"
+    source = tmp_path / "prefix.mcap"
+    payloads = write_compressed_video_mcap(
+        source,
+        [
+            (parent, 1_000_000_000, keyframe),
+            (parent, 2_000_000_000, non_keyframe),
+            (child, 1_000_000_000, keyframe),
+            (child, 2_000_000_000, non_keyframe),
+            (child, 3_000_000_000, non_keyframe),
+        ],
+    )
+
+    def expected_digest(topic: str) -> str:
+        digest = hashlib.sha256()
+        for payload in payloads[topic]:
+            digest.update(len(payload).to_bytes(8, "big"))
+            digest.update(payload)
+        return digest.hexdigest()
+
+    with hflow.Episode(source) as episode:
+        assert set(episode.cameras) == {parent, child}
+        result = asyncio.run(media_digest(episode))
+
+    assert result.measurements == {
+        f"{parent}/media_digest": expected_digest(parent),
+        f"{parent}/media_bytes": sum(len(payload) for payload in payloads[parent]),
+        f"{child}/media_digest": expected_digest(child),
+        f"{child}/media_bytes": sum(len(payload) for payload in payloads[child]),
+    }
+    assert (
+        result.measurements[f"{parent}/media_digest"]
+        != result.measurements[f"{child}/media_digest"]
+    )
+
+
+@pytest.mark.parametrize("topics", _PREFIX_TOPIC_PAIRS)
+def test_keyframe_interval_keeps_camera_topics_that_share_a_path_prefix_apart(
+    topics: tuple[str, str], tmp_path: Path
+) -> None:
+    """Each camera reports its own keyframe cadence when one topic is a path
+    prefix of the other; the parent's keys never absorb the child's.
+    """
+    parent, child = topics
+    aud = b"\x00\x00\x00\x01\x09\xf0"
+    keyframe = aud + b"\x00\x00\x00\x01\x65\xb0"
+    non_keyframe = aud + b"\x00\x00\x00\x01\x41\xc0"
+    source = tmp_path / "prefix_keyframes.mcap"
+    # parent: keyframes at 1 s and 4 s (gap 3 s); child: only the first of four.
+    write_compressed_video_mcap(
+        source,
+        [
+            (parent, 1_000_000_000, keyframe),
+            (parent, 2_000_000_000, non_keyframe),
+            (parent, 4_000_000_000, keyframe),
+            (child, 1_000_000_000, keyframe),
+            (child, 2_000_000_000, non_keyframe),
+            (child, 3_000_000_000, non_keyframe),
+            (child, 5_000_000_000, non_keyframe),
+        ],
+    )
+
+    with hflow.Episode(source) as episode:
+        assert set(episode.cameras) == {parent, child}
+        result = asyncio.run(keyframe_interval(episode))
+        assert hflow.checks._keyframe_interval_keys(episode) == set(result.measurements)
+
+    assert result.measurements == {
+        f"{parent}/scanned_frame_count": 3,
+        f"{parent}/keyframe_count": 2,
+        f"{parent}/first_frame_is_keyframe": 1,
+        f"{parent}/max_keyframe_gap_s": 3.0,
+        f"{parent}/median_keyframe_interval_s": 3.0,
+        f"{child}/scanned_frame_count": 4,
+        f"{child}/keyframe_count": 1,
+        f"{child}/first_frame_is_keyframe": 1,
+        f"{child}/max_keyframe_gap_s": 4.0,
+    }
 
 
 def test_fps_conformance_classifies_matching_and_half_rate_streams(tmp_path: Path) -> None:

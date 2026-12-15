@@ -2192,12 +2192,17 @@ async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None
 def _measure_media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
     selected_cameras = _resolve_selected_cameras(episode, cameras)
     measurements: dict[str, MeasurementValue] = {}
+    keys = sorted(_media_digest_keys(episode, cameras=selected_cameras))
     for topic in selected_cameras:
         inter = _media_digest_intermediates(episode, topic)
-        for key in sorted(_media_digest_keys(episode, cameras=selected_cameras)):
-            if not key.startswith(f"{topic}/"):
+        for key in keys:
+            # Split from the right: topics are paths, so one can be a
+            # ``/``-delimited prefix of another (``/cam``, ``/cam/depth``) and a
+            # ``startswith`` match would hand the child's keys to the parent.
+            # Measurement names never contain ``/``.
+            key_topic, _, name = key.rpartition("/")
+            if key_topic != topic:
                 continue
-            name = key[len(topic) + 1 :]
             measurements[key] = _media_digest_value(topic, name, inter)
     return CheckResult(measurements=measurements)
 
@@ -2368,9 +2373,11 @@ def _measure_keyframe_interval(
         stamps_ns = timestamps_by_camera[topic]
         inter = intermediates_by_camera[topic]
         for key in keys:
-            if not key.startswith(f"{topic}/"):
+            # Split from the right: a topic can be a path prefix of another
+            # (``/cam``, ``/cam/depth``); measurement names never contain ``/``.
+            key_topic, _, name = key.rpartition("/")
+            if key_topic != topic:
                 continue
-            name = key[len(topic) + 1 :]
             measurements[key] = _keyframe_interval_value(topic, name, inter, stamps_ns)
     return CheckResult(measurements=measurements)
 
