@@ -243,7 +243,7 @@ WHERE task = 'fold_napkin'
 
 ## Requirements
 
-- Python ≥ 3.11
+- Python ≥ 3.12
 - Docker (for the pipeline runtime; `app.test()` needs none), or bring your own Airflow deployment (Astronomer, MWAA, Cloud Composer, self-managed)
 - The first `hflow up` downloads ~2 GB of container images and builds the task venv (one-time; `app.test()` needs none of this)
 - Native `s3://`, `gs://`, and Azure data roots use the optional bucket backend (`uv sync --extra bucket`); local paths do not import it

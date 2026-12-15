@@ -6,14 +6,14 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping
-from typing import NewType, TypeAlias
+from typing import NewType
 
 from hflow.steps import StepVersion, parse_step_version
 
 ContractFingerprint = NewType("ContractFingerprint", str)
 ContractFingerprint.__module__ = __name__
-ContractScalar: TypeAlias = str | int | float | bool | None
-NormalizedContractValue: TypeAlias = (
+type ContractScalar = str | int | float | bool | None
+type NormalizedContractValue = (
     ContractScalar | list["NormalizedContractValue"] | dict[str, "NormalizedContractValue"]
 )
 

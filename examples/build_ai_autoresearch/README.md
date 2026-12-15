@@ -7,7 +7,7 @@ published teacher-labelled frames and HFlow's manifest deduplication and splitti
 
 ## Prepare both releases from scratch
 
-Prerequisites: Python 3.11+, uv, local disk for approximately 12 GB of source
+Prerequisites: Python 3.12+, uv, local disk for approximately 12 GB of source
 Parquet plus retained image files. Model weights, GPU, Gemini credentials, and
 model API calls are not required for this stage. Install the example environment:
 
@@ -112,7 +112,7 @@ All generated data belongs under ignored `data/`; do not commit frames.
 Training is an optional example dependency stack. Its PyTorch and torchvision
 wheels come from the official CPU index; no GPU, paid model API, or Gemini key
 is needed. The first baseline run downloads public weights/tokenizer/processor
-files. Use Python 3.11+ on Linux x86-64 for the validated setup and allow several
+files. Use Python 3.12+ on Linux x86-64 for the validated setup and allow several
 GB of RAM and disk. CUDA serving/training is not validated by this example.
 Keep experiment outputs on a local filesystem supporting hard links, which
 the receipt writer uses for exclusive atomic publication.

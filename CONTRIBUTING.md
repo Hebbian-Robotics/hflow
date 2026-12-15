@@ -17,7 +17,7 @@ repository's [Apache-2.0 license](./LICENSE).
 You need:
 
 - Git and [uv](https://docs.astral.sh/uv/)
-- Python 3.11 or newer
+- Python 3.12 or newer
 - A system C compiler/toolchain that provides `cc` for the native-overlay tests
 - FFmpeg 5.1 or newer and ffprobe on `PATH` for the test suite. Tests that need
   `-fps_mode` use the `ffmpeg_with_fps_mode` fixture.
@@ -123,21 +123,21 @@ uv run --locked --project examples/path_to_example \
   pytest -q examples/path_to_example/tests
 ```
 
-CI runs the suite on Python 3.11 and 3.14 on Linux, and on Python 3.14 on macOS.
-Static analysis runs once, on Linux with Python 3.14. When changing
+CI runs the suite on Python 3.12 and 3.15 on Linux, and on Python 3.15 on macOS.
+Static analysis runs once, on Linux with Python 3.15. When changing
 compatibility-sensitive code, exercise both Python versions locally:
 
 ```bash
-uv run --python 3.11 --locked pytest -q
-uv run --python 3.14 --locked pytest -q
+uv run --python 3.12 --locked pytest -q
+uv run --python 3.15 --locked pytest -q
 ```
 
 CI uses four pytest workers for the default suite. To match its test execution
 locally, run `uv run pytest -q -n 4`.
 
-After the normal suite on Linux with Python 3.14, CI runs targeted resampling,
+After the normal suite on Linux with Python 3.15, CI runs targeted resampling,
 Arrow conversion, and video import tests with the minimum supported NumPy.
-To reproduce that compatibility check after syncing a Python 3.14 environment:
+To reproduce that compatibility check after syncing a Python 3.15 environment:
 
 ```bash
 uv pip install "numpy==2.3.5"

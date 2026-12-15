@@ -8,14 +8,13 @@ import os
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Literal
 
 from examples.build_ai_autoresearch.prepare import Corpus, HandCount
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
-RecordType = TypeVar("RecordType", bound=BaseModel)
 
 
 class Record(BaseModel):
@@ -248,7 +247,7 @@ def _unique_json_fields(fields: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def read_record(path: Path, record_type: type[RecordType]) -> RecordType:
+def read_record[RecordType: BaseModel](path: Path, record_type: type[RecordType]) -> RecordType:
     encoded = path.read_bytes()
     json.loads(encoded, object_pairs_hook=_unique_json_fields)
     return record_type.model_validate_json(encoded)

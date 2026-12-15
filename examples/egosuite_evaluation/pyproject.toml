@@ -2,7 +2,7 @@
 name = "hflow-example-egosuite-evaluation"
 version = "0.1.0"
 description = "Inspect AI evaluation against projected EgoSuite hand-pose labels"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "hflow",
     "inspect-ai>=0.3.260",

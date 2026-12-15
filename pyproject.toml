@@ -19,7 +19,7 @@ keywords = [
     "physical-ai",
     "robotics",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.0",
     "httpx2>=2.12.0",
@@ -116,7 +116,7 @@ testpaths = ["tests", "packages/hflow-server/tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = [

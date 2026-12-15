@@ -22,7 +22,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Literal, TypeVar
+from typing import Literal
 from urllib.parse import quote
 
 import duckdb
@@ -134,12 +134,9 @@ def fetched_json_safe_rows(executed_query: duckdb.DuckDBPyConnection) -> list[di
     ]
 
 
-_ContractRecord = TypeVar("_ContractRecord", bound=BaseModel)
-
-
-def _validated_records(
-    record_model: type[_ContractRecord], executed_query: duckdb.DuckDBPyConnection
-) -> list[_ContractRecord]:
+def _validated_records[ContractRecord: BaseModel](
+    record_model: type[ContractRecord], executed_query: duckdb.DuckDBPyConnection
+) -> list[ContractRecord]:
     """A fixed-column query's rows as contract records.
 
     Rows pass through :func:`json_safe_value` first, so a NaN double is

@@ -21,7 +21,7 @@ body:
     attributes:
       label: Environment
       description: Include operating system, Python version, architecture, and Docker version when relevant.
-      placeholder: Ubuntu 24.04, Python 3.11, x86_64, Docker 29
+      placeholder: Ubuntu 24.04, Python 3.12, x86_64, Docker 29
     validations:
       required: true
   - type: textarea

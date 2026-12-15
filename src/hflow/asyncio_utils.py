@@ -10,20 +10,16 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Generic, ParamSpec, TypeVar, cast
+from typing import Any, Self, cast
 
-_Parameters = ParamSpec("_Parameters")
-_Result = TypeVar("_Result")
-_Item = TypeVar("_Item")
-_Prepared = TypeVar("_Prepared")
 _NO_MORE_ITEMS = object()
 
 
-async def run_blocking(
-    operation: Callable[_Parameters, _Result],
-    *arguments: _Parameters.args,
-    **keyword_arguments: _Parameters.kwargs,
-) -> _Result:
+async def run_blocking[**Parameters, Result](
+    operation: Callable[Parameters, Result],
+    *arguments: Parameters.args,
+    **keyword_arguments: Parameters.kwargs,
+) -> Result:
     """Offload blocking work and drain it before cancellation releases its files.
 
     Threads cannot be forcibly stopped. HTTP and other cancellable I/O should
@@ -32,12 +28,12 @@ async def run_blocking(
     return await run_blocking_with_cancel_hook(None, operation, *arguments, **keyword_arguments)
 
 
-async def run_blocking_with_cancel_hook(
+async def run_blocking_with_cancel_hook[**Parameters, Result](
     cancel_hook: Callable[[], Awaitable[object]] | None,
-    operation: Callable[_Parameters, _Result],
-    *arguments: _Parameters.args,
-    **keyword_arguments: _Parameters.kwargs,
-) -> _Result:
+    operation: Callable[Parameters, Result],
+    *arguments: Parameters.args,
+    **keyword_arguments: Parameters.kwargs,
+) -> Result:
     """Like :func:`run_blocking`, but run ``cancel_hook`` before draining on cancellation.
 
     Use the hook to stop something outside this thread that the blocking work
@@ -82,22 +78,22 @@ async def _await_ignoring_cancellation(future: asyncio.Future[Any]) -> None:
 
 
 @dataclass(frozen=True)
-class PrefetchedItem(Generic[_Item, _Prepared]):
+class PrefetchedItem[Item, Prepared]:
     """One prepared item; ``directory`` exists until the consumer advances or closes."""
 
-    item: _Item
-    value: _Prepared
+    item: Item
+    value: Prepared
     directory: Path
 
 
 @dataclass(frozen=True)
-class _PendingPreparation(Generic[_Item, _Prepared]):
-    item: _Item
+class _PendingPreparation[Item, Prepared]:
+    item: Item
     directory: Path
-    task: asyncio.Task[_Prepared]
+    task: asyncio.Task[Prepared]
 
 
-class PrefetchedItems(Generic[_Item, _Prepared]):
+class PrefetchedItems[Item, Prepared]:
     """Prepared items in input order, with bounded lookahead; see :func:`prefetch`.
 
     A class rather than an async generator: awaiting inside a closing async
@@ -106,8 +102,8 @@ class PrefetchedItems(Generic[_Item, _Prepared]):
 
     def __init__(
         self,
-        items: Iterable[_Item],
-        prepare: Callable[[_Item, Path], _Prepared],
+        items: Iterable[Item],
+        prepare: Callable[[Item, Path], Prepared],
         *,
         working_directory: Path,
         lookahead: int,
@@ -115,26 +111,26 @@ class PrefetchedItems(Generic[_Item, _Prepared]):
     ) -> None:
         if isinstance(lookahead, bool) or not isinstance(lookahead, int) or lookahead < 0:
             raise ValueError("lookahead must be a non-negative integer")
-        self._remaining_items: Iterator[_Item] = iter(items)
+        self._remaining_items: Iterator[Item] = iter(items)
         self._prepare = prepare
         self._working_directory = Path(working_directory)
         self._lookahead = lookahead
         self._cancel_hook = cancel_hook
-        self._pending: deque[_PendingPreparation[_Item, _Prepared]] = deque()
-        self._current: PrefetchedItem[_Item, _Prepared] | None = None
+        self._pending: deque[_PendingPreparation[Item, Prepared]] = deque()
+        self._current: PrefetchedItem[Item, Prepared] | None = None
         self._consumer_waiting = False
         self._release_task: asyncio.Task[None] | None = None
 
-    async def __aenter__(self) -> "PrefetchedItems[_Item, _Prepared]":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exception_info: object) -> None:
         await self.aclose()
 
-    def __aiter__(self) -> "PrefetchedItems[_Item, _Prepared]":
+    def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> PrefetchedItem[_Item, _Prepared]:
+    async def __anext__(self) -> PrefetchedItem[Item, Prepared]:
         if self._release_task is not None:
             raise StopAsyncIteration
         if self._consumer_waiting:
@@ -181,9 +177,9 @@ class PrefetchedItems(Generic[_Item, _Prepared]):
             next_item = next(self._remaining_items, _NO_MORE_ITEMS)
             if next_item is _NO_MORE_ITEMS:
                 return
-            self._pending.append(self._start_preparation(cast(_Item, next_item)))
+            self._pending.append(self._start_preparation(cast(Item, next_item)))
 
-    def _start_preparation(self, item: _Item) -> _PendingPreparation[_Item, _Prepared]:
+    def _start_preparation(self, item: Item) -> _PendingPreparation[Item, Prepared]:
         directory = Path(tempfile.mkdtemp(dir=self._working_directory, prefix="prefetch-"))
         task = asyncio.ensure_future(run_blocking(self._prepare, item, directory))
         return _PendingPreparation(item, directory, task)
@@ -233,14 +229,14 @@ class PrefetchedItems(Generic[_Item, _Prepared]):
                 raise removal_errors[0]
 
 
-def prefetch(
-    items: Iterable[_Item],
-    prepare: Callable[[_Item, Path], _Prepared],
+def prefetch[Item, Prepared](
+    items: Iterable[Item],
+    prepare: Callable[[Item, Path], Prepared],
     *,
     working_directory: Path | str,
     lookahead: int = 1,
     cancel_hook: Callable[[], Awaitable[object]] | None = None,
-) -> PrefetchedItems[_Item, _Prepared]:
+) -> PrefetchedItems[Item, Prepared]:
     """Prepare items ahead of their consumer, each in its own scratch directory.
 
     ``prepare(item, directory)`` is blocking work, such as sampling frames or
@@ -277,13 +273,13 @@ def _remove_directory(directory: Path) -> None:
 
 
 @asynccontextmanager
-async def blocking_context(
-    manager: AbstractContextManager[_Result],
-) -> AsyncGenerator[_Result, None]:
+async def blocking_context[Result](
+    manager: AbstractContextManager[Result],
+) -> AsyncGenerator[Result, None]:
     """Enter and close a blocking resource without releasing it during acquisition."""
     entered = False
 
-    def enter() -> _Result:
+    def enter() -> Result:
         nonlocal entered
         resource = manager.__enter__()
         entered = True
