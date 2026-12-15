@@ -219,23 +219,25 @@ def test_batch_stops_scheduling_new_episodes_after_preparation_failure(
     tmp_path: Path,
     worker_api: bool,
 ) -> None:
-    first_valid_source = synthesize_episode(
-        tmp_path / "sources" / "first-valid.mcap",
-        SyntheticEpisodeSpec(duration_s=0.1, cameras=()),
-    )
-    source_that_must_not_start = synthesize_episode(
-        tmp_path / "sources" / "must-not-start.mcap",
-        SyntheticEpisodeSpec(duration_s=0.1, cameras=()),
+    episodes_that_must_not_start = tuple(
+        synthesize_episode(
+            tmp_path / "sources" / f"must-not-start-{episode_number}.mcap",
+            SyntheticEpisodeSpec(duration_s=0.1, cameras=()),
+        )
+        for episode_number in range(2)
     )
     missing_source = tmp_path / "sources" / "missing.mcap"
     application = hflow.App("batch-test", data_root=tmp_path / "data", default_checks=())
     process_batch = application.process_many if worker_api else application.test_many
 
+    # One worker makes the order deterministic: the failure is observed before
+    # any other episode is admitted. With two workers a fast sibling can finish
+    # first, and admitting the next episode then is correct, not a bug.
     with pytest.raises(FileNotFoundError):
         asyncio.run(
             process_batch(
-                (missing_source, first_valid_source, source_that_must_not_start),
-                max_workers=2,
+                (missing_source, *episodes_that_must_not_start),
+                max_workers=1,
                 stages=(hflow.Stage.SYNC,),
             )
         )
@@ -243,9 +245,10 @@ def test_batch_stops_scheduling_new_episodes_after_preparation_failure(
     output_root = (
         application.workspace.episodes_root if worker_api else application.workspace.test_runs_root
     )
-    # Preparation can fail before the other submitted episode creates any
-    # output directory, so an absent root is also a valid cancellation outcome.
-    assert not any(output_root.workspace.glob(f"{source_that_must_not_start.stem}-*"))
+    # Preparation can fail before any output directory exists, so an absent
+    # root is also a valid outcome.
+    for episode_source in episodes_that_must_not_start:
+        assert not any(output_root.workspace.glob(f"{episode_source.stem}-*"))
 
 
 @pytest.mark.parametrize("worker_api", (False, True), ids=("test_many", "process_many"))
