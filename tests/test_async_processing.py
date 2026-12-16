@@ -275,21 +275,25 @@ def test_two_worker_batch_admits_nothing_new_once_a_running_input_has_failed() -
             raise FileNotFoundError("missing source")
         try:
             # The sibling cannot finish on its own, so no completion can free a
-            # worker slot before the failure is observed.
-            await asyncio.Event().wait()
+            # worker slot before the failure is observed. The bound turns a
+            # scheduler that never cancels it into a failure instead of a hang.
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
         except asyncio.CancelledError:
             sibling_was_cancelled = True
             raise
         return input_index
 
-    with pytest.raises(FileNotFoundError):
-        asyncio.run(
-            _run_with_bounded_concurrency(
+    async def run_failing_batch() -> None:
+        with pytest.raises(FileNotFoundError):
+            await _run_with_bounded_concurrency(
                 (0, 1, 2),
                 operation,
                 concurrency_limit=_parse_concurrent_episode_limit(2),
             )
-        )
+        # Asserted while the loop is still running: loop shutdown cancels any
+        # leftover task itself, which would hide a scheduler that skips cleanup.
+        assert sibling_was_cancelled
+
+    asyncio.run(run_failing_batch())
 
     assert admitted_input_indexes == [0, 1]
-    assert sibling_was_cancelled
