@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import hflow
+from hflow.app import _parse_concurrent_episode_limit, _run_with_bounded_concurrency
 from hflow.asyncio_utils import run_blocking, run_blocking_with_cancel_hook
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
@@ -261,3 +262,34 @@ def test_hook_failing_before_returning_an_awaitable_still_drains() -> None:
         asyncio.run(scenario())
     finally:
         release_work.set()
+
+
+def test_two_worker_batch_admits_nothing_new_once_a_running_input_has_failed() -> None:
+    admitted_input_indexes: list[int] = []
+    sibling_was_cancelled = False
+
+    async def operation(input_index: int) -> int:
+        nonlocal sibling_was_cancelled
+        admitted_input_indexes.append(input_index)
+        if input_index == 0:
+            raise FileNotFoundError("missing source")
+        try:
+            # The sibling cannot finish on its own, so no completion can free a
+            # worker slot before the failure is observed.
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sibling_was_cancelled = True
+            raise
+        return input_index
+
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(
+            _run_with_bounded_concurrency(
+                (0, 1, 2),
+                operation,
+                concurrency_limit=_parse_concurrent_episode_limit(2),
+            )
+        )
+
+    assert admitted_input_indexes == [0, 1]
+    assert sibling_was_cancelled
