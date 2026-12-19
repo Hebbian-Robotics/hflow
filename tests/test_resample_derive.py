@@ -117,6 +117,28 @@ def test_to_grid_grids_are_epoch_aligned_across_channels() -> None:
     assert overlap, "same-rate grids must share timestamps on overlapping spans"
 
 
+@pytest.mark.parametrize(
+    ("rate_hz", "expected_offsets"),
+    [
+        (100.0, [10_000_000, 20_000_000, 30_000_000, 40_000_000, 50_000_000, 60_000_000]),
+        (30.0, [33_333_333, 66_666_667]),
+    ],
+)
+def test_to_grid_preserves_nanosecond_boundaries_at_epoch_scale(
+    rate_hz: float, expected_offsets: list[int]
+) -> None:
+    epoch = 1_700_000_000_000_000_000
+    channel = make_json_channel([epoch + 1, epoch + 69_999_999], [{"value": 1.0}, {"value": 2.0}])
+    series = to_grid(channel, rate_hz, policy="nearest")
+    np.testing.assert_array_equal(series.timestamps_ns - epoch, expected_offsets)
+
+
+def test_to_grid_accepts_a_step_larger_than_int64_at_the_origin() -> None:
+    channel = make_json_channel([0, 1], [{"value": 1.0}, {"value": 2.0}])
+    series = to_grid(channel, 2.0**-34, policy="nearest")
+    assert series.timestamps_ns.tolist() == [0]
+
+
 def test_to_grid_vector_field_becomes_named_columns() -> None:
     channel = make_json_channel(
         [1_000_000_000, 2_000_000_000, 3_000_000_000],
