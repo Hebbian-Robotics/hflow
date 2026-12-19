@@ -113,4 +113,4 @@ training format—and a plan for running them across the full corpus.
 If you want help designing that pipeline or evaluating what HFlow can automate
 for your team, [tell Hebbian Robotics about your workflow](https://forms.gle/EZpQpGGF3eJomx498).
 For implementation questions and open-source feedback, join the
-[HFlow Discord](https://discord.gg/vacepQvjmg).
+[HFlow Discord](https://discord.gg/26w9uAkyM).

@@ -17,7 +17,7 @@
   <a href="https://github.com/Hebbian-Robotics/hflow/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0 license">
   </a>
-  <a href="https://discord.gg/vacepQvjmg">
+  <a href="https://discord.gg/26w9uAkyM">
     <img src="https://img.shields.io/badge/Discord-join%20us-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Join the Discord community">
   </a>
 </p>
@@ -117,7 +117,7 @@ the trust model, and the current limits.
 
 ## Community
 
-- **Community Discord:** [join us](https://discord.gg/vacepQvjmg) for questions, feedback, and contribution discussion.
+- **Community Discord:** [join us](https://discord.gg/26w9uAkyM) for questions, feedback, and contribution discussion.
 - **Code of conduct:** review our [community standards](./CODE_OF_CONDUCT.md) and report concerns privately.
 
 For reproducible bugs and scoped feature requests, use

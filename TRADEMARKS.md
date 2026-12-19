@@ -32,4 +32,4 @@ from this project.
 
 Questions or permission requests: open a
 [GitHub discussion](https://github.com/Hebbian-Robotics/hflow/discussions)
-or ask in the [Discord](https://discord.gg/vacepQvjmg).
+or ask in the [Discord](https://discord.gg/26w9uAkyM).
