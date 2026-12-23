@@ -95,6 +95,12 @@ def _grid_timestamps_ns(
             f"[{first_timestamp_ns}, {last_timestamp_ns}] ns; the channel span is "
             "shorter than one grid step -- lower the rate or use a longer channel"
         )
+    # Whole-nanosecond steps need no per-point Fraction or rounding. Scale
+    # grid indices in place so even the exclusive stop stays in index units.
+    if step_ns.denominator == 1 and step_ns.numerator <= np.iinfo(np.int64).max:
+        timestamps = np.arange(first_grid_index, last_grid_index + 1, dtype=np.int64)
+        timestamps *= step_ns.numerator
+        return timestamps
     return np.asarray(
         [
             round(grid_index * step_ns)
