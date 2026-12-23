@@ -402,6 +402,8 @@ def test_every_default_iterates_its_fact_for_measurements(
     to skip. Two cameras as well as one, because a per-topic dispatcher
     that accidentally hardcodes the first camera reads correct at one.
     """
+    assert set(_DEFAULT_KEY_FACTS) == set(DEFAULT_CHECKS)
+
     from hflow.episode import Episode
 
     report = default_checks_report_for(SyntheticEpisodeSpec(duration_s=1.0, cameras=cameras))
