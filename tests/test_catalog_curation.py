@@ -247,7 +247,7 @@ def test_timestamped_observations_round_trip_as_typed_long_rows(tmp_path: Path) 
 
 
 def test_observations_latest_switches_a_check_result_as_one_unit(tmp_path: Path) -> None:
-    import time
+
 
     catalog = Catalog(tmp_path / "catalog")
     canonical = write_fake_canonical(tmp_path)
@@ -257,7 +257,7 @@ def test_observations_latest_switches_a_check_result_as_one_unit(tmp_path: Path)
         episode_metadata={},
         check_rows=[example_check_row(version="model-a")],
     )
-    time.sleep(0.01)
+
     replacement_row = example_check_row(version="model-b")
     replacement_row = hflow.CheckRunRow(
         check_name=replacement_row.check_name,
@@ -2464,7 +2464,7 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     Mixed recorded_at would let the per-key 'latest' views attribute another
     run's rows to this one.
     """
-    import time
+
 
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -2501,7 +2501,7 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     # never landed; two dependents from the first attempt survive.
     (tmp_path / "catalog" / "episodes" / f"{stem}.parquet").unlink()
     (tmp_path / "catalog" / "intervals" / f"{stem}.parquet").unlink()
-    time.sleep(0.01)  # a retry strictly later than the first attempt
+  # a retry strictly later than the first attempt
 
     repaired = append_same_outcome()
     assert repaired.written is True
@@ -2699,7 +2699,7 @@ def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: 
     recorded_at, the one column create-if-absent guarantees a single writer
     for, rather than this table's own, possibly-stale, column.
     """
-    import time
+
 
     import duckdb
 
@@ -2712,7 +2712,7 @@ def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: 
         episode_metadata={},
         check_rows=[example_check_row(version="v1", value=1.0)],
     )
-    time.sleep(0.01)
+
     newer = catalog.append_episode(
         canonical_path=canonical,
         stamps=FAKE_STAMPS,
