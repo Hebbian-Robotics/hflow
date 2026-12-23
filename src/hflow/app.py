@@ -58,6 +58,11 @@ from hflow._pipeline_loader import parse_pipeline_spec as parse_pipeline_spec
 from hflow._pipeline_loader import (
     resolve_pipeline_spec_for_rendering as resolve_pipeline_spec_for_rendering,
 )
+from hflow._quarantine import (
+    apply_check_decision,
+    needs_prior_quarantine_tags,
+    reconcile_quarantine_tags,
+)
 from hflow.asyncio_utils import run_blocking
 from hflow.catalog import (
     AppendResult,
@@ -88,7 +93,6 @@ from hflow.step_selection import (
     registered_step_is_selected,
 )
 from hflow.steps import (
-    GATE_UNEVALUATED_TAG_PREFIX,
     RUN_PROFILES,
     CheckFunction,
     CheckResult,
@@ -98,13 +102,10 @@ from hflow.steps import (
     EnrichmentFunction,
     EnrichmentResult,
     Gate,
-    GateAbstained,
-    GateDecided,
     RegisteredCheck,
     RegisteredEnrichment,
     Stage,
     StepVersion,
-    evaluate_gate,
     parse_step_version,
     stages_for_profile,
 )
@@ -1139,72 +1140,6 @@ def _raise_if_measurement_keys_collide(check_rows: Sequence[CheckRunRow]) -> Non
         "        tags=result.tags,\n"
         "    )\n"
     )
-
-
-def _apply_gate(registered: RegisteredCheck, run: "CheckRunReport") -> None:
-    """Turn a registered gate into the verdict the meta loop acts on.
-
-    Evaluated here rather than inside user code: a threshold applied inside a
-    check raises on a key this episode never produced, and the runner records
-    that as an infrastructure error -- discarding every measurement the check
-    had already computed. Out here the evidence is recorded either way, and a
-    gate that cannot be evaluated abstains instead of quietly passing.
-    """
-    result = run.result
-    if registered.gate is None or result is None or run.error is not None:
-        return
-    match evaluate_gate(registered.gate, result.measurements):
-        case GateAbstained(unevaluated_patterns=patterns):
-            result.tags.extend(f"{GATE_UNEVALUATED_TAG_PREFIX}{pattern}" for pattern in patterns)
-        case GateDecided(verdict=gate_verdict):
-            # AND with the check's own verdict: a gate is an additional accept
-            # condition the pipeline attached, so it can tighten policy and can
-            # never resurrect an episode the check itself rejected.
-            result.verdict = (
-                gate_verdict if result.verdict is None else (result.verdict and gate_verdict)
-            )
-
-
-def _reconcile_quarantine_tags(
-    prior_tags: Sequence[str] | None,
-    current_tags: Sequence[str],
-    checks: Sequence["CheckRunReport"],
-    *,
-    partial_meta_run: bool,
-) -> list[str]:
-    """Reconcile prior cataloged quarantine tags with the current invocation's outcomes.
-
-    Partial metadata runs (including runs where ``Stage.META`` was omitted) replace
-    prior decisions only for checks that produced a result and retain all other
-    prior tags. Full metadata runs retain prior tags only for critical checks that
-    errored in this invocation, dropping removed, superseded, and newly non-critical
-    checks. Preserves tag ordering and deduplicates entries.
-    """
-    if prior_tags is None:
-        return list(current_tags)
-    if partial_meta_run:
-        successfully_rechecked_names = {run.check.name for run in checks if run.result is not None}
-        retained_tags = [
-            tag
-            for tag in prior_tags
-            if not (
-                tag.startswith("quarantined:")
-                and tag.removeprefix("quarantined:") in successfully_rechecked_names
-            )
-        ]
-    else:
-        errored_critical_check_names = {
-            run.check.name
-            for run in checks
-            if run.check.critical and run.status is CheckStatus.ERROR
-        }
-        retained_tags = [
-            tag
-            for tag in prior_tags
-            if tag.startswith("quarantined:")
-            and tag.removeprefix("quarantined:") in errored_critical_check_names
-        ]
-    return list(dict.fromkeys([*retained_tags, *current_tags]))
 
 
 def _status_mark(status: CheckStatus) -> str:
@@ -2891,7 +2826,9 @@ class App:
                 duration_s = time.perf_counter() - started
                 run = CheckRunReport(check=registered, outcome=outcome, duration_s=duration_s)
                 report.checks.append(run)
-                _apply_gate(registered, run)
+                quarantine_tag = apply_check_decision(run)
+                if quarantine_tag is not None:
+                    report.quarantine_tags.append(quarantine_tag)
                 if run.result is not None and registered.name not in self._default_check_names:
                     # User steps feed the supersede-overlap test for any
                     # default that comes later in the order. Defaults do
@@ -2899,11 +2836,6 @@ class App:
                     # keys were not emitted, and a default that did run is
                     # itself a target of supersession, not a source.
                     pipeline_emitted_keys.update(run.result.measurements)
-                if run.result is not None and run.result.verdict is False:
-                    if registered.critical:
-                        report.quarantine_tags.append(f"quarantined:{registered.name}")
-                    else:
-                        run.result.tags.append(f"failed:{registered.name}")
 
             # Quarantine gate for labels/media: meta's in-memory result when
             # it ran completely without critical errors; otherwise combine it
@@ -2912,16 +2844,13 @@ class App:
             partial_meta_run = Stage.META not in enabled_stages or isinstance(
                 registered_step_selection, SelectedRegisteredSteps
             )
-            has_errored_critical_check = any(
-                run.check.critical and run.status is CheckStatus.ERROR for run in report.checks
-            )
-            if partial_meta_run or has_errored_critical_check:
+            if needs_prior_quarantine_tags(report.checks, partial_meta_run=partial_meta_run):
                 if quarantine_history is not None:
                     carried_tags = quarantine_history.quarantine_tags(episode_id)
                 else:
                     with QuarantineHistory(self.workspace.catalog_root) as history:
                         carried_tags = history.quarantine_tags(episode_id)
-                report.quarantine_tags = _reconcile_quarantine_tags(
+                report.quarantine_tags = reconcile_quarantine_tags(
                     carried_tags,
                     report.quarantine_tags,
                     report.checks,
