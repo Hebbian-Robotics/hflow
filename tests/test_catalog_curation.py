@@ -248,7 +248,6 @@ def test_timestamped_observations_round_trip_as_typed_long_rows(tmp_path: Path) 
 
 def test_observations_latest_switches_a_check_result_as_one_unit(tmp_path: Path) -> None:
 
-
     catalog = Catalog(tmp_path / "catalog")
     canonical = write_fake_canonical(tmp_path)
     catalog.append_episode(
@@ -2465,7 +2464,6 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     run's rows to this one.
     """
 
-
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
     catalog = Catalog(tmp_path / "catalog")
@@ -2699,7 +2697,6 @@ def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: 
     recorded_at, the one column create-if-absent guarantees a single writer
     for, rather than this table's own, possibly-stale, column.
     """
-
 
     import duckdb
 
