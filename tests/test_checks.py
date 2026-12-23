@@ -1477,7 +1477,7 @@ def test_trajectory_change_threshold_uses_a_true_weighted_median() -> None:
     """The threshold must come from a value a sample actually took. An
     interpolating quantile invents one, which shifts which spans flag.
     """
-    from hflow.checks import _duration_weighted_median
+    from hflow._trajectory_checks import _duration_weighted_median
 
     values = np.array([1.0, 2.0, 100.0])
     weights = np.array([1.0, 1.0, 1.0])
@@ -1495,7 +1495,7 @@ def test_trajectory_profile_rejects_backward_and_duplicate_timestamps_against_ac
     """
     from unittest.mock import MagicMock
 
-    from hflow.checks import (
+    from hflow._trajectory_checks import (
         _measure_trajectory_metrics,
         _measure_trajectory_segments,
         _trajectory_profile,
@@ -1542,7 +1542,7 @@ def test_trajectory_profile_handles_retrograde_series_retaining_fewer_than_two_s
     """
     from unittest.mock import MagicMock
 
-    from hflow.checks import (
+    from hflow._trajectory_checks import (
         _measure_trajectory_metrics,
         _measure_trajectory_segments,
         _trajectory_profile,
@@ -1665,7 +1665,7 @@ def test_trajectory_metrics_weights_by_window_overlap(monkeypatch: pytest.Monkey
     """Steps crossing the window boundary are weighted by their overlap with the window."""
     from unittest.mock import MagicMock
 
-    import hflow.checks as checks_module
+    import hflow._trajectory_checks as trajectory_checks_module
 
     # Window is 0.5s (t in [1.5s, 2.0s]).
     # Step 0: [0.0s, 1.7s], speed 1.0 -> overlaps [1.5s, 1.7s] for 0.2s
@@ -1673,7 +1673,7 @@ def test_trajectory_metrics_weights_by_window_overlap(monkeypatch: pytest.Monkey
     # Step 2: [1.9s, 2.0s], speed 100.0 -> overlaps [1.9s, 2.0s] for 0.1s
     # Total overlap: 0.2 + 0.2 + 0.1 = 0.5s.
     # Weighted speed: (1.0*0.2 + 10.0*0.2 + 100.0*0.1) / 0.5 = 24.4
-    profile = checks_module._TrajectoryProfile(
+    profile = trajectory_checks_module._TrajectoryProfile(
         stamps_ns=np.array([0, 1_700_000_000, 1_900_000_000, 2_000_000_000]),
         step_durations_s=np.array([1.7, 0.2, 0.1]),
         speeds=np.array([1.0, 10.0, 100.0]),
@@ -1682,12 +1682,12 @@ def test_trajectory_metrics_weights_by_window_overlap(monkeypatch: pytest.Monkey
         scale_source="raw",
     )
     monkeypatch.setattr(
-        checks_module,
+        trajectory_checks_module,
         "_trajectory_profile",
         lambda episode, topic, field, dimension_scales: profile,
     )
     mock_ep = MagicMock(spec=hflow.Episode)
-    result = checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
+    result = trajectory_checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
     assert result.measurements["/joint_states/final_pose_speed"] == pytest.approx(24.4)
 
 
@@ -1700,12 +1700,12 @@ def test_trajectory_metrics_omits_final_pose_speed_when_final_window_is_unmeasur
     """
     from unittest.mock import MagicMock
 
-    import hflow.checks as checks_module
+    import hflow._trajectory_checks as trajectory_checks_module
 
     # Window is 0.5s (t in [1.5s, 2.0s]).
     # Step 0: [0.0s, 1.4s], speed 1.0 (measurable, ends before window starts at 1.5s)
     # Step 1: [1.4s, 2.0s], speed NaN (overlaps window [1.5s, 2.0s], but non-finite)
-    profile = checks_module._TrajectoryProfile(
+    profile = trajectory_checks_module._TrajectoryProfile(
         stamps_ns=np.array([0, 1_400_000_000, 2_000_000_000]),
         step_durations_s=np.array([1.4, 0.6]),
         speeds=np.array([1.0, np.nan]),
@@ -1714,12 +1714,12 @@ def test_trajectory_metrics_omits_final_pose_speed_when_final_window_is_unmeasur
         scale_source="raw",
     )
     monkeypatch.setattr(
-        checks_module,
+        trajectory_checks_module,
         "_trajectory_profile",
         lambda episode, topic, field, dimension_scales: profile,
     )
     mock_ep = MagicMock(spec=hflow.Episode)
-    result = checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
+    result = trajectory_checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
     assert "/joint_states/final_pose_speed" not in result.measurements
     assert "/joint_states/final_pose_unsettled_ratio" not in result.measurements
     mean = result.measurements.get("/joint_states/mean_velocity")
