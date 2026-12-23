@@ -2064,21 +2064,32 @@ def _measure_keyframe_interval(
 # Automatic defaults are still explicitly versioned; HFlow is their author,
 # so it owns these promises on behalf of pipelines that accept the baseline.
 # A pipeline-authored check always declares its version at registration.
-_DEFAULT_CHECK_VERSION_BY_FUNCTION: dict[CheckFunction, str] = {
-    episode_duration: "1",
-    timestamp_regularity: "1",
+@dataclass(frozen=True)
+class _AutomaticCheckDefinition:
+    function: CheckFunction
+    version: str
+    keys: Callable[..., set[str]]
+
+
+_DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
+    _AutomaticCheckDefinition(episode_duration, "1", _episode_duration_keys),
+    _AutomaticCheckDefinition(timestamp_regularity, "1", _timestamp_regularity_keys),
     # 3: black-frame runs join the freeze spans as black:<topic> intervals.
-    camera_frame_stats: "3",
-    keyframe_interval: "1",
-    content_digest: "1",
-    media_digest: "1",
-}
+    _AutomaticCheckDefinition(camera_frame_stats, "3", _camera_frame_stats_keys),
+    _AutomaticCheckDefinition(keyframe_interval, "1", _keyframe_interval_keys),
+    _AutomaticCheckDefinition(content_digest, "1", _content_digest_keys),
+    _AutomaticCheckDefinition(media_digest, "1", _media_digest_keys),
+)
 
 # Pass `hflow.App(default_checks=...)` to change the set; registering one of
 # these yourself replaces the automatic copy rather than colliding with it.
-# Derive the tuple from the version mapping so adding an automatic check cannot
-# create an unversioned registration.
-DEFAULT_CHECKS: tuple[CheckFunction, ...] = tuple(_DEFAULT_CHECK_VERSION_BY_FUNCTION)
+DEFAULT_CHECKS: tuple[CheckFunction, ...] = tuple(
+    definition.function for definition in _DEFAULT_CHECK_DEFINITIONS
+)
+
+_DEFAULT_CHECK_VERSION_BY_FUNCTION: dict[CheckFunction, str] = {
+    definition.function: definition.version for definition in _DEFAULT_CHECK_DEFINITIONS
+}
 
 
 def _default_check_version_for_automatic_registration(check_function: CheckFunction) -> str:
@@ -2100,10 +2111,5 @@ def _default_check_version_for_automatic_registration(check_function: CheckFunct
 # routes to the same statement the body iterates, so prediction and
 # emission are the same function -- no separate mirror, no drift.
 _DEFAULT_KEY_FACTS: dict[CheckFunction, Callable[..., set[str]]] = {
-    episode_duration: _episode_duration_keys,
-    timestamp_regularity: _timestamp_regularity_keys,
-    camera_frame_stats: _camera_frame_stats_keys,
-    keyframe_interval: _keyframe_interval_keys,
-    content_digest: _content_digest_keys,
-    media_digest: _media_digest_keys,
+    definition.function: definition.keys for definition in _DEFAULT_CHECK_DEFINITIONS
 }
