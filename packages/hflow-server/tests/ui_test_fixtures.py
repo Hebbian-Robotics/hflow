@@ -68,7 +68,33 @@ class PopulatedWorkspace:
     canonical_file: Path
 
 
-def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> PopulatedWorkspace:
+class _AdvancingClock:
+    """Deterministic ``datetime`` stand-in: each ``now()`` is one second later.
+
+    Catalog rows are stamped with ``datetime.now(UTC)`` at append time, so
+    ordering tests need distinct timestamps without depending on the
+    wall clock (or on sleeps long enough to separate them).
+    """
+
+    def __init__(self) -> None:
+        self._next = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def now(self, tz: object = None) -> datetime:
+        current = self._next
+        self._next += timedelta(seconds=1)
+        return current
+
+
+def build_populated_workspace(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> PopulatedWorkspace:
+    with mock.patch("hflow.catalog.datetime", _AdvancingClock()):
+        return _build_populated_workspace(tmp_path_factory)
+
+
+def _build_populated_workspace(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> PopulatedWorkspace:
     data_root = tmp_path_factory.mktemp("ui-data-root")
     outside_directory = tmp_path_factory.mktemp("outside-the-root")
     episodes_directory = data_root / "episodes"
