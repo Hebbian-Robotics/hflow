@@ -167,7 +167,6 @@ def _build_populated_workspace(
     assert second_append.written
     assert first_append.episode_id == second_append.episode_id
 
-
     quarantined_canonical = episodes_directory / "pour_b.canonical.mcap"
     quarantined_canonical.write_bytes(b"canonical pour water B")
     quarantined_append = catalog.append_episode(
@@ -193,7 +192,6 @@ def _build_populated_workspace(
         quarantine_tags=["failed:camera_blackout"],
     )
 
-
     escaping_canonical = outside_directory / "escape_c.canonical.mcap"
     escaping_canonical.write_bytes(b"canonical outside the data root C")
     escaping_append = catalog.append_episode(
@@ -214,7 +212,6 @@ def _build_populated_workspace(
             )
         ],
     )
-
 
     minimal_canonical = episodes_directory / "stack_d.canonical.mcap"
     minimal_canonical.write_bytes(b"canonical stack blocks D")
