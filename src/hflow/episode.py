@@ -166,12 +166,14 @@ def _decoded_frame_indices(framecrc_path: Path, *, source_fps: float) -> set[int
 
 
 def _message_field_names(message: Any) -> list[str]:
-    slots = getattr(message, "__slots__", None)
-    if slots is not None:
-        return list(slots)
+    # Protobuf messages inherit ``__slots__`` from their base class (empty, or
+    # internal names), so the descriptor goes first.
     descriptor = getattr(message, "DESCRIPTOR", None)
     if descriptor is not None:
         return [field.name for field in descriptor.fields]
+    slots = getattr(message, "__slots__", None)
+    if slots is not None:
+        return list(slots)
     if isinstance(message, dict):
         return list(message.keys())
     return list(vars(message).keys())
@@ -187,10 +189,17 @@ def _is_numeric_scalar(value: Any) -> bool:
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
 
 
+def _is_sequence(value: Any) -> bool:
+    """Lists, tuples, and protobuf repeated fields; text and byte strings are not."""
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray, memoryview)
+    )
+
+
 def _is_numeric_sequence(value: Any) -> bool:
     if isinstance(value, np.ndarray):
         return value.size > 0 and value.dtype.kind in "iuf"
-    if isinstance(value, (list, tuple)):
+    if _is_sequence(value):
         for item in value:
             if item is not None:
                 return _is_numeric_scalar(item)
@@ -211,7 +220,7 @@ def _is_arrow_scalar(value: Any) -> bool:
 def _is_empty_sequence(value: Any) -> bool:
     if isinstance(value, np.ndarray):
         return value.size == 0
-    if isinstance(value, (list, tuple)):
+    if _is_sequence(value):
         return len(value) == 0 or all(item is None for item in value)
     return False
 
@@ -291,7 +300,7 @@ def _arrow_column_values(topic: str, field_name: str, values: Sequence[Any]) -> 
             normalized.append(value.tolist())
         elif isinstance(value, np.generic):
             normalized.append(value.item())
-        elif isinstance(value, tuple):
+        elif _is_sequence(value) and not isinstance(value, list):
             normalized.append(list(value))
         else:
             normalized.append(value)

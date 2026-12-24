@@ -15,6 +15,7 @@ import json
 
 import numpy as np
 import pytest
+from foxglove_schemas_protobuf.LaserScan_pb2 import LaserScan
 
 from hflow.episode import ChannelData
 from hflow.reader import TopicInfo
@@ -42,6 +43,29 @@ def _json_channel(
         publish_times=np.asarray([], dtype=np.int64),
         raw=raw_payloads,
         decoder=lambda payload: json.loads(payload.decode()),
+    )
+
+
+def _laser_scan_channel(topic: str, messages: list[LaserScan]) -> ChannelData:
+    """A ``ChannelData`` (no file) whose protobuf payloads decode to ``messages``."""
+    raw_payloads = [message.SerializeToString() for message in messages]
+    info = TopicInfo(
+        topic=topic,
+        channel_id=1,
+        schema_name="foxglove.LaserScan",
+        schema_encoding="protobuf",
+        message_encoding="protobuf",
+        message_count=len(raw_payloads),
+        schema_data=b"",
+    )
+    return ChannelData(
+        topic=topic,
+        channel_id=1,
+        info=info,
+        log_times=np.asarray([], dtype=np.int64),
+        publish_times=np.asarray([], dtype=np.int64),
+        raw=raw_payloads,
+        decoder=LaserScan.FromString,
     )
 
 
@@ -173,3 +197,22 @@ def test_lone_numeric_field_is_selected(
     channel = _json_channel(topic, messages)
 
     np.testing.assert_array_equal(channel.to_numpy(), np.array(expected))
+
+
+def test_protobuf_repeated_fields_are_numeric_arrays() -> None:
+    channel = _laser_scan_channel(
+        "/scan",
+        [
+            LaserScan(ranges=[1.0, 2.0, 3.0], intensities=[10.0, 20.0, 30.0]),
+            LaserScan(ranges=[4.0, 5.0, 6.0], intensities=[40.0, 50.0, 60.0]),
+        ],
+    )
+
+    np.testing.assert_array_equal(
+        channel.to_numpy(field="ranges"), np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    )
+    with pytest.raises(
+        ValueError, match=r"topic '/scan' has multiple numeric array fields"
+    ) as excinfo:
+        channel.to_numpy()
+    assert "['ranges', 'intensities']" in str(excinfo.value)
