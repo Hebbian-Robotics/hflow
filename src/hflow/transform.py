@@ -647,6 +647,7 @@ class McapSource:
     offset_ns: int = 0
     topics: Sequence[str] | Mapping[str, str] | None = None
     camera_restarts: Mapping[str, Sequence[int]] | None = None
+    source_uri: str | None = None
 
     def __post_init__(self) -> None:
         require_int_in_range(self.offset_ns, "offset_ns", minimum=-(2**63 - 1), maximum=2**63 - 1)
@@ -719,7 +720,9 @@ def _check_unique_topics(infos: Mapping[int, TopicInfo]) -> None:
         )
 
 
-def _combine_inputs(inputs: list[_Input]) -> tuple[dict[int, TopicInfo], Iterator[MessageBatch]]:
+def _combine_inputs(
+    inputs: list[_Input],
+) -> tuple[dict[int, TopicInfo], Iterator[MessageBatch], dict[int, int]]:
     """Coalesce compatible, disjoint signal runs. Each camera encoder stays independent."""
     groups: dict[str, list[tuple[int, TopicInfo]]] = {}
     for index, item in enumerate(inputs):
@@ -728,6 +731,7 @@ def _combine_inputs(inputs: list[_Input]) -> tuple[dict[int, TopicInfo], Iterato
             groups.setdefault(info.topic, []).append((index, info))
 
     destinations: dict[tuple[int, int], int] = {}
+    camera_offsets: dict[int, int] = {}
     channels: dict[int, TopicInfo] = {}
     for topic, members in groups.items():
         first = members[0][1]
@@ -745,6 +749,8 @@ def _combine_inputs(inputs: list[_Input]) -> tuple[dict[int, TopicInfo], Iterato
             name = f"{topic}/sources/{index:04d}" if split else topic
             channels[identifier] = replace(info, channel_id=identifier, topic=name)
             destinations[index, info.channel_id] = identifier
+            if info.schema_name in _TRANSCODABLE_IMAGE_SCHEMAS:
+                camera_offsets[identifier] = inputs[index].source.offset_ns
 
     # Segment suffixes can collide with a literal source topic.
     _check_unique_topics(channels)
@@ -755,12 +761,12 @@ def _combine_inputs(inputs: list[_Input]) -> tuple[dict[int, TopicInfo], Iterato
             bounds: dict[str, tuple[int, int]] = {}
             offset = item.source.offset_ns
             for batch in item.batches:
-                source_topic = item.channels[batch.channel_id].topic
                 identifier = destinations[index, batch.channel_id]
+                output_topic = channels[identifier].topic
                 first_time = _aligned(batch.log_times[0], offset)
                 last_time = _aligned(batch.log_times[-1], offset)
-                bounds[source_topic] = (
-                    bounds.get(source_topic, (first_time, last_time))[0],
+                bounds[output_topic] = (
+                    bounds.get(output_topic, (first_time, last_time))[0],
                     last_time,
                 )
                 if offset:
@@ -782,13 +788,13 @@ def _combine_inputs(inputs: list[_Input]) -> tuple[dict[int, TopicInfo], Iterato
                         f"overlapping sources for topic {topic!r}, rename one source"
                     )
 
-    return channels, batches()
+    return channels, batches(), camera_offsets
 
 
 def _source_description(item: _Input) -> dict[str, object]:
     source = item.source
     return {
-        "uri": Path(source.path).resolve().as_uri(),
+        "uri": source.source_uri,
         "offset_ns": source.offset_ns,
         "topics": dict(source.topics)
         if isinstance(source.topics, Mapping)
@@ -910,11 +916,16 @@ def write_canonical_episodes(
     """
     if not sources:
         raise ValueError("provide at least one source")
+    if len(sources) == 1 and sources[0].source_uri is not None:
+        if source_uri is not None and source_uri != sources[0].source_uri:
+            raise ValueError("conflicting source_uri values")
+        source_uri = sources[0].source_uri
     if source_uri is not None and len(sources) != 1:
         raise ValueError("source_uri requires exactly one source")
     if not selections:
         return []
     destinations: set[Path] = set()
+    existing_outputs: set[tuple[int, int]] = set()
     paths = {Path(source.path).resolve() for source in sources}
     for selection in selections:
         destination = Path(selection.output).resolve()
@@ -924,6 +935,12 @@ def write_canonical_episodes(
             destination.exists() and any(destination.samefile(path) for path in paths)
         ):
             raise ValueError("output would overwrite an input")
+        if destination.exists():
+            stat = destination.stat()
+            identity = (stat.st_dev, stat.st_ino)
+            if identity in existing_outputs:
+                raise ValueError(f"duplicate episode output {destination}")
+            existing_outputs.add(identity)
         destinations.add(destination)
 
     transform_config = config if config is not None else TransformConfig()
@@ -960,7 +977,7 @@ def _write_selection(
         transform_config,
         {derived_topic: version for derived_topic, _series, version in derived_channels},
     )
-    infos, batches = _combine_inputs(inputs)
+    infos, batches, camera_offsets = _combine_inputs(inputs)
     for info in infos.values():
         if info.schema_name in _RAW_IMAGE_SCHEMAS:
             raise SourceNotConforming(
@@ -1094,7 +1111,9 @@ def _write_selection(
                     publish_time=camera_publish_times[channel_id][index],
                     source_channel_id=channel_id,
                     data=encode_compressed_video(
-                        log_times[index],
+                        # Preserve the same source-clock timestamp an unaligned
+                        # transcode would emit. Only the container times move.
+                        log_times[index] - camera_offsets[channel_id],
                         frame_ids[index] or topic.strip("/"),
                         access_unit.data,
                         "h264",
@@ -1256,6 +1275,7 @@ def _write_selection(
                 group=transform_config.topic_groups.get(derived_topic, DEFAULT_STATE_GROUP),
             )
 
+        # write_merged performs the same stable (log time, topic) sort in Rust.
         # Older hebbian-mcap wheels expose only single-message writes.
         write_merged = getattr(writer, "write_merged", None)
         if write_merged is not None:

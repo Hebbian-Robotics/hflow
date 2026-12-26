@@ -305,3 +305,32 @@ def test_episode_reader_iter_metadata_yields_all_records(tmp_path: Path) -> None
     assert [r.name for r in records] == ["episode/v1", "episode/v1", "custom/v1"]
     # Keyed metadata() keeps the later one as documented
     assert reader.metadata()["episode/v1"]["task"] == "second"
+
+
+def test_transcode_offsets_container_times_only(source_episode: Path, tmp_path: Path) -> None:
+    from foxglove_schemas_protobuf.CompressedVideo_pb2 import CompressedVideo
+
+    from hflow import McapSource
+
+    topic = f"/{SMALL_SPEC.cameras[0]}/compressed"
+    offset = 1_000_000_000
+    output = tmp_path / "aligned.mcap"
+    write_canonical_episode(
+        sources=[McapSource(source_episode, topics=[topic], offset_ns=offset)], output=output
+    )
+    with source_episode.open("rb") as stream:
+        expected = [
+            (m.log_time + offset, m.publish_time + offset, m.log_time)
+            for _, _, m in make_reader(stream).iter_messages(topics=[topic])
+        ]
+    with output.open("rb") as stream:
+        actual = [
+            (
+                m.log_time,
+                m.publish_time,
+                CompressedVideo.FromString(m.data).timestamp.ToNanoseconds(),
+            )
+            for _, _, m in make_reader(stream).iter_messages(topics=[topic])
+        ]
+    assert expected
+    assert expected == actual

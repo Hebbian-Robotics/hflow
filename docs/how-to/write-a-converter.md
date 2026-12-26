@@ -113,16 +113,19 @@ Calibrate offsets separately. This operation does no drift correction,
 resampling, or gap filling.
 
 Compatible, nonoverlapping signals with the same output name share a
-channel. Give simultaneous streams distinct output names. Identical
-timestamps across two sources on a shared topic count as overlap.
+channel. Give simultaneous signals distinct output names. Identical
+timestamps across two sources on a shared output topic count as overlap.
+Independent cameras with the same input name may overlap.
 Each file's video must be independently decodable. When multiple inputs
 use the same camera name, each has its own output topic ending in
 `/sources/0000`, `/sources/0001`, etc. The suffix is the input list index.
 
 For multiple inputs or a shifted clock, the output retains metadata records common to all inputs. The
 `sources` field in the existing provenance record contains JSON with
-each input's absolute file URI, offset, topic selection, camera restarts
-and original metadata. Review this information before sharing an episode.
+each input's optional URI, offset, topic selection, camera restarts
+and original metadata. Set `McapSource(..., source_uri="rig/camera.mcap")`
+to supply a portable identifier. The default URI is null. Review source
+metadata before sharing an episode because it may include private details.
 
 ## What HFlow adds
 

@@ -126,7 +126,7 @@ def test_parallel_sources_align_before_window_and_preserve_device_values(tmp_pat
     output = tmp_path / "out.mcap"
     write_canonical_episode(
         sources=[
-            McapSource(robot, topics={"/actuator": "/action"}),
+            McapSource(robot, topics={"/actuator": "/action"}, source_uri="rig/controls.mcap"),
             McapSource(sensor, offset_ns=-500, topics={"/sense": "/obs"}),
         ],
         output=output,
@@ -139,7 +139,9 @@ def test_parallel_sources_align_before_window_and_preserve_device_values(tmp_pat
         assert episode.channel("/obs").to_numpy().tolist() == [[1500], [2000], [3000]]
         sources = json.loads(episode.metadata["sources"])
         assert sources[1]["offset_ns"] == -500
-        assert sources[1]["uri"] == sensor.as_uri()
+        assert sources[0]["uri"] == "rig/controls.mcap"
+        assert sources[1]["uri"] is None
+        assert tmp_path.as_uri() not in episode.metadata["sources"]
 
 
 def test_sequential_sources_keep_gap_and_independent_video(tmp_path: Path) -> None:
@@ -281,3 +283,62 @@ def test_batch_checks_destinations_before_writing_and_preserves_completed_files(
     assert not Path(bad.output).exists()
     with Episode(good.output) as episode:
         assert episode.channel("/events").timestamps.tolist() == [1700, 2900]
+
+
+def test_simultaneous_camera_streams_keep_separate_decoder_contexts(tmp_path: Path) -> None:
+    source = tmp_path / "rig.mcap"
+    _recording(source)
+    output = tmp_path / "out.mcap"
+    write_canonical_episode(
+        sources=[
+            McapSource(source, topics=["/optics"]),
+            McapSource(source, topics=["/optics"], offset_ns=100),
+        ],
+        output=output,
+        start_ns=1500,
+        end_ns=3000,
+    )
+    with Episode(output) as episode:
+        assert episode.channel("/optics/sources/0000").timestamps.tolist() == [1000, 2000]
+        assert episode.channel("/optics/sources/0001").timestamps.tolist() == [1100, 2100]
+
+
+def test_batch_rejects_existing_hard_link_aliases_before_publication(tmp_path: Path) -> None:
+    source = tmp_path / "input.mcap"
+    _recording(source)
+    first, second = tmp_path / "first.mcap", tmp_path / "second.mcap"
+    first.write_bytes(b"existing")
+    second.hardlink_to(first)
+    with pytest.raises(ValueError, match="duplicate episode output"):
+        write_canonical_episodes(
+            [McapSource(source)], [EpisodeSelection(first), EpisodeSelection(second)]
+        )
+    assert first.read_bytes() == second.read_bytes() == b"existing"
+
+
+def test_native_and_legacy_writes_agree_on_unsorted_sources_and_ties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hebbian_mcap import GroupedMcapWriter
+
+    source = tmp_path / "input.mcap"
+    _recording(source)
+    sources = [
+        McapSource(source, topics={"/sense": "/z"}),
+        McapSource(source, topics={"/actuator": "/a"}),
+    ]
+    output = tmp_path / "ordered.mcap"
+    write_canonical_episode(sources=sources, output=output)
+    with output.open("rb") as stream:
+        keys = [
+            (message.log_time, channel.topic)
+            for _, channel, message in make_reader(stream).iter_messages(log_time_order=False)
+        ]
+    assert keys == sorted(keys)
+    assert keys[:2] == [(1000, "/a"), (1000, "/z")]
+    if hasattr(GroupedMcapWriter, "write_merged"):
+        # Exercise the released writer interface with the same real MCAP encoder.
+        monkeypatch.delattr(GroupedMcapWriter, "write_merged")
+        legacy = tmp_path / "legacy.mcap"
+        write_canonical_episode(sources=sources, output=legacy)
+        assert output.read_bytes() == legacy.read_bytes()
