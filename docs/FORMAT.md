@@ -62,7 +62,7 @@ Camera streams are messages of [`foxglove.CompressedVideo`](https://docs.foxglov
 
 | Field | Contents |
 |---|---|
-| `timestamp` | The frame's capture time; equals the MCAP message `log_time` |
+| `timestamp` | The frame’s capture time on the source clock. When aligning recordings, the configured offset applies to MCAP `log_time` only and leaves this field on the source clock. |
 | `frame_id` | The source image's frame id (`header.frame_id` for `sensor_msgs/msg/CompressedImage`, `frame_id` for `foxglove.CompressedImage`); if empty, the topic name without its leading `/` |
 | `data` | Exactly one H.264 access unit (one decodable frame), Annex B format |
 | `format` | `"h264"` |

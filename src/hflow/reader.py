@@ -18,6 +18,7 @@ Guarantees:
   seam (see ``hflow.episode``).
 """
 
+import inspect
 import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -32,6 +33,9 @@ from mcap.stream_reader import CRCValidationError
 from zstandard import ZstdError
 
 logger = logging.getLogger(__name__)
+
+# MCAP 1.7 renamed the inclusive start and exclusive end arguments.
+_EXPLICIT_BOUNDS = "starting_at" in inspect.signature(McapReader.iter_messages).parameters
 
 DEFAULT_BATCH_MAX_MESSAGES = 1024
 DEFAULT_BATCH_MAX_BYTES = 32 * 1024 * 1024
@@ -304,12 +308,19 @@ class PythonMcapEpisodeReader:
             pending_bytes.pop(channel_id)
             return batch
 
-        for _schema, channel, message in self._reader.iter_messages(
-            topics=list(topics) if topics is not None else None,
-            start_time=start_ns,
-            end_time=end_ns,
-            log_time_order=True,
-        ):
+        selected_topics = list(topics) if topics is not None else None
+        if _EXPLICIT_BOUNDS:
+            messages = self._reader.iter_messages(
+                topics=selected_topics,
+                starting_at=start_ns,
+                ending_before=end_ns,
+                log_time_order=True,
+            )
+        else:
+            messages = self._reader.iter_messages(
+                topics=selected_topics, start_time=start_ns, end_time=end_ns, log_time_order=True
+            )
+        for _schema, channel, message in messages:
             # The stock reader filters by topic only; the channel-id filter is
             # applied here in Python (fine for the pure-Python backend).
             if wanted_channel_ids is not None and channel.id not in wanted_channel_ids:
