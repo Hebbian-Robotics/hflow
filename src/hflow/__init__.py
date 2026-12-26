@@ -152,7 +152,14 @@ if TYPE_CHECKING:
         is_bucket_url,
         parse_storage_root,
     )
-    from hflow.transform import EpisodeStamps, TransformConfig, write_canonical_episode
+    from hflow.transform import (
+        EpisodeSelection,
+        EpisodeStamps,
+        McapSource,
+        TransformConfig,
+        write_canonical_episode,
+        write_canonical_episodes,
+    )
     from hflow.verification import (
         VerificationFinding,
         VerificationReason,
@@ -331,9 +338,12 @@ _ATTRIBUTE_NAMES_BY_MODULE: dict[str, tuple[str, ...]] = {
         "parse_storage_root",
     ),
     "hflow.transform": (
+        "EpisodeSelection",
         "EpisodeStamps",
+        "McapSource",
         "TransformConfig",
         "write_canonical_episode",
+        "write_canonical_episodes",
     ),
     "hflow.verification": (
         "VerificationFinding",
@@ -419,6 +429,7 @@ __all__ = [
     "EnrichmentRunReport",
     "Episode",
     "EpisodeReader",
+    "EpisodeSelection",
     "EpisodeStamps",
     "EpisodeTimeBounds",
     "Errored",
@@ -439,6 +450,7 @@ __all__ = [
     "ManifestPartitionReport",
     "ManifestSplitReport",
     "ManifestSplitSettings",
+    "McapSource",
     "Measured",
     "MeasurementValue",
     "MessageBatch",
@@ -524,4 +536,5 @@ __all__ = [
     "verify_lerobot_import",
     "verify_manifest_split",
     "write_canonical_episode",
+    "write_canonical_episodes",
 ]

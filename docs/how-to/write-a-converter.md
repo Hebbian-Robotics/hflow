@@ -19,6 +19,111 @@ Those are the HFlow-specific acceptance rules. Other malformed records or payloa
 
 When ingest cannot create an episode, `failure_kind` in the [`ingest_failures` table](../CATALOG.md) now tells you which side of the boundary it was: `source-unsupported` means the transform read the file fine but refused on its contents (the cases named above -- an unsupported image format, mixed image formats on one channel, a passthrough video violation, a raw image channel, more than one channel on one topic, a derived-topic collision), `source-unreadable` means the file was not a readable MCAP at all, and `infrastructure` is everything else the engine did not recognize. Still inspect `error_type` and `message` alongside `failure_kind` for the specific reason -- the kind tells you where to look, not what went wrong. The classification logic is in [`classify_ingest_failure`](../../src/hflow/ingest_ledger.py).
 
+## Select an episode from a recording session
+
+A dataset pipeline can choose an interval from an ordinary MCAP session.
+It can span several jobs, cut through one, or use a demonstration with
+no jobs. Read any relevant events in the pipeline and pass its decision
+directly to the existing transform. The source needs no episode labels.
+
+```python
+from hflow import write_canonical_episode
+
+write_canonical_episode(
+    "session.mcap",
+    "demonstration.mcap",
+    start_ns=10_000_000_000,
+    end_ns=40_000_000_000,
+    topics={
+        "/optics": "/camera",
+        "/joint_states": "/observation",
+        "/sent_positions": "/action",
+    },
+    camera_restarts={"/optics": [25_000_000_000]},
+)
+```
+
+Use absolute MCAP log times in nanoseconds. The start is inclusive and
+the end is exclusive. Each bound is optional. Supply a list of source
+topics to preserve their names, a mapping to rename them, or omit
+`topics` to keep all streams. Renaming preserves the payload and units.
+Derived samples and attachments are limited by time. Metadata stays
+file-wide, so review session labels before treating them as episode labels.
+
+If an encoder restarts on one topic, pass the first frame time after each
+restart in ascending order. Omit the initial stream start. The example
+produces `/camera/segments/0000` and `/camera/segments/0001`. Empty
+streams in a window are omitted. Without `camera_restarts`, each input
+topic stays a single stream.
+
+An H.264 cut between keyframes includes earlier video frames back to
+the keyframe needed to decode it, within the same encoder segment.
+Use `episode.metadata["source_start_ns"]` (a decimal string) to exclude
+those frames from training. Actions and observations start at the
+requested bound. No intermediate MCAP is required.
+
+## Combine several recordings in one episode
+
+A single path is shorthand for a one-element list of sources.
+`write_canonical_episode` delegates to `write_canonical_episodes` with
+one output selection. The batch API opens each input once. Each selection
+can use a different time interval and derived channels.
+
+```python
+from hflow import EpisodeSelection, McapSource, write_canonical_episodes
+
+stamps = write_canonical_episodes(
+    sources=[McapSource("robot.mcap"), McapSource("camera.mcap")],
+    selections=[
+        EpisodeSelection("reach.mcap", start_ns=0, end_ns=5_000_000_000),
+        EpisodeSelection("lift.mcap", start_ns=4_000_000_000, end_ns=9_000_000_000),
+    ],
+)
+```
+
+Windows may overlap. Each output gets its own decoder preroll and provenance.
+The result contains one set of stamps per selection in input order.
+Duplicate output paths and paths matching inputs fail before writing.
+If processing a later window fails, earlier completed episodes remain on disk.
+An empty selection list produces no files.
+
+Pass `sources` for files recorded in sequence or by separate devices.
+Each `McapSource` can select topics, map them to output names, supply
+local camera restart timestamps, and specify a signed clock offset.
+
+```python
+from hflow import McapSource, write_canonical_episode
+
+write_canonical_episode(
+    sources=[
+        McapSource("robot-1.mcap", topics=["/left/joint_states"]),
+        McapSource("robot-2.mcap", topics=["/left/joint_states"]),
+        McapSource("camera.mcap", topics={"/video": "/front"}, offset_ns=2_500_000),
+    ],
+    output="combined.mcap",
+    start_ns=10_000_000_000,
+    end_ns=40_000_000_000,
+)
+```
+
+The offset is added to MCAP log and publish times and attachment times.
+Time selection uses the aligned clock. The example moves camera times
+forward by 2.5 ms. Device timestamps inside payloads remain unchanged.
+Calibrate offsets separately. This operation does no drift correction,
+resampling, or gap filling.
+
+Compatible, nonoverlapping signals with the same output name share a
+channel. Give simultaneous streams distinct output names. Identical
+timestamps across two sources on a shared topic count as overlap.
+Each file's video must be independently decodable. When multiple inputs
+use the same camera name, each has its own output topic ending in
+`/sources/0000`, `/sources/0001`, etc. The suffix is the input list index.
+
+For multiple inputs or a shifted clock, the output retains metadata records common to all inputs. The
+`sources` field in the existing provenance record contains JSON with
+each input's absolute file URI, offset, topic selection, camera restarts
+and original metadata. Review this information before sharing an episode.
+
 ## What HFlow adds
 
 The transform turns supported compressed-image channels into `foxglove.CompressedVideo` H.264, or validates and minimally repairs already encoded H.264. It globally orders output messages, preserves other channels, source metadata, and attachments, and replaces any source `provenance/v1` record with its own.
