@@ -119,13 +119,16 @@ The remaining details are HFlow design decisions:
 
 On-disk identifiers (metadata record names, channel naming) are neutral and format-versioned: they never embed the project name, so stored data is independent of branding.
 
-The `hebbian-mcap` dependency owns generic grouping and MCAP serialization. HFlow
-owns group selection, derived targets, episode schemas, transformations and provenance.
+HFlow aligns source clocks, maps topics and selects groups for each episode.
+It passes the resulting messages to `hebbian-mcap` in one `write_merged` call.
+The Rust writer orders the batch by log time and output topic, preserves input
+order within ties, and serializes each group into MCAP chunks. This ordering
+affects the episode's content ID. HFlow owns derived targets, episode schemas,
+transformations and provenance.
 The shared package also owns `CompressedVideo` encoding, reading and payload
 replacement for protobuf and ROS 2 CDR channels, H.264 inspection and optional
-camera-to-MP4 export;
-`hflow.mcap_video` adapts HFlow media limits to that exporter. Codec dependencies
-remain behind the `video` extra.
+camera-to-MP4 export. `hflow.mcap_video` adapts HFlow media limits to that exporter.
+Codec dependencies remain behind the `video` extra.
 We maintain both repositories; coordinated changes to `mcap-tools` are welcome.
 Update the pinned package version in `pyproject.toml` and refresh `uv.lock`
 together after publishing its wheels. Supported platforms install prebuilt wheels
