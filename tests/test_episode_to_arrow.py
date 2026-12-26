@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from foxglove_schemas_protobuf.LaserScan_pb2 import LaserScan
 
 from hflow.episode import ChannelData
 from hflow.reader import TopicInfo
@@ -37,6 +38,29 @@ def _json_channel(
         publish_times=times.copy(),
         raw=raw_payloads,
         decoder=decoder or (lambda payload: json.loads(payload.decode())),
+    )
+
+
+def _laser_scan_channel(topic: str, messages: list[LaserScan]) -> ChannelData:
+    raw_payloads = [message.SerializeToString() for message in messages]
+    info = TopicInfo(
+        topic=topic,
+        channel_id=1,
+        schema_name="foxglove.LaserScan",
+        schema_encoding="protobuf",
+        message_encoding="protobuf",
+        message_count=len(raw_payloads),
+        schema_data=b"",
+    )
+    times = np.arange(len(messages), dtype=np.int64)
+    return ChannelData(
+        topic=topic,
+        channel_id=1,
+        info=info,
+        log_times=times,
+        publish_times=times.copy(),
+        raw=raw_payloads,
+        decoder=LaserScan.FromString,
     )
 
 
@@ -154,3 +178,31 @@ def test_to_arrow_rejects_a_field_that_changes_shape() -> None:
         channel.to_arrow()
     assert "scalar" in str(excinfo.value)
     assert "list" in str(excinfo.value)
+
+
+def test_to_arrow_reads_protobuf_scalar_and_repeated_fields() -> None:
+    pytest.importorskip("pyarrow")
+    channel = _laser_scan_channel(
+        "/scan",
+        [
+            LaserScan(frame_id="lidar", end_angle=1.5, ranges=[1.0, 2.0], intensities=[10.0, 20.0]),
+            LaserScan(frame_id="lidar", end_angle=1.5, ranges=[3.0, 4.0]),
+        ],
+    )
+
+    table = channel.to_arrow()
+
+    # timestamp and pose are nested messages and stay out of the table.
+    assert table.column_names == [
+        "log_time_ns",
+        "frame_id",
+        "start_angle",
+        "end_angle",
+        "ranges",
+        "intensities",
+    ]
+    columns = table.to_pydict()
+    assert columns["frame_id"] == ["lidar", "lidar"]
+    assert columns["end_angle"] == [1.5, 1.5]
+    assert columns["ranges"] == [[1.0, 2.0], [3.0, 4.0]]
+    assert columns["intensities"] == [[10.0, 20.0], []]

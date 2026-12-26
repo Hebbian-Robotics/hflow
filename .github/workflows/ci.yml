@@ -43,9 +43,25 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
+        shell: bash
         run: |
+          media_tools_work() {
+            local version
+            version=$(ffmpeg -version) || return 1
+            [[ "$version" =~ ^ffmpeg[[:space:]]version[[:space:]]([0-9]+)[.]([0-9]+) ]] || return 1
+            (( BASH_REMATCH[1] > 5 || (BASH_REMATCH[1] == 5 && BASH_REMATCH[2] >= 1) )) || return 1
+            ffprobe -version >/dev/null &&
+              ffmpeg -loglevel error -f lavfi -i color=size=64x64:rate=1 -frames:v 1 -c:v libx264 -f null -
+          }
+          if media_tools_work; then
+            exit 0
+          fi
           brew update
           brew install ffmpeg
+          ffmpeg_bin="$(brew --prefix ffmpeg)/bin"
+          export PATH="$ffmpeg_bin:$PATH"
+          media_tools_work
+          echo "$ffmpeg_bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
