@@ -1145,24 +1145,6 @@ def _write_selection(
                 )
             )
 
-    # A TOTAL order, because these bytes are the episode's identity.
-    #
-    # log_time alone leaves ties -- on a realistic multi-stream episode
-    # roughly 40% of messages share a timestamp with another -- and a
-    # stable sort then settles them by the order this function happened to
-    # append them in: passthrough during the read, then transcoded video,
-    # then derived channels. That is a property of the code, not of the
-    # episode, so reordering any of those appends would silently change
-    # every content-addressed episode_id in every corpus.
-    #
-    # Topic breaks the tie instead: it is semantic and comparable across
-    # recordings, where a recorder-assigned channel id is neither. Within
-    # one topic the sort's stability preserves the source's own order for
-    # that topic, which is already well defined.
-    def output_topic(message: _OutgoingMessage) -> str:
-        source_channel = message.source_channel_id
-        return source_channel if isinstance(source_channel, str) else infos[source_channel].topic
-
     # Every message is in hand now, so which non-camera topics are bulk is
     # arithmetic rather than another pass over the input. Resolved before
     # the writer block, which is where group_for is first called.
@@ -1275,29 +1257,18 @@ def _write_selection(
                 group=transform_config.topic_groups.get(derived_topic, DEFAULT_STATE_GROUP),
             )
 
-        # write_merged performs the same stable (log time, topic) sort in Rust.
-        # Older hebbian-mcap wheels expose only single-message writes.
-        write_merged = getattr(writer, "write_merged", None)
-        if write_merged is not None:
-            write_merged(
-                (
-                    output_channel_ids[message.source_channel_id],
-                    message.log_time,
-                    message.data,
-                    message.publish_time,
-                    0,
-                )
-                for message in outgoing
+        # Ordering affects the episode ID. The writer breaks timestamp ties by
+        # output topic and preserves input order for ties within one topic.
+        writer.write_merged(
+            (
+                output_channel_ids[message.source_channel_id],
+                message.log_time,
+                message.data,
+                message.publish_time,
+                0,
             )
-        else:
-            outgoing.sort(key=lambda message: (message.log_time, output_topic(message)))
-            for message in outgoing:
-                writer.write_message(
-                    output_channel_ids[message.source_channel_id],
-                    log_time=message.log_time,
-                    data=message.data,
-                    publish_time=message.publish_time,
-                )
+            for message in outgoing
+        )
 
         for record_name, record_data in source_metadata.items():
             if record_name in (METADATA_RECORD_EPISODE, METADATA_RECORD_PROVENANCE):

@@ -55,9 +55,9 @@ keeping both the clone and your data root on the Linux filesystem. The
 [runtime prerequisites](./docs/RUNTIME.md#prerequisites) explain why the data
 root has to live there.
 
-The shared `hebbian-mcap` dependency installs from prebuilt wheels on supported
-platforms. Its source build needs Rust 1.92+; a normal HFlow installation does not
-need a Rust toolchain. When changing that dependency, coordinate work in our
+On supported platforms, HFlow installs a prebuilt `hebbian-mcap` wheel without
+a Rust toolchain. Building that package from source requires Rust 1.98 or newer.
+When changing that dependency, coordinate work in our
 [mcap-tools repository](https://github.com/Hebbian-Robotics/mcap-tools), publish
 its wheels, then update the pinned package version and `uv.lock` here.
 

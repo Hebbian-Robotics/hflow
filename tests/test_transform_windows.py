@@ -316,11 +316,7 @@ def test_batch_rejects_existing_hard_link_aliases_before_publication(tmp_path: P
     assert first.read_bytes() == second.read_bytes() == b"existing"
 
 
-def test_native_and_legacy_writes_agree_on_unsorted_sources_and_ties(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from hebbian_mcap import GroupedMcapWriter
-
+def test_merge_orders_unsorted_sources_by_log_time_and_mapped_topic(tmp_path: Path) -> None:
     source = tmp_path / "input.mcap"
     _recording(source)
     sources = [
@@ -334,11 +330,14 @@ def test_native_and_legacy_writes_agree_on_unsorted_sources_and_ties(
             (message.log_time, channel.topic)
             for _, channel, message in make_reader(stream).iter_messages(log_time_order=False)
         ]
-    assert keys == sorted(keys)
-    assert keys[:2] == [(1000, "/a"), (1000, "/z")]
-    if hasattr(GroupedMcapWriter, "write_merged"):
-        # Exercise the released writer interface with the same real MCAP encoder.
-        monkeypatch.delattr(GroupedMcapWriter, "write_merged")
-        legacy = tmp_path / "legacy.mcap"
-        write_canonical_episode(sources=sources, output=legacy)
-        assert output.read_bytes() == legacy.read_bytes()
+    assert keys == [
+        (1000, "/a"),
+        (1000, "/z"),
+        (1500, "/a"),
+        (1500, "/z"),
+        (2000, "/z"),
+        (3000, "/a"),
+        (3000, "/z"),
+        (3001, "/a"),
+        (3001, "/z"),
+    ]
