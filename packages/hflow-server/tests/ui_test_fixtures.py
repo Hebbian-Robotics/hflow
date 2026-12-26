@@ -5,10 +5,11 @@ types under any pytest import mode without basename collisions against the
 repository's root test conftest.
 """
 
-import time
+
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -67,7 +68,33 @@ class PopulatedWorkspace:
     canonical_file: Path
 
 
-def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> PopulatedWorkspace:
+class _AdvancingClock:
+    """Deterministic ``datetime`` stand-in: each ``now()`` is one second later.
+
+    Catalog rows are stamped with ``datetime.now(UTC)`` at append time, so
+    ordering tests need distinct timestamps without depending on the
+    wall clock (or on sleeps long enough to separate them).
+    """
+
+    def __init__(self) -> None:
+        self._next = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def now(self, tz: object = None) -> datetime:
+        current = self._next
+        self._next += timedelta(seconds=1)
+        return current
+
+
+def build_populated_workspace(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> PopulatedWorkspace:
+    with mock.patch("hflow.catalog.datetime", _AdvancingClock()):
+        return _build_populated_workspace(tmp_path_factory)
+
+
+def _build_populated_workspace(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> PopulatedWorkspace:
     data_root = tmp_path_factory.mktemp("ui-data-root")
     outside_directory = tmp_path_factory.mktemp("outside-the-root")
     episodes_directory = data_root / "episodes"
@@ -128,7 +155,7 @@ def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> Popul
             orchestrator_run_id=SUPERSEDED_ORCHESTRATOR_RUN_ID,
         )
         # Distinct recorded_at so "latest run" ordering stays deterministic.
-        time.sleep(0.01)
+
         second_append = catalog.append_episode(
             canonical_path=canonical_file,
             stamps=STAMPS,
@@ -139,7 +166,6 @@ def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> Popul
     assert first_append.written
     assert second_append.written
     assert first_append.episode_id == second_append.episode_id
-    time.sleep(0.01)
 
     quarantined_canonical = episodes_directory / "pour_b.canonical.mcap"
     quarantined_canonical.write_bytes(b"canonical pour water B")
@@ -165,7 +191,6 @@ def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> Popul
         ],
         quarantine_tags=["failed:camera_blackout"],
     )
-    time.sleep(0.01)
 
     escaping_canonical = outside_directory / "escape_c.canonical.mcap"
     escaping_canonical.write_bytes(b"canonical outside the data root C")
@@ -187,7 +212,6 @@ def build_populated_workspace(tmp_path_factory: pytest.TempPathFactory) -> Popul
             )
         ],
     )
-    time.sleep(0.01)
 
     minimal_canonical = episodes_directory / "stack_d.canonical.mcap"
     minimal_canonical.write_bytes(b"canonical stack blocks D")
