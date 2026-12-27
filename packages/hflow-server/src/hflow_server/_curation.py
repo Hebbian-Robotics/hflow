@@ -1,21 +1,9 @@
 """The curation studio API: preview/report/pin, manifests, queries, tables.
 
-User-supplied SQL only ever runs on a CONSTRAINED connection
-(``hflow.open_catalog_connection(..., constrained=True)`` /
-``hflow.curate(..., constrained=True)``): the catalog is materialized in
-memory at open, file access and extension loading are locked out, so the SQL
-can read the data but can never touch the catalog's files -- hosted parity,
-and defense in depth even locally. The server wraps that SQL as a subquery
-(``SELECT ... FROM (<sql>)``) for LIMITing, counting, and SUMMARIZE, so a
-smuggled second statement is a parser error, and every DuckDB parser/binder
-error travels back as a 400 whose detail is DuckDB's own message -- the
-useful part -- never a 500.
-
-Workspace convention: pinned manifests are immutable files at
-``<data_root>/manifests/<slug>-<utc timestamp>.parquet`` -- never the
-engine's default ``<data_root>/manifest.parquet``, which the CLI's curate
-silently overwrites. A pin refuses loudly rather than overwrite anything.
-The registry describing them lives in the sidecar (see ``_sidecar``).
+Preview, report and pin require a single SELECT and execute it on a
+constrained connection. Saved queries may contain unfinished SQL.
+The SDK names and publishes immutable manifests. The server records
+their metadata alongside saved queries in the curation sidecar.
 """
 
 import re
@@ -121,29 +109,15 @@ class SavedQueryUpdateRequest(BaseModel):
     sql: str | None = Field(default=None, max_length=_MAX_SQL_LENGTH)
 
 
-# Fallback filename slug when a name has no ASCII alphanumerics (a name in a
-# non-Latin script, or symbols only). The full Unicode name is still stored on
-# the registry entry; only the on-disk filename uses the slug, and the
-# timestamp suffix keeps every filename unique regardless.
-_FALLBACK_MANIFEST_SLUG = "manifest"
-
-
-def slugified_manifest_name(raw_name: str) -> str:
-    """The user-given name as a filename slug: lowercase, [a-z0-9-], dashes
-    collapsed. Names with no ASCII alphanumerics (e.g. ``数据集``, ``!!!``)
-    slug to the fallback rather than being refused."""
-    slug = re.sub(r"[^a-z0-9]+", "-", raw_name.lower()).strip("-")
-    return slug or _FALLBACK_MANIFEST_SLUG
-
-
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _manifest_timestamp() -> str:
-    # Microsecond precision: pins of the same name in the same second still
-    # get distinct files (pins never overwrite; collisions are refused).
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+def _saved_query_name_or_refuse(raw_name: str) -> str:
+    name = raw_name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name must be non-empty")
+    return name
 
 
 def _stripped_sql_or_refuse(raw_sql: str) -> str:
@@ -198,26 +172,11 @@ def _bad_sql_refusal(error: duckdb.Error) -> HTTPException:
 _LOCATION_ECHO_PATTERN = re.compile(r"^LINE \d+: ")
 
 
-def _wrapper_execution_refusal(error: duckdb.Error) -> HTTPException:
-    """A 400 carrying DuckDB's diagnostic, minus the echoed rewrite (#482).
+def _execution_refusal_without_location(error: duckdb.Error) -> HTTPException:
+    """Keep preview and report diagnostics free of generated SQL (#482).
 
-    Inside preview's and report's execution phases, every executed statement
-    is a wrapper built around the caller's SQL, never the SQL verbatim:
-    preview runs ``DESCRIBE SELECT * FROM (...)``, the LIMIT projection, the
-    count, and the SUMMARIZE; report runs the library's count, staging, and
-    coverage wrappers through ``curate``. The gate already parsed the
-    caller's SQL standalone before anything executed. So a location block
-    here always quotes a rewrite the caller never sent, with a caret pointing
-    into it. The diagnostic sentences above the block are about the caller's
-    SQL and survive unchanged; parse errors of the caller's own text keep
-    their full message through :func:`_bad_sql_refusal` at the gate.
-
-    Pin is deliberately NOT routed through this: ``_stage_manifest_and_count``
-    runs the caller's SQL verbatim via ``connection.sql(sql)``, so a location
-    block there would quote the caller's own text and must be kept. Its
-    errors carry no location block on current DuckDB either way, so pin stays
-    on :func:`_bad_sql_refusal`. Before extending this refusal to a new
-    route, check that every statement the route executes wraps the SQL.
+    Preview wraps the query to describe, count and summarize its rows.
+    Parse errors and pin failures retain the caller's own SQL location.
     """
     kept_lines: list[str] = []
     dropping_caret = False
@@ -233,16 +192,9 @@ def _wrapper_execution_refusal(error: duckdb.Error) -> HTTPException:
     return HTTPException(status_code=400, detail="\n".join(kept_lines).rstrip())
 
 
-def _reject_non_single_select(user_sql: str) -> None:
-    """Refuse anything that is not exactly one SELECT statement.
-
-    ``hflow.reject_non_single_select`` owns the rule (exactly one statement
-    whose type is SELECT, judged by parsing with ``extract_statements``
-    WITHOUT executing anything); this route only maps its two failure modes
-    onto the two client-facing 400s: DuckDB's own diagnostic for SQL the
-    parser rejects, the fixed sentence for SQL that is well-formed but not a
-    single SELECT.
-    """
+def _single_select_or_refuse(raw_sql: str) -> str:
+    """Preserve DuckDB parse errors and distinguish well-formed but disallowed SQL."""
+    user_sql = _stripped_sql_or_refuse(raw_sql)
     try:
         reject_non_single_select(user_sql)
     except duckdb.Error as error:
@@ -251,6 +203,7 @@ def _reject_non_single_select(user_sql: str) -> None:
         raise HTTPException(
             status_code=400, detail="sql must be exactly one read-only SELECT statement"
         ) from None
+    return user_sql
 
 
 def _browsable_relations(
@@ -353,17 +306,6 @@ def run_preview(
     )
 
 
-def _curated_or_refused(data_root: str, user_sql: str, *, output: Path | None) -> CurationReport:
-    try:
-        return curate(
-            Workspace.parse(data_root).catalog_root, user_sql, output=output, constrained=True
-        )
-    except (FileNotFoundError, ValueError) as error:
-        raise _connections.catalog_unavailable_refusal(error) from error
-    except duckdb.Error as error:
-        raise _wrapper_execution_refusal(error) from error
-
-
 def _coverage_entries(report: CurationReport) -> list[CheckCoverageEntry]:
     """One curation report's coverage as the served (and pinned) entries."""
     return [
@@ -387,9 +329,6 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
     # mutating route -- sufficient for the single-server design.
     sidecar_write_lock = threading.Lock()
 
-    # A SidecarError is already an HTTPException, so these three only bind the
-    # data root -- nothing catches and re-raises, and a refusal raised inside
-    # them reaches the client with the status and detail _sidecar chose.
     def loaded_sidecar_state() -> _sidecar.SidecarState:
         return _sidecar.load_sidecar_state(settings.data_root)
 
@@ -398,21 +337,26 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
 
     @router.post("/curation/preview")
     def run_curation_preview(request: PreviewRequest) -> CurationPreviewResponse:
-        user_sql = _stripped_sql_or_refuse(request.sql)
-        _reject_non_single_select(user_sql)
+        user_sql = _single_select_or_refuse(request.sql)
         with _connections.opened_constrained_connection_or_refuse(settings.data_root) as connection:
             try:
                 return run_preview(
                     connection, user_sql, limit=request.limit, include_stats=request.stats
                 )
             except duckdb.Error as error:
-                raise _wrapper_execution_refusal(error) from error
+                raise _execution_refusal_without_location(error) from error
 
     @router.post("/curation/report")
     def run_curation_report(request: ReportRequest) -> CurationReportResponse:
-        user_sql = _stripped_sql_or_refuse(request.sql)
-        _reject_non_single_select(user_sql)
-        report = _curated_or_refused(settings.data_root, user_sql, output=None)
+        user_sql = _single_select_or_refuse(request.sql)
+        try:
+            report = curate(
+                Workspace.parse(settings.data_root).catalog_root, user_sql, constrained=True
+            )
+        except (FileNotFoundError, ValueError) as error:
+            raise _connections.catalog_unavailable_refusal(error) from error
+        except duckdb.Error as error:
+            raise _execution_refusal_without_location(error) from error
         return CurationReportResponse(
             row_count=report.row_count,
             total_episodes=report.total_episodes,
@@ -422,9 +366,7 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
     @router.post("/curation/pin")
     def pin_manifest(request: PinRequest) -> PinnedManifestEntry:
         refuse_when_read_only(settings, disabled_actions=_STUDIO_WRITE_ACTIONS)
-        user_sql = _stripped_sql_or_refuse(request.sql)
-        _reject_non_single_select(user_sql)
-        manifest_slug = slugified_manifest_name(request.name)
+        user_sql = _single_select_or_refuse(request.sql)
         with sidecar_write_lock:
             # Load (and thereby validate) the sidecar BEFORE writing the
             # manifest, so a corrupt registry never strands an unregistered
@@ -437,18 +379,13 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
                     detail=f"this workspace already has {_MAX_PINNED_MANIFESTS} pinned "
                     "manifests (the registry cap); remove some before pinning more",
                 )
-            # The SDK owns writing a manifest into a workspace (staging, the
-            # create-if-absent publish, the filename convention), so pinning
-            # works on a bucket-backed workspace and cannot drift from
-            # `hflow dataset create`. Constrained, because this SQL is the
-            # tenant's.
             try:
                 written = write_dataset_manifest(
                     Workspace.parse(settings.data_root),
                     name=request.name,
                     sql=user_sql,
                     constrained=True,
-                    file_stem=f"{manifest_slug}-{_manifest_timestamp()}",
+                    fallback_slug="manifest",
                 )
             except ManifestAlreadyExistsError as error:
                 raise HTTPException(
@@ -458,9 +395,6 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
             except (FileNotFoundError, ValueError) as error:
                 raise _connections.catalog_unavailable_refusal(error) from error
             except duckdb.Error as error:
-                # Not _wrapper_execution_refusal: pin runs the caller's SQL
-                # verbatim (see that function's docstring), so any location
-                # block here would be the caller's own text and stays.
                 raise _bad_sql_refusal(error) from error
             entry = PinnedManifestEntry(
                 manifest_id=uuid.uuid4().hex,
@@ -541,12 +475,9 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
     @router.post("/queries")
     def create_saved_query(request: SavedQueryCreateRequest) -> SavedQueryEntry:
         refuse_when_read_only(settings, disabled_actions=_STUDIO_WRITE_ACTIONS)
-        query_name = request.name.strip()
-        if not query_name:
-            raise HTTPException(status_code=400, detail="name must be non-empty")
         entry = SavedQueryEntry(
             query_id=uuid.uuid4().hex,
-            name=query_name,
+            name=_saved_query_name_or_refuse(request.name),
             sql=_stripped_sql_or_refuse(request.sql),
             updated_at=_utc_now_iso(),
         )
@@ -575,11 +506,11 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
             )
             if existing is None:
                 raise HTTPException(status_code=404, detail=f"no saved query with id {query_id!r}")
-            updated_name = existing.name
-            if request.name is not None:
-                updated_name = request.name.strip()
-                if not updated_name:
-                    raise HTTPException(status_code=400, detail="name must be non-empty")
+            updated_name = (
+                _saved_query_name_or_refuse(request.name)
+                if request.name is not None
+                else existing.name
+            )
             updated_sql = (
                 _stripped_sql_or_refuse(request.sql) if request.sql is not None else existing.sql
             )

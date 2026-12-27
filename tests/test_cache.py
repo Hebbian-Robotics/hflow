@@ -7,9 +7,8 @@ import platformdirs.macos
 import platformdirs.unix
 import pytest
 
-from hflow._pinned_asset import user_cache_dir as pinned_user_cache_dir
 from hflow.cache import migrate_legacy_cache, user_cache_dir, user_cache_root
-from hflow.storage import _default_mirror_directory
+from hflow.storage import BucketStorageRoot
 
 
 def test_user_cache_path_default_macos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,28 +57,15 @@ def test_user_cache_path_honors_xdg_cache_home(
 def test_storage_mirror_directory_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    override_dir = tmp_path / "custom_mirrors"
-    monkeypatch.setenv("HFLOW_MIRROR_DIR", str(override_dir))
-    mirror_with_override = _default_mirror_directory("gs://robot-data/episodes")
-    assert mirror_with_override.is_relative_to(override_dir)
-
-    monkeypatch.delenv("HFLOW_MIRROR_DIR", raising=False)
+    bucket_url = "gs://robot-data/episodes"
     custom_xdg = tmp_path / "xdg"
+    override_dir = tmp_path / "custom_mirrors"
     monkeypatch.setenv("XDG_CACHE_HOME", str(custom_xdg))
-    mirror_without_override = _default_mirror_directory("gs://robot-data/episodes")
-    assert mirror_without_override.is_relative_to(custom_xdg / "hflow" / "mirrors")
+    monkeypatch.setenv("HFLOW_MIRROR_DIR", str(override_dir))
+    assert BucketStorageRoot(bucket_url).mirror.parent == override_dir
 
-
-def test_pinned_asset_and_storage_share_same_cache_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    custom_xdg = tmp_path / "shared_xdg"
-    monkeypatch.delenv("HFLOW_MIRROR_DIR", raising=False)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(custom_xdg))
-
-    pinned_dir = pinned_user_cache_dir("mirrors")
-    storage_mirror = _default_mirror_directory("gs://bucket/path")
-    assert storage_mirror.parent == pinned_dir
+    monkeypatch.delenv("HFLOW_MIRROR_DIR")
+    assert BucketStorageRoot(bucket_url).mirror.parent == custom_xdg / "hflow" / "mirrors"
 
 
 def test_legacy_cache_reuse_and_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

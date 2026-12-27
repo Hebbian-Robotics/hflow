@@ -55,31 +55,32 @@ teleoperated robot, an autonomous policy, or another multimodal collection
 system.
 
 ```
-multimodal              landing              ingestion DAG                    catalog + curation
-recording ───────────►  bucket/dir  ──API──► transform ─► QC gate ─► enrich ─► episodes.parquet
-(human or robot)        (raw MCAP)  trigger  (canonical    (user      (user     │
-                                              MCAP)         checks)    steps)   ▼ DuckDB SQL
-                                                                               manifest.parquet
-                                                                                │
-                                                                                ▼
-                                                                 delivery / conversion (separate package)
+Landed MCAP (local directory or bucket)
+    │
+    ▼
+Ingest in-process or with Airflow
+    sync ──────────► meta ────► labels ───────► media
+    canonical MCAP   checks     enrichments     contact sheets
+    │                │          │               │
+    └────────┬───────┴──────────┴───────────────┘
+             ▼
+       Parquet catalog ──► DuckDB SQL ──► manifest ──► downstream loader
 ```
 
-HFlow implements the first three stages. **Loading/training is out of scope**: the pipeline ends at curated, quality-tagged, version-stamped episodes plus a manifest, whether the next hop is a trainer or a data buyer.
+HFlow starts with landed recordings and produces versioned episodes, quality evidence and a manifest. The consumer owns loading and training.
 
 ### Landing and triggering
 
-Collection lands raw recordings in a bucket or directory; ingestion is triggered by an API call.
-The SDK/CLI (`hflow ingest <uri>`) wraps Airflow's REST API v2 `dagRuns` endpoint with the
-episode/batch URI in the run conf. A collection rig or upload script calls it directly. A
-filesystem/bucket watcher is an optional convenience, not the core mechanism (Airflow cannot
-natively watch buckets; level-based file-exists triggers are explicitly prohibited upstream).
+Collection lands raw recordings in a bucket or directory. With an Airflow runtime,
+`hflow ingest <uri>` submits data-root-relative episode URIs to Airflow's REST API
+v2 `dagRuns` endpoint. A collection rig or upload script can call that endpoint
+directly. [Without a runtime](./RUNTIME.md#hflow-ingest-without-a-runtime),
+the CLI runs the stages in-process.
 
-**v1 accepts MCAP only** (any chunking, any message encoding; this includes every rosbag2
-recording, since MCAP is the ROS 2 default bag format). This is a format boundary, not a
-restriction to robot-originated data. Field data arrives from many vendors in many formats, each
-with its own quality quirks; starting MCAP-in is our simplification, and other readers
-(video + CSV, HDF5) are later plugins.
+**MCAP is the pipeline input boundary.** See the [format guide](./FORMAT.md)
+for supported recordings. Other sources can enter through the
+[LeRobot Dataset v3 importer](./how-to/import-lerobot-v3.md) or a
+[converter](./how-to/write-a-converter.md).
 
 ## The episode container: canonical MCAP
 
@@ -142,22 +143,21 @@ The full normative convention lives in [FORMAT.md](./FORMAT.md).
 
 ## Ingestion: the Airflow DAG
 
-Ingestion is an Airflow DAG with three stage families: **data transformation** (resample all
-streams onto a common timestamp grid, compute derived signals, encode canonical MCAP, index
-metadata), **quality check** (a runtime-toggleable pre/post gate around transformation), and
-**feature enrichment** (performance labels, captions, segmentations). Separate stages enable
-per-step resource allocation, critical/non-critical failure policy, and per-run step toggles
-("run profiles": full processing, metadata-only backfill, re-label pass). Pipeline state lives
-in durable storage so work can be resumed, replayed, and selectively reprocessed.
-
-HFlow adopts the stage model, run profiles, and the critical/non-critical gate
-semantics: the three-stage skeleton is fixed, and user steps hang off it. Its
-replay boundary is currently a stage, not every individual user step; see
-[Implementation status](#implementation-status).
+The [master ingest DAG](./RUNTIME.md#the-five-ingest-dags-a-master-and-four-stage-sub-dags)
+runs four stages in order. `sync` writes or reuses the canonical episode,
+`meta` runs quality checks, `labels` runs enrichments, and `media` produces
+contact sheets. A run profile selects stages. Within those stages, callers
+can select registered steps by name. The [catalog and completion markers](#storage-and-durability)
+let later runs reuse completed work.
 
 ### Transform
 
-The built-in transform resamples streams onto a common grid, computes derived signals, and writes the canonical episode. Users override at three levels: **configure** it (grid rate, GOP preset, topic-group assignment, per-signal interpolate-vs-nearest policy); **extend** it (register derived-signal functions); or **replace** it (`@app.transform`); a custom transform still ends by calling the canonical-writer library function, so downstream contracts hold. The multi-rate alignment policy is explicit, versioned, and configurable because it is where format converters silently diverge.
+The built-in transform preserves state samples at their source rates.
+`TransformConfig` controls video encoding, topic groups, and chunking.
+To align signals on a common grid, call `hflow.to_grid` in an `@app.derive`
+function. The transform writes its result as a new, versioned channel.
+An `@app.transform` override supplies any derived channels itself when
+calling `hflow.write_canonical_episode`.
 
 ### Steps and resources
 
@@ -185,9 +185,14 @@ Airflow cannot be a normal pip dependency: its own maintainers state unconstrain
 1. **Docker mode (default).** `hflow up` renders a Compose bundle: Airflow 3.x services + Postgres on LocalExecutor (apiserver, scheduler, dag-processor, triggerer; no separate worker container). The data root is a host directory mounted into the containers, or an object-store prefix (`s3://`, `gs://`, Azure) the tasks talk to natively (see [the runtime guide](./RUNTIME.md)). The SDK generates a private DAG-bundle directory (Airflow 3's `dag_bundle_config_list`) and pre-sets the configuration that traps newcomers (`dags_are_paused_at_creation=False`, examples off, object-storage-backed XCom so large accidental returns never hit the metadata DB).
 2. **Bring-your-own Airflow.** `hflow deploy` emits the same DAG bundle as plain files plus a light runtime package for an existing deployment (Astronomer, MWAA, Cloud Composer, self-managed); the data root is either an absolute filesystem path visible on every worker or an object-store prefix (`s3://`, `gs://`, Azure). Bucket roots use an obstore-backed local mirror, so media processing still receives ordinary local files while durable publication stays store-native.
 
-**Dependency isolation:** the runtime image carries two environments, Airflow's own and a dedicated pip-built venv from the user's requirements. Every service shares that one image, and under LocalExecutor your steps run inside the scheduler. User steps execute in the user's venv (external-python pattern), so user dependencies and Airflow's pins never meet. The image is user-extensible (own base image, extra system packages) so a check needing a system library never requires touching HFlow.
+**Dependency isolation.** Compose builds the [task environment](./RUNTIME.md#what-up-builds-anatomy-of-the-bundle)
+with uv in a shared Docker volume. Under LocalExecutor the scheduler runs
+your steps in this separate Python environment so pipeline dependencies
+can differ from Airflow's pins.
 
-**Dev loop:** `app.test(episode)` runs the entire pipeline in-process on one episode: no Docker, no scheduler, no Airflow import at all (a plain Python runner with the same gate semantics, wrapping the `app.process()` operation the DAG maps over). Iterate on a check in seconds; `app.run()` when it works.
+**Dev loop.** `await app.test(episode)` runs one episode in-process using the
+same `App.process()` operation as the DAG. It leaves the catalog untouched
+unless you pass `record=True`. Use `app.run()` to start the Compose runtime.
 
 **Observability is Airflow's own UI**, exposed on localhost in Compose mode.
 It shows per-step status, logs, retries, and reruns. The SDK adds plain-language
@@ -200,11 +205,9 @@ Steps pass references (URIs, episode ids) and small measurements, never media by
 
 ## Quality checks and curation
 
-Quality checks run as their own runtime-toggleable pre/post gate around transformation, and
-their outcomes stay queryable at curation time (filter by whether the run succeeded, by whether
-a camera dropped out). The check library covers recording defects such as camera blackout,
-choppy joint states, missing or occluded hands, and bad frames while leaving thresholds and
-retention policy to the corpus owner.
+Quality checks read the canonical episode. Their outcomes stay queryable at
+curation time, so the corpus owner can filter by run status, camera
+blackouts, or joint discontinuities.
 
 HFlow's answer is a three-layer model, grounded in published curation research:
 
@@ -314,21 +317,25 @@ remains a design target rather than a current guarantee:
   pipeline version, the format version and the ffmpeg build, which is enough
   for sync itself to prove that re-running would rewrite byte-identical output
   and skip it. Any doubt transcodes again; deleting the marker forces it.
-  Extending the same create-if-absent checkpoint contract to every user step
-  is deferred, and would be what lets `meta` skip unchanged checks the way
-  `sync` now skips an unchanged transform.
+  Later stages use catalog outcomes to skip current steps. A missing
+  artifact with a surviving catalog row needs an
+  [explicit rerun](./RUNTIME.md#re-ingesting-costs-only-what-is-not-already-current).
 - **Manifest-last publication (target)**: a build directory is sealed by
   writing its manifest once, last, so partial builds are unreachable by
   construction.
-- **Two-axis failure taxonomy**: (data-scoped vs infrastructure) × (transient vs terminal). Transients retry in place; infrastructure trouble is never recorded as bad data. Where a terminal data error lands depends on whether the recording became an episode at all. A valid canonical episode rejected by a critical check is **quarantined**: a tag on a row that exists. A source that never canonicalized has no row to tag -- `episode_id` is a hash of canonical bytes that were never written -- so it is recorded in the append-only `ingest_failures` table instead, with the classification (`source-missing`, `source-unreadable`, `infrastructure`) beside the verbatim error. Mass failure of either kind fails the run loudly within the same budget.
+- **Two-axis failure taxonomy**: (data-scoped vs infrastructure) × (transient vs terminal). Transients retry in place; infrastructure trouble is never recorded as bad data. Where a terminal data error lands depends on whether the recording became an episode at all. A valid canonical episode rejected by a critical check is **quarantined**: a tag on a row that exists. A source that never canonicalized has no row to tag -- `episode_id` is a hash of canonical bytes that were never written -- so it is recorded in the append-only `ingest_failures` table instead, with the classification (`source-missing`, `source-unreadable`, `source-unsupported`, `infrastructure`) beside the verbatim error. Mass failure of either kind fails the run loudly within the same budget.
 
 ## Language choice
 
-**Pure Python for all first-party v1 code.** The compute-heavy work in this pipeline already runs in native code: video is FFmpeg (C, subprocess), serialization and video message encoding use the shared `hebbian-mcap` Rust core, and chunk decompression is C zstd (~2.6 GB/s measured through the pure-Python `mcap` package). Parallelism is process-level via Airflow tasks, so the interpreter is never the unit of concurrency. The contributor pool for a robotics data tool writes Python.
+Python owns pipeline policy and the public SDK. The shared Rust writer
+handles MCAP serialization, NumPy handles numeric operations, and FFmpeg
+handles video processing. Linux defaults to a verified FFmpeg build.
+[Environment overrides](./ENVIRONMENT.md#runtime-configuration) allow
+operator-managed binaries.
 
-The one measured bottleneck is per-message decoding of state channels in pure Python (~38k msgs/s): roughly seconds per episode against minutes of H.264 encode, i.e. not v1's constraint. The mitigation is architectural now, native later: video bytes are passed opaque (remuxed by ffmpeg, never message-decoded in Python), and the episode reader is a **batch-oriented interface** (decoded batches in, Arrow/bytes out). That shape lets a Rust-backed reader drop in behind the same interface as a non-blocking parallel track: PyO3 bindings over the official [`mcap` Rust crate](https://docs.rs/mcap/latest/mcap/), shipped as a separate wheel-distributing package with the pure-Python backend as its parity-tested fallback. Nothing in the pipeline waits on it. The one API rule that cannot be retrofitted is the interface shape: batch iterators, never per-message callbacks in the hot loop.
-
-The pinned ffmpeg build is treated as a measuring instrument: a static build is auto-downloaded (never whatever is on PATH), and its version is recorded as provenance alongside camera measurements because different ffmpeg versions genuinely produce different measurements.
+The [reader](../src/hflow/reader.py) returns **encoded** payloads and NumPy
+timestamps in channel batches. [Episode](../src/hflow/episode.py) decodes
+CDR, protobuf or JSON above that interface.
 
 ## Tenancy
 
@@ -347,7 +354,7 @@ shipping those systems in the open-source core:
 | mmap/zero-copy manifest loading across ranks | 2 TB node RAM ceilings | [docs recipe](./how-to/load-manifest-mmap.md) (Arrow memory-map); trivial at small scale |
 | Topology-aware optimizer sharding, Slurm preflight gating, Ansible fleet provisioning | training-side, week-long runs on rented fleets | out of scope; this is a data pipeline, not a trainer |
 
-[The benchmark report](./BENCHMARKS.md) publishes what the current implementation achieves and where each limit is: storage versus per-frame JPEG, topic-group versus default chunking read performance, and single-machine ingestion throughput.
+[The benchmark report](./BENCHMARKS.md) publishes what the current implementation achieves and where each limit is: storage versus per-frame JPEG, topic-group versus default chunking read performance, and camera evidence.
 
 ## References
 

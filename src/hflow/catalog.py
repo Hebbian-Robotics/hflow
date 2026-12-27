@@ -45,6 +45,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
+from hflow._file_digest import sha256_hex_of_file
 from hflow.format import CATALOG_FORMAT_VERSION
 from hflow.reader import EpisodeTimeBounds
 from hflow.steps import CheckResult, CheckStatus, Interval, MeasurementValue, Observation
@@ -343,11 +344,7 @@ def latest_quarantine_tags(
 
 def content_episode_id(canonical_path: Path) -> str:
     """Content-address an episode: sha256 of the canonical file, 16 hex chars."""
-    digest = hashlib.sha256()
-    with canonical_path.open("rb") as stream:
-        while chunk := stream.read(8 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()[:16]
+    return sha256_hex_of_file(canonical_path)[:16]
 
 
 def _normalized_measurements(

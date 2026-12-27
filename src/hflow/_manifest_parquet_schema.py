@@ -30,3 +30,7 @@ def _reject_ambiguous_column_names(
         source_columns
     ):
         raise ValueError("manifest column names must be distinct ignoring case")
+
+
+def _quoted_identifier(column: str) -> str:
+    return '"' + column.replace('"', '""') + '"'

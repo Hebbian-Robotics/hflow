@@ -99,6 +99,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_AIRFLOW_IMAGE = "apache/airflow:3.3.1"
 DEFAULT_POSTGRES_IMAGE = "postgres:16"
+DEFAULT_API_PORT = 8080
 # TCP port range. 0 is excluded on purpose: it means "any free port" to bind(2),
 # but this value is also interpolated into api_base_url, which the health wait
 # dials and started_summary prints, and http://127.0.0.1:0 is not dialable.
@@ -248,7 +249,7 @@ class RuntimeConfig:
     dag_id: str | None = None
     airflow_image: str = DEFAULT_AIRFLOW_IMAGE
     postgres_image: str = DEFAULT_POSTGRES_IMAGE
-    api_port: int = 8080
+    api_port: int = DEFAULT_API_PORT
     api_bind_host: str = "127.0.0.1"
     admin_username: str = "airflow"
     admin_password: str | None = None  # None: generated once into .env
@@ -958,6 +959,13 @@ def copy_user_project(
     shutil.copytree(project_directory, user_dir, ignore=ignored_names, dirs_exist_ok=True)
 
 
+def default_bundle_directory(data_root: Path | str) -> Path:
+    """Where `up` renders a new bundle when no explicit directory is given."""
+    if is_bucket_url(str(data_root)):
+        return Path(RUNTIME_BUNDLE_DIRECTORY_NAME)
+    return Path(data_root) / RUNTIME_BUNDLE_DIRECTORY_NAME
+
+
 def find_bundle_directory(data_root: Path | str) -> Path | None:
     """The rendered bundle a workspace addresses, or ``None`` if none exists.
 
@@ -974,10 +982,8 @@ def find_bundle_directory(data_root: Path | str) -> Path | None:
     error is actionable, while the server treats "no bundle anywhere" as a
     real answer.
     """
-    candidates = [Path(RUNTIME_BUNDLE_DIRECTORY_NAME)]
-    if not is_bucket_url(str(data_root)):
-        candidates.insert(0, Path(data_root) / RUNTIME_BUNDLE_DIRECTORY_NAME)
-    for candidate in candidates:
+    candidates = (default_bundle_directory(data_root), Path(RUNTIME_BUNDLE_DIRECTORY_NAME))
+    for candidate in dict.fromkeys(candidates):
         if (candidate / "docker-compose.yaml").is_file():
             return candidate
     return None
@@ -1017,7 +1023,7 @@ def load_bundle(bundle_dir: Path | str) -> BundlePaths:
         sub_dag_files=tuple(
             bundle_directory / "dags" / f"ingest_{stage.value}.py" for stage in Stage
         ),
-        api_base_url=f"http://127.0.0.1:{env_values.get('API_PORT', '8080')}",
+        api_base_url=f"http://127.0.0.1:{env_values.get('API_PORT', DEFAULT_API_PORT)}",
         admin_username=env_values.get("AIRFLOW_ADMIN_USERNAME", "airflow"),
         admin_password=env_values.get("AIRFLOW_ADMIN_PASSWORD", ""),
         dag_id=dag_id,

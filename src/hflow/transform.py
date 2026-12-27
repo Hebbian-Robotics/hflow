@@ -98,7 +98,6 @@ from hflow.format import (
     GOP_SECONDS,
     METADATA_RECORD_EPISODE,
     METADATA_RECORD_PROVENANCE,
-    MINIMUM_DERIVED_CHUNK_SIZE_BYTES,
     NANOSECONDS_PER_SECOND,
     PASSTHROUGH_VIDEO_SCHEMA_NAMES,
     PROVENANCE_KEY_CHUNK_TARGET_PREFIX,
@@ -266,113 +265,76 @@ def _input_codec_for_image_format(image_format: str, topic: str) -> Literal["mjp
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class _OutgoingMessage:
     log_time: int
     publish_time: int
-    # Source channel id for pass-through/transcoded messages; the derived
-    # topic (a str, disjoint from int ids) for derived-signal messages. Both
-    # key ``output_channel_ids`` when messages are written.
-    source_channel_id: int | str
+    # Source and derived topics are unique by the time messages are buffered.
+    topic: str
     data: bytes
 
 
-def _bulk_topics(
-    outgoing: "Sequence[_OutgoingMessage]", infos: "Mapping[int, TopicInfo]"
-) -> frozenset[str]:
-    """Non-camera topics too large per message to share the state group.
+@dataclass(slots=True)
+class _TopicStatistics:
+    first_time_ns: int
+    last_time_ns: int
+    payload_bytes: int
+    message_count: int
 
-    Grouping is a read-pattern decision. A training sample co-reads the
-    cameras and the small state channels and never touches the point clouds,
-    so a lidar topic sharing chunks with ``/imu`` makes every ``/imu`` read
-    drag bulk bytes along -- measured at 230 MB versus 4 MB on real footage
-    in docs/BENCHMARKS.md. Mean payload size is the proxy that separates them
-    without needing to know what any particular topic means.
 
-    Costs nothing extra: the transform has already buffered every message by
-    the time this is asked, so this is arithmetic over data in hand rather
-    than another pass over the input.
-    """
-    payload_bytes: dict[str, int] = {}
-    message_counts: dict[str, int] = {}
+def _topic_statistics(outgoing: Sequence[_OutgoingMessage]) -> dict[str, _TopicStatistics]:
+    """Measure the payloads once, after transcoding and window selection."""
+    statistics: dict[str, _TopicStatistics] = {}
     for message in outgoing:
-        info = (
-            infos.get(message.source_channel_id)
-            if isinstance(message.source_channel_id, int)
-            else None
-        )
-        if info is None or info.schema_name in CAMERA_SCHEMA_NAMES:
-            # Cameras have their own group, and derived channels (a str id)
-            # are grids the state group is meant for.
+        topic = statistics.get(message.topic)
+        if topic is None:
+            statistics[message.topic] = _TopicStatistics(
+                message.log_time, message.log_time, len(message.data), 1
+            )
             continue
-        payload_bytes[info.topic] = payload_bytes.get(info.topic, 0) + len(message.data)
-        message_counts[info.topic] = message_counts.get(info.topic, 0) + 1
-    return frozenset(
-        topic
-        for topic, total_bytes in payload_bytes.items()
-        if total_bytes / message_counts[topic] > BULK_MESSAGE_BYTES
-    )
+        topic.payload_bytes += len(message.data)
+        topic.message_count += 1
+        # Aligned recordings can contribute disjoint runs in either order.
+        if message.log_time < topic.first_time_ns:
+            topic.first_time_ns = message.log_time
+        if message.log_time > topic.last_time_ns:
+            topic.last_time_ns = message.log_time
+    return statistics
 
 
 def _group_for_topic(
-    info: TopicInfo, *, bulk_topics: "frozenset[str]", topic_group_overrides: Mapping[str, str]
+    info: TopicInfo, statistics: _TopicStatistics | None, overrides: Mapping[str, str]
 ) -> str:
-    """Which chunk group one topic's channel is written into.
-
-    Topic-keyed on purpose: an override names a topic, and the transform has
-    already refused any topic that has more than one source channel.
-    """
-    override = topic_group_overrides.get(info.topic)
+    override = overrides.get(info.topic)
     if override is not None:
         return override
     if info.schema_name in CAMERA_SCHEMA_NAMES:
         return DEFAULT_CAMERA_GROUP
-    return DEFAULT_BULK_GROUP if info.topic in bulk_topics else DEFAULT_STATE_GROUP
+    # Keep point clouds and other large payloads out of small telemetry reads.
+    if statistics and statistics.payload_bytes / statistics.message_count > BULK_MESSAGE_BYTES:
+        return DEFAULT_BULK_GROUP
+    return DEFAULT_STATE_GROUP
 
 
 def _derived_group_chunk_sizes(
-    outgoing: "Sequence[_OutgoingMessage]",
-    *,
-    topic_group_by_message: Mapping[str, str],
-    infos: "Mapping[int, TopicInfo]",
+    statistics: Mapping[str, _TopicStatistics],
+    topic_groups: Mapping[str, str],
     read_window_seconds: float,
 ) -> dict[str, int]:
-    """A chunk target per group, from the rate that group is written at.
+    """Size each group for a read window at its combined payload rate."""
+    groups: dict[str, list[_TopicStatistics]] = {}
+    for topic, measurements in statistics.items():
+        groups.setdefault(topic_groups[topic], []).append(measurements)
 
-    Groups differ by orders of magnitude -- six cameras produce megabytes a
-    second where a proprio channel produces kilobytes -- so one threshold
-    cannot be right for both. Sizing each to what a read of this workload
-    actually spans is what makes a chunk a useful unit of fetching rather
-    than an arbitrary one.
-
-    Rate is measured over the episode's own span, which is what the file
-    records; a group with no span (one message, or all messages at one
-    instant) falls back to the floor rather than dividing by zero.
-    """
-    group_bytes: dict[str, int] = {}
-    group_first_time: dict[str, int] = {}
-    group_last_time: dict[str, int] = {}
-    for message in outgoing:
-        source_channel = message.source_channel_id
-        topic = source_channel if isinstance(source_channel, str) else infos[source_channel].topic
-        group_name = topic_group_by_message.get(topic)
-        if group_name is None:
-            continue
-        group_bytes[group_name] = group_bytes.get(group_name, 0) + len(message.data)
-        group_first_time.setdefault(group_name, message.log_time)
-        group_first_time[group_name] = min(group_first_time[group_name], message.log_time)
-        group_last_time[group_name] = max(
-            group_last_time.get(group_name, message.log_time), message.log_time
-        )
-    derived: dict[str, int] = {}
-    for group_name, total_bytes in group_bytes.items():
-        span_ns = group_last_time[group_name] - group_first_time[group_name]
-        if span_ns <= 0:
-            derived[group_name] = MINIMUM_DERIVED_CHUNK_SIZE_BYTES
-            continue
-        bytes_per_second = total_bytes / (span_ns / 1e9)
-        derived[group_name] = derived_chunk_size_bytes(bytes_per_second, read_window_seconds)
-    return derived
+    targets: dict[str, int] = {}
+    for group_name, members in groups.items():
+        first_time_ns = min(member.first_time_ns for member in members)
+        last_time_ns = max(member.last_time_ns for member in members)
+        span_ns = last_time_ns - first_time_ns
+        payload_bytes = sum(member.payload_bytes for member in members)
+        bytes_per_second = payload_bytes / (span_ns / 1e9) if span_ns else 0.0
+        targets[group_name] = derived_chunk_size_bytes(bytes_per_second, read_window_seconds)
+    return targets
 
 
 def _resolve_decoder(topic: str, info: TopicInfo) -> Callable[[bytes], Any]:
@@ -994,16 +956,6 @@ def _write_selection(
                 "channel topic; pick a topic not present in the source"
             )
 
-    # The resolved layout, recorded into provenance below so it is a fact
-    # about the published episode rather than a rule to re-derive. Filled
-    # once, after the read, because the bulk rule needs message sizes; the
-    # per-group chunk targets read the same map, so the assignment cannot
-    # be computed one way for the writer and another for registration.
-    resolved_topic_groups: dict[str, str] = {}
-
-    def group_for(info: TopicInfo) -> str:
-        return resolved_topic_groups[info.topic]
-
     transcode_channel_ids = sorted(
         channel_id
         for channel_id, info in infos.items()
@@ -1068,16 +1020,19 @@ def _write_selection(
                 _OutgoingMessage(
                     log_time=int(batch.log_times[index]),
                     publish_time=int(batch.publish_times[index]),
-                    source_channel_id=batch.channel_id,
+                    topic=batch.topic,
                     data=payload,
                 )
                 for index, payload in enumerate(canonical_payloads)
             )
 
     if single is None or start_ns is not None or end_ns is not None or single.camera_restarts:
-        active = {message.source_channel_id for message in outgoing}
-        active.update(channel_id for channel_id, frames in camera_payloads.items() if frames)
-        infos = {channel_id: info for channel_id, info in infos.items() if channel_id in active}
+        active_topics = {message.topic for message in outgoing}
+        infos = {
+            channel_id: info
+            for channel_id, info in infos.items()
+            if info.topic in active_topics or camera_payloads.get(channel_id)
+        }
         if not infos:
             raise SourceNotConforming("no source messages in the selected interval")
 
@@ -1109,7 +1064,7 @@ def _write_selection(
                 _OutgoingMessage(
                     log_time=log_times[index],
                     publish_time=camera_publish_times[channel_id][index],
-                    source_channel_id=channel_id,
+                    topic=topic,
                     data=encode_compressed_video(
                         # Preserve the same source-clock timestamp an unaligned
                         # transcode would emit. Only the container times move.
@@ -1140,26 +1095,19 @@ def _write_selection(
                 _OutgoingMessage(
                     log_time=timestamp_ns,
                     publish_time=timestamp_ns,
-                    source_channel_id=derived_topic,
+                    topic=derived_topic,
                     data=json.dumps(payload_object, sort_keys=True).encode(),
                 )
             )
 
-    # Every message is in hand now, so which non-camera topics are bulk is
-    # arithmetic rather than another pass over the input. Resolved before
-    # the writer block, which is where group_for is first called.
-    bulk_topics = _bulk_topics(outgoing, infos)
-    resolved_topic_groups.update(
-        {
-            info.topic: _group_for_topic(
-                info,
-                bulk_topics=bulk_topics,
-                topic_group_overrides=transform_config.topic_groups,
-            )
-            for info in infos.values()
-        }
-    )
-    for derived_topic, _series, _version in derived_channels:
+    statistics = _topic_statistics(outgoing)
+    resolved_topic_groups = {
+        info.topic: _group_for_topic(
+            info, statistics.get(info.topic), transform_config.topic_groups
+        )
+        for info in infos.values()
+    }
+    for derived_topic in derived_topics:
         resolved_topic_groups[derived_topic] = transform_config.topic_groups.get(
             derived_topic, DEFAULT_STATE_GROUP
         )
@@ -1187,10 +1135,9 @@ def _write_selection(
     resolved_chunk_sizes: dict[str, int] = {}
     if transform_config.chunk_size_bytes is None:
         resolved_chunk_sizes = _derived_group_chunk_sizes(
-            outgoing,
-            topic_group_by_message=resolved_topic_groups,
-            infos=infos,
-            read_window_seconds=READ_WINDOW_SECONDS[transform_config.gop_preset],
+            statistics,
+            resolved_topic_groups,
+            READ_WINDOW_SECONDS[transform_config.gop_preset],
         )
     with GroupedMcapWriter(
         output_path,
@@ -1204,7 +1151,7 @@ def _write_selection(
     ) as writer:
         video_schema_id: SchemaId | None = None
         # Registration order determines channel IDs and therefore the output bytes.
-        output_channel_ids: dict[int | str, ChannelId] = {}
+        output_channel_ids: dict[str, ChannelId] = {}
         for source_channel_id in sorted(infos, key=lambda cid: (infos[cid].topic, cid)):
             info = infos[source_channel_id]
             if source_channel_id in camera_payloads:
@@ -1214,11 +1161,11 @@ def _write_selection(
                         encoding="protobuf",
                         data=COMPRESSED_VIDEO_SCHEMA,
                     )
-                output_channel_ids[source_channel_id] = writer.register_channel(
+                output_channel_ids[info.topic] = writer.register_channel(
                     info.topic,
                     message_encoding="protobuf",
                     schema_id=video_schema_id,
-                    group=group_for(info),
+                    group=resolved_topic_groups[info.topic],
                 )
             else:
                 if info.has_schema:
@@ -1231,11 +1178,11 @@ def _write_selection(
                     # Preserve the source's "no schema" sentinel instead of
                     # fabricating an empty Schema record.
                     schema_id = NO_SCHEMA_ID
-                output_channel_ids[source_channel_id] = writer.register_channel(
+                output_channel_ids[info.topic] = writer.register_channel(
                     info.topic,
                     message_encoding=info.message_encoding,
                     schema_id=schema_id,
-                    group=group_for(info),
+                    group=resolved_topic_groups[info.topic],
                 )
 
         derived_schema_id: SchemaId | None = None
@@ -1254,14 +1201,14 @@ def _write_selection(
                 derived_topic,
                 message_encoding="json",
                 schema_id=derived_schema_id,
-                group=transform_config.topic_groups.get(derived_topic, DEFAULT_STATE_GROUP),
+                group=resolved_topic_groups[derived_topic],
             )
 
         # Ordering affects the episode ID. The writer breaks timestamp ties by
         # output topic and preserves input order for ties within one topic.
         writer.write_merged(
             (
-                output_channel_ids[message.source_channel_id],
+                output_channel_ids[message.topic],
                 message.log_time,
                 message.data,
                 message.publish_time,

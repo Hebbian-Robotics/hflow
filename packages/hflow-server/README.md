@@ -1,41 +1,35 @@
 # hflow-server
 
-The HFlow workspace REST API over one HFlow data root. It exposes episodes,
-quality evidence, curation, and runtime operations to HTTP clients. It writes
-nothing but pinned manifests and its own small state file.
+The workspace REST API serves one HFlow data root. Use it to browse episodes
+and quality evidence, preview curation SQL, pin manifests, and monitor or
+trigger ingest runs. It ships separately so pipeline workers can install the
+`hflow` SDK without a web server.
+
+Run these commands from a trusted [HFlow checkout](https://github.com/Hebbian-Robotics/hflow).
+The CLI imports the project's pipeline at startup, even in read-only mode.
 
 ```bash
-hflow serve --data-root ./data
+uv sync --locked
+uv run hflow serve --data-root ./data
 ```
 
-It binds `127.0.0.1` and authenticates nobody, like other local developer
-tools that browse a working directory: anyone who can reach the bound address
-can read the workspace and trigger runs, so binding past loopback is a
-deliberate exposure. `docs/SERVE.md` ("Trust posture") has the details.
+The server prints its URL and listens on `127.0.0.1` by default.
+**There is no authentication.** Anyone who can reach the server can read
+the workspace. Use `--read-only` to disable saved-query edits, manifest
+pinning and run triggers. See the [server guide](../../docs/SERVE.md)
+for configuration and remote access.
 
-This package is not on PyPI yet. Until the first release, run it from a clone
-of the [repository](https://github.com/Hebbian-Robotics/hflow); `docs/SERVE.md`
-there has the exact steps.
+Local workspaces can run offline. Bucket-backed workspaces and remote
+Airflow runtimes use their configured network services. Saved queries and
+pinned manifests work on both local and bucket roots. HTTP downloads of
+media, canonical episodes and pinned manifests require a local root.
 
-Any UI is a strict client of the same surfaces the `hflow` CLI uses (the
-DuckDB-queryable catalog, episode files, and manifests): everything it shows
-is reachable with `curl` against its documented REST API, and nothing is
-UI-only. The server runs fully offline, and your data never leaves your
-machine. There is deliberately no Swagger page: FastAPI's
-built-in one would load its JavaScript and CSS from a CDN.
+## Building a client
 
-Every endpoint publishes a typed response schema, so `/api/openapi.json` — the
-schema the running server serves — is a usable contract to generate a client
-from rather than a list of paths returning "object". One module —
-`hflow_server/_contract.py` — owns those payload shapes; the routes construct its
-models instead of hand-building dicts.
+Use `/api/v1` for requests and `/api/openapi.json` for the OpenAPI schema.
+The response models live in `hflow_server/_contract.py`. The server disables
+the interactive API docs to avoid loading scripts and styles from a CDN.
 
-This package is deliberately separate from the `hflow` SDK wheel so that
-pipeline worker environments (which install `hflow` into every task venv)
-never carry a web server.
-
-It ships no frontend. A UI is a client of the schema above: point
-`HFLOW_UI_ASSETS` at a directory containing an `index.html` to serve one, or
-package assets under `hflow_server/static/` in a wheel and they are picked up
-automatically. Nothing here is reachable only from a browser, so more than
-one UI can exist against the same server without forking it.
+The package ships without a frontend. To serve your own build, point
+`HFLOW_UI_ASSETS` at a directory containing `index.html` or package the
+assets under `hflow_server/static/` in a wheel.

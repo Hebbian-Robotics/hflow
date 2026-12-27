@@ -39,7 +39,7 @@ class PasswordCredentials:
     """Airflow's FAB username/password flow: exchanged for a JWT on demand.
 
     The Compose runtime's shape -- the bundle's generated admin credentials
-    live in its ``.env`` and expire tokens are refreshed transparently.
+    live in its ``.env`` and expired tokens are refreshed transparently.
     """
 
     username: str
@@ -74,8 +74,7 @@ class AirflowHealth:
 
     @property
     def healthy(self) -> bool:
-        # metadatabase and scheduler must be healthy; triggerer/dag_processor
-        # may legitimately be absent (null) in minimal deployments.
+        # The triggerer can be absent in minimal deployments.
         required = ("metadatabase", "scheduler", "dag_processor")
         return all(self.components.get(name) == "healthy" for name in required)
 

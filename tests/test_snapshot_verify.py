@@ -12,7 +12,7 @@ import json
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 from catalog_test_helpers import append_snapshot_episode
@@ -309,28 +309,25 @@ def test_truncated_file_reports_size_mismatch_and_skips_the_hash(
     """Size is the cheap pre-filter: a truncated file is reported by size
     alone without spending the hash read."""
     output_directory, marker = exported_snapshot(tmp_path, "references")
-    table_path = output_directory / marker["integrity"]["tables"]["measurements"]["path"]
+    truncated_uri = marker["integrity"]["tables"]["measurements"]["path"]
+    table_path = output_directory / truncated_uri
     original = table_path.read_bytes()
     table_path.write_bytes(original[: len(original) // 2])
 
-    hashed: list[Path] = []
-    real = hflow.snapshot._sha256_hex
+    open_file = Path.open
 
-    def spy(path: Path) -> str:
-        hashed.append(path)
-        return real(path)
+    def open_unless_truncated(path: Path, *args: Any, **kwargs: Any) -> IO[Any]:
+        if path == table_path:
+            raise PermissionError("truncated table should be identified by size alone")
+        return open_file(path, *args, **kwargs)
 
-    monkeypatch.setattr(hflow.snapshot, "_sha256_hex", spy)
-
+    monkeypatch.setattr(Path, "open", open_unless_truncated)
     report = verify_dataset_snapshot(output_directory)
 
     assert not report.ok
-    reasons = [f.reason for f in report.findings]
-    assert "size-mismatch" in reasons
-    assert "content-id-mismatch" not in reasons
-    truncated_uri = marker["integrity"]["tables"]["measurements"]["path"]
-    assert truncated_uri not in [str(path) for path in hashed]
-    assert hashed, "spy must have recorded at least one hashed file"
+    assert [(finding.uri, finding.reason) for finding in report.findings] == [
+        (truncated_uri, "size-mismatch")
+    ]
 
 
 def test_copied_asset_damage_is_reported(

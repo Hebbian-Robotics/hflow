@@ -43,9 +43,9 @@ from pathlib import Path
 from hflow._pinned_asset import (
     PinnedAssetError,
     download_url_to_file,
-    user_cache_dir,
     verify_sha256,
 )
+from hflow.cache import user_cache_dir
 
 logger = logging.getLogger(__name__)
 

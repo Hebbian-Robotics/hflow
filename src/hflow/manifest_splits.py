@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING
 import duckdb
 
 from hflow._field_guards import require_finite_float
-from hflow._manifest_parquet_schema import _reject_ambiguous_column_names
+from hflow._file_digest import sha256_hex_of_file
+from hflow._manifest_parquet_schema import _quoted_identifier, _reject_ambiguous_column_names
 from hflow._version import __version__
 
 if TYPE_CHECKING:
@@ -139,15 +140,6 @@ class _ManifestSplitReceipt:
     partitions: tuple[ManifestPartitionReport, ...]
     hflow_version: str
     duckdb_version: str
-
-
-def _quoted_identifier(column: str) -> str:
-    return '"' + column.replace('"', '""') + '"'
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def _read_sample_identities(
@@ -289,7 +281,7 @@ def split_manifest(
     with tempfile.TemporaryDirectory(prefix="hflow-manifest-split-") as temporary_directory:
         input_snapshot = Path(temporary_directory) / "input.parquet"
         shutil.copyfile(source_manifest, input_snapshot)
-        input_sha256 = _file_sha256(input_snapshot)
+        input_sha256 = sha256_hex_of_file(input_snapshot)
         with duckdb.connect() as connection:
             _reject_ambiguous_column_names(connection, input_snapshot)
             connection.read_parquet(str(input_snapshot)).create_view("source_manifest")
@@ -326,13 +318,13 @@ def split_manifest(
                                 assignment.partition == partition.name for assignment in assignments
                             ),
                             group_count,
-                            _file_sha256(output_path),
+                            sha256_hex_of_file(output_path),
                         )
                     )
                 report = ManifestSplitReport(
                     output_directory,
                     input_sha256,
-                    _file_sha256(output_directory / "assignments.parquet"),
+                    sha256_hex_of_file(output_directory / "assignments.parquet"),
                     tuple(partition_reports),
                 )
                 receipt = _ManifestSplitReceipt(

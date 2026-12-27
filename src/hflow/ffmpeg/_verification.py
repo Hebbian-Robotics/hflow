@@ -1,11 +1,11 @@
 """Offline verification of explicitly supplied media binaries."""
 
-import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from hflow._file_digest import sha256_hex_of_file
 from hflow.ffmpeg._binary import PINNED_VERSION_LABEL
 from hflow.ffmpeg._process import MediaToolError, run_media_command
 
@@ -49,9 +49,7 @@ PINNED_LINUX_X86_64_FFPROBE = MediaBinarySpec(
 def verify_media_binary(path: Path, specification: MediaBinarySpec) -> VerifiedMediaBinary:
     """Verify bytes before executing -version. Never download or resolve a binary."""
     path = path.resolve(strict=True)
-    with path.open("rb") as binary_stream:
-        digest = hashlib.file_digest(binary_stream, "sha256").hexdigest()
-    if digest != specification.sha256:
+    if sha256_hex_of_file(path) != specification.sha256:
         raise MediaToolError("media binary checksum does not match")
     result = run_media_command([str(path), "-version"], timeout_seconds=10)
     fields = result.stdout.decode(errors="replace").split()

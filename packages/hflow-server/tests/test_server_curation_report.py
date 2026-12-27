@@ -26,19 +26,7 @@ def test_report_counts_rows_and_coverage_denominators(api: TestClient) -> None:
     assert coverage_by_check["camera_blackout"]["episodes_ran"] == 1
 
 
-def test_report_bad_sql_is_400_with_the_duckdb_message(api: TestClient) -> None:
-    response = api.post("/api/v1/curation/report", json={"sql": "SELECT * FROM nope"})
-    assert response.status_code == 400
-    assert "nope" in response.json()["detail"]
-
-
-def test_report_binder_and_catalog_errors_never_quote_the_wrapper(api: TestClient) -> None:
-    """Report executes the caller's SQL inside the library's count and COPY
-    wrappers, so DuckDB's location block echoes a rewrite the caller never
-    sent (``LINE 1: SELECT count(*) FROM (...)``), with a caret pointing into
-    it. The diagnostic survives; the echo and caret do not (#482). Asserting
-    on the ``LINE`` echo rather than any one wrapper's text keeps this red on
-    a leaking route no matter which wrapper it leaks."""
+def test_report_binder_and_catalog_errors_omit_sql_locations(api: TestClient) -> None:
     binder = api.post("/api/v1/curation/report", json={"sql": "SELECT nope FROM episodes"})
     assert binder.status_code == 400
     assert "Binder Error" in binder.json()["detail"]
