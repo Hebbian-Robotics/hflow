@@ -41,15 +41,15 @@ from typing import Any
 
 import numpy as np
 
+from hflow._file_digest import sha256_hex_of_file
 from hflow._pinned_asset import (
     PinnedAssetError,
     download_verified_asset,
-    sha256_hex_of_file,
-    user_cache_dir,
 )
 from hflow._video_measurement_toolchain import resolved_video_measurement_toolchain
 from hflow._video_measurements._raw_frames import SampledRGBFrame, rgb_frames
 from hflow.asyncio_utils import run_blocking
+from hflow.cache import user_cache_dir
 from hflow.episode import Episode
 from hflow.steps import CheckResult, Interval, MeasurementValue
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import tempfile
@@ -11,7 +10,8 @@ from pathlib import Path
 
 import duckdb
 
-from hflow._manifest_parquet_schema import _reject_ambiguous_column_names
+from hflow._file_digest import sha256_hex_of_file
+from hflow._manifest_parquet_schema import _quoted_identifier, _reject_ambiguous_column_names
 from hflow._version import __version__
 
 _RESERVED_COLUMNS = {"deduplication_conflicts", "retained_sample_id"}
@@ -60,15 +60,6 @@ class ManifestDeduplicationReport:
     conflicting_samples: int
 
 
-def _quoted_column(column: str) -> str:
-    return '"' + column.replace('"', '""') + '"'
-
-
-def _file_sha256(path: Path) -> str:
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
-
-
 def _validate_manifest(
     connection: duckdb.DuckDBPyConnection, settings: ManifestDeduplicationSettings
 ) -> None:
@@ -87,12 +78,12 @@ def _validate_manifest(
     for column in {settings.sample_id_column, *settings.identity_columns}:
         if column_types[column] != "VARCHAR":
             raise ValueError(f"identity column {column!r} must have string type")
-        identifier = _quoted_column(column)
+        identifier = _quoted_identifier(column)
         if connection.execute(
             f"SELECT count(*) FROM source_manifest WHERE {identifier} IS NULL OR {identifier} = ''"
         ).fetchall()[0][0]:
             raise ValueError(f"identity column {column!r} contains a null or empty value")
-    sample_id = _quoted_column(settings.sample_id_column)
+    sample_id = _quoted_identifier(settings.sample_id_column)
     row_count, unique_ids = connection.execute(
         f"SELECT count(*), count(DISTINCT {sample_id}) FROM source_manifest"
     ).fetchall()[0]
@@ -126,18 +117,18 @@ def deduplicate_manifest(
     with tempfile.TemporaryDirectory(prefix="hflow-manifest-deduplication-") as temporary_directory:
         input_snapshot = Path(temporary_directory) / "input.parquet"
         shutil.copyfile(source_manifest, input_snapshot)
-        input_sha256 = _file_sha256(input_snapshot)
+        input_sha256 = sha256_hex_of_file(input_snapshot)
         with duckdb.connect() as connection:
             _reject_ambiguous_column_names(connection, input_snapshot)
             connection.read_parquet(str(input_snapshot)).create_view("source_manifest")
             _validate_manifest(connection, settings)
-            sample_id = _quoted_column(settings.sample_id_column)
+            sample_id = _quoted_identifier(settings.sample_id_column)
             identity_columns = ", ".join(
-                _quoted_column(column) for column in settings.identity_columns
+                _quoted_identifier(column) for column in settings.identity_columns
             )
             # Wrapping a value in a struct includes null in the distinct count.
             conflict_expressions = [
-                f"CASE WHEN count(DISTINCT struct_pack(value := {_quoted_column(column)})) > 1 THEN ? ELSE NULL END"
+                f"CASE WHEN count(DISTINCT struct_pack(value := {_quoted_identifier(column)})) > 1 THEN ? ELSE NULL END"
                 for column in settings.conflict_columns
             ]
             conflicts_sql = (
@@ -150,7 +141,7 @@ def deduplicate_manifest(
                 list(settings.conflict_columns),
             )
             join_condition = " AND ".join(
-                f"source_manifest.{_quoted_column(column)} = deduplication_groups.{_quoted_column(column)}"
+                f"source_manifest.{_quoted_identifier(column)} = deduplication_groups.{_quoted_identifier(column)}"
                 for column in settings.identity_columns
             )
             input_rows = connection.execute("SELECT count(*) FROM source_manifest").fetchall()[0][0]
@@ -168,8 +159,8 @@ def deduplicate_manifest(
                 report = ManifestDeduplicationReport(
                     output_directory,
                     input_sha256,
-                    _file_sha256(output_directory / "samples.parquet"),
-                    _file_sha256(output_directory / "members.parquet"),
+                    sha256_hex_of_file(output_directory / "samples.parquet"),
+                    sha256_hex_of_file(output_directory / "members.parquet"),
                     input_rows,
                     unique_samples,
                     conflicting_samples,

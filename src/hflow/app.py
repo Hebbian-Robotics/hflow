@@ -42,6 +42,7 @@ from hflow._artifact_publication import (
     ArtifactPublished,
     publish_enrichment_artifacts,
 )
+from hflow._file_digest import sha256_hex_of_file
 from hflow._pipeline_loader import DEFAULT_APP_VARIABLE as DEFAULT_APP_VARIABLE
 from hflow._pipeline_loader import ApplicationDiscovery as ApplicationDiscovery
 from hflow._pipeline_loader import NoApplicationDefined as NoApplicationDefined
@@ -460,21 +461,6 @@ def _read_sync_completion_marker(marker_path: Path) -> _SyncCompletion:
         pipeline_version=required_values["pipeline_version"],
         reuse_witness=reuse_witness,
     )
-
-
-def _file_digest(path: Path) -> str:
-    """A content witness for one file, streamed rather than read whole.
-
-    The same instrument ``content_episode_id`` uses on the canonical, kept at
-    full length here because this one gates correctness rather than naming a
-    row. Roughly 2% of the work it guards: a 512 MB source hashes in under
-    half a second against the ~20 s that same recording takes to transform.
-    """
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(8 * 1024 * 1024):
-            digest.update(block)
-    return f"sha256:{digest.hexdigest()}"
 
 
 def _render_contact_sheets(canonical_episode: Episode, media_directory: Path) -> EnrichmentResult:
@@ -2480,7 +2466,7 @@ class App:
         if Stage.SYNC in enabled_stages:
             # Hashed once, serving both the reuse decision and the marker the
             # transcode path writes.
-            source_digest = _file_digest(source_path)
+            source_digest = f"sha256:{sha256_hex_of_file(source_path)}"
             reusable = self._reusable_canonical_episode(
                 run_storage_root, canonical_file_name, source_identifier, source_digest
             )

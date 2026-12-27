@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import assert_never
 
+from hflow._file_digest import sha256_hex_of_file
 from hflow.episode import _sanitize_topic
 from hflow.storage import StorageRoot
 
@@ -99,8 +100,7 @@ def artifact_storage_key(
     )
     match location:
         case ScratchBoundArtifact():
-            with resolved_artifact_path.open("rb") as artifact_stream:
-                content_digest = hashlib.file_digest(artifact_stream, "sha256").hexdigest()
+            content_digest = sha256_hex_of_file(resolved_artifact_path)
             return f"{named_artifact_directory}/{content_digest}/{artifact_path.name}"
         case RunDirectoryArtifact(relative_key=relative_key):
             return relative_key

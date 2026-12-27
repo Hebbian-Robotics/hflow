@@ -16,7 +16,7 @@ from hflow._field_guards import (
     require_int_in_range,
     require_positive_int,
 )
-from hflow._pinned_asset import sha256_hex_of_file
+from hflow._file_digest import sha256_hex_of_file
 from hflow.ffmpeg import ffmpeg_path, ffmpeg_version, media_input_was_rejected, run_media_command
 from hflow.format import (
     CANONICAL_VIDEO_SCHEMA_NAME,

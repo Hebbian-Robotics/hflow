@@ -11,25 +11,16 @@ own resolution policy (which override wins, whether a PATH fallback is
 allowed), because those differ per instrument and are the interesting part.
 """
 
-import hashlib
 import shutil
 import tempfile
 import urllib.request
 from pathlib import Path
 
-from hflow.cache import user_cache_dir as user_cache_dir
+from hflow._file_digest import sha256_hex_of_file
 
 
 class PinnedAssetError(RuntimeError):
     """A pinned asset could not be fetched, or did not match its digest."""
-
-
-def sha256_hex_of_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while chunk := file.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def verify_sha256(path: Path, expected_sha256_hex: str, url: str) -> None:

@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import duckdb
 
+from hflow._file_digest import sha256_hex_of_file
 from hflow.app import ARTIFACT_MEASUREMENT_KEY_PREFIX, MEDIA_CONTACT_SHEET_STEP_NAME
 from hflow.catalog import episode_status_case_sql
 from hflow.curation import open_catalog_connection
@@ -128,15 +129,6 @@ class DatasetSnapshotReport:
 
 def _quote_sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
-
-
-def _sha256_hex(path: Path) -> str:
-    """Full SHA-256 hex digest of a file's bytes."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(8 * 1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _marker_identifies_dataset_snapshot(format_marker: dict) -> bool:
@@ -248,7 +240,7 @@ def _file_integrity_record(relative_path: str, absolute_path: Path) -> FileInteg
     return FileIntegrityRecord(
         path=relative_path,
         size_bytes=absolute_path.stat().st_size,
-        sha256=_sha256_hex(absolute_path),
+        sha256=sha256_hex_of_file(absolute_path),
     )
 
 
@@ -1292,7 +1284,7 @@ def verify_dataset_snapshot(
                 )
             )
             continue
-        delivered_sha256 = _sha256_hex(delivered_path)
+        delivered_sha256 = sha256_hex_of_file(delivered_path)
         if delivered_sha256 != record.sha256:
             findings.append(
                 VerificationFinding(
