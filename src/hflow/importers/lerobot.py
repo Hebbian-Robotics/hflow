@@ -768,6 +768,25 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
     )
 
 
+def _validate_source_episode_indexes(episode_rows: Sequence[_EpisodeRow]) -> None:
+    """Require the source ``episode_index`` values to be exactly ``0..N-1``, each once.
+
+    Rows arrive sorted by ``episode_index`` across every metadata shard, so
+    a contiguous corpus has ``episode_index == position`` for every row. A
+    duplicate or a gap breaks that at its first occurrence. Positions are
+    what selection and the MCAP ``source_episode_index`` use, so a mismatch
+    would publish an episode under an ID the dataset does not contain.
+    """
+    for expected_episode_index, episode_row in enumerate(episode_rows):
+        if episode_row.episode_index != expected_episode_index:
+            raise ValueError(
+                "LeRobot meta/episodes source episode_index values must be exactly "
+                f"0..{len(episode_rows) - 1}, each appearing once across all shards: "
+                f"expected episode_index {expected_episode_index}, "
+                f"observed {episode_row.episode_index}"
+            )
+
+
 def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _SourceArchive:
     """Download metadata and index episode data and video windows."""
     import duckdb
@@ -919,6 +938,8 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
         ]
     finally:
         connection.close()
+
+    _validate_source_episode_indexes(episode_rows)
 
     # The parquet columns are the authority on which cameras this corpus
     # actually stores; the declared video features are the fallback for a

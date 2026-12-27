@@ -138,6 +138,13 @@ metadata split across several `meta/episodes` shards is read in full, so
 every episode keeps its own video window. It refuses an unsupported or
 missing required feature before publishing an episode.
 
+The source `episode_index` values across all `meta/episodes` shards must be
+exactly `0` through `N-1`, each appearing once, where `N` is the number of
+episode rows. Shards may appear in any order. A duplicate or a gap fails the
+whole import before any episode or `prepared-manifest.json` is published, and
+the error names the expected and observed index. Existing outputs in the
+output directory are left as they were.
+
 Depth video features are detected through LeRobot's current
 `info.is_depth_map` marker and its legacy `info["video.is_depth_map"]` and
 `video_info["video.is_depth_map"]` spellings. Selecting one fails before an
