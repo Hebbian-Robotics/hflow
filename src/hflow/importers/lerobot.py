@@ -94,7 +94,9 @@ class _EpisodeRow:
     """One episode as the ``meta/episodes`` shards describe it."""
 
     episode_index: int
-    task: str
+    # None when the episode shards have no ``tasks`` column; the conversion then
+    # reads it from the frames' ``task_index`` and ``meta/tasks.parquet``.
+    task: str | None
     length: int
     data_chunk: str
     data_file: str
@@ -569,6 +571,42 @@ def _download_file(repo_id: str, revision: str, filename: str, cache_dir: Path) 
         ) from error
 
 
+def _task_from_tasks_table(repo_id: str, revision: str, cache_dir: Path, task_index: int) -> str:
+    """The text of ``task_index`` in ``meta/tasks.parquet``, or "" when it is not there.
+
+    LeRobot v3 writes that table from a pandas frame indexed by task text, so the
+    text is a ``task`` column or the saved index ``__index_level_0__``.
+    """
+    try:
+        tasks_path = _download_file(repo_id, revision, "meta/tasks.parquet", cache_dir)
+    except RemoteEntryNotFoundError:
+        return ""
+    import duckdb
+
+    escaped_tasks_path = str(tasks_path).replace("'", "''")
+    connection = duckdb.connect()
+    try:
+        tasks_columns = [
+            column_description[0]
+            for column_description in connection.execute(
+                f"SELECT * FROM read_parquet('{escaped_tasks_path}') LIMIT 0"
+            ).description
+        ]
+        text_column = next(
+            (name for name in ("task", "__index_level_0__") if name in tasks_columns), None
+        )
+        if text_column is None or "task_index" not in tasks_columns:
+            return ""
+        task_row = connection.execute(
+            f"SELECT \"{text_column}\" FROM read_parquet('{escaped_tasks_path}') "
+            'WHERE "task_index" = ? LIMIT 1',
+            [task_index],
+        ).fetchone()
+    finally:
+        connection.close()
+    return str(task_row[0]) if task_row and task_row[0] is not None else ""
+
+
 #: The fields ``_convert_single_episode`` supplies to each template's ``format`` call.
 #: They differ, and validating against the union would accept a ``data_path``
 #: naming ``camera_key`` that then fails at the data call site. The values are
@@ -737,6 +775,14 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
             ).description
         ]
         has_outcome_aggregate = _OUTCOME_AGGREGATE_COLUMN in episodes_columns
+        # ``tasks`` is optional too: some v3 corpora (lerobot/libero) keep task
+        # text only in meta/tasks.parquet, referenced by each frame's task_index.
+        # Matched without case, as DuckDB resolves the identifier.
+        tasks_column_name = next(
+            (column for column in episodes_columns if column.lower() == "tasks"), None
+        )
+        has_tasks_column = tasks_column_name is not None
+        tasks_selector = f'"{tasks_column_name}"' if has_tasks_column else "NULL AS tasks"
         outcome_aggregate_selector = (
             f', "{_OUTCOME_AGGREGATE_COLUMN}"' if has_outcome_aggregate else ""
         )
@@ -744,7 +790,7 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
         episode_rows: list[_EpisodeRow] = []
         parquet_episode_rows = connection.execute(
             f"""
-            SELECT "episode_index", "tasks", "length",
+            SELECT "episode_index", {tasks_selector}, "length",
                    "data/chunk_index", "data/file_index",
                    "dataset_from_index", "dataset_to_index"
                    {outcome_aggregate_selector}
@@ -754,7 +800,11 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
         ).fetchall()
         for parquet_episode_row in parquet_episode_rows:
             tasks = parquet_episode_row[1]
-            task = (str(tasks[0]) if tasks else "") if isinstance(tasks, list) else str(tasks or "")
+            task: str | None = (
+                ((str(tasks[0]) if tasks else "") if isinstance(tasks, list) else str(tasks or ""))
+                if has_tasks_column
+                else None
+            )
             success_outcome: bool | None = None
             if has_outcome_aggregate:
                 # Episode outcome = MAX over the episode's collector-labeled
@@ -1191,6 +1241,20 @@ def _convert_single_episode(
     finally:
         connection.close()
 
+    episode_task = episode_row.task
+    if episode_task is None:
+        # No tasks column in meta/episodes: the first frame's task_index names it.
+        episode_task = ""
+        if "task_index" in column_names:
+            first_task_index = episode_data_rows[0][column_names.index("task_index")]
+            if first_task_index is not None:
+                episode_task = _task_from_tasks_table(
+                    dataset_source.repo_id,
+                    dataset_source.revision,
+                    cache_directory,
+                    int(first_task_index),
+                )
+
     # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:
         if feature_name not in column_names:
@@ -1367,7 +1431,7 @@ def _convert_single_episode(
                 )
 
             episode_record: dict[str, str] = {
-                "task": str(episode_row.task or ""),
+                "task": episode_task,
                 "operator": "lerobot_converter",
                 "embodiment": source_archive.dataset_information.robot_type,
                 "source_dataset": dataset_source.repo_id,
