@@ -173,21 +173,25 @@ def test_cancel_hook_stops_the_external_reader_before_draining_blocked_work() ->
     reader_stopped = threading.Event()
     lifecycle: list[str] = []
 
-    def wait_for_reader_shutdown() -> str:
-        if not reader_stopped.wait(timeout=10):
-            raise TimeoutError("cancel hook never stopped the reader")
-        lifecycle.append("blocking work finished")
-        return "unused"
-
     async def stop_reader() -> None:
         lifecycle.append("hook ran")
         reader_stopped.set()
 
     async def scenario() -> None:
+        caller_loop = asyncio.get_running_loop()
+        blocking_work_started = asyncio.Event()
+
+        def wait_for_reader_shutdown() -> str:
+            caller_loop.call_soon_threadsafe(blocking_work_started.set)
+            if not reader_stopped.wait(timeout=10):
+                raise TimeoutError("cancel hook never stopped the reader")
+            lifecycle.append("blocking work finished")
+            return "unused"
+
         work_task = asyncio.create_task(
             run_blocking_with_cancel_hook(stop_reader, wait_for_reader_shutdown)
         )
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(blocking_work_started.wait(), timeout=10)
         work_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(work_task, timeout=10)
@@ -201,14 +205,17 @@ def test_failing_and_recancelled_hook_still_drains_and_propagates_cancellation()
     release_work = threading.Event()
     work_finished = threading.Event()
 
-    def blocked_work() -> None:
-        if not release_work.wait(timeout=10):
-            raise TimeoutError("test did not release blocking work")
-        work_finished.set()
-
     async def scenario() -> None:
+        caller_loop = asyncio.get_running_loop()
+        blocking_work_started = asyncio.Event()
         hook_started = asyncio.Event()
         hook_may_fail = asyncio.Event()
+
+        def blocked_work() -> None:
+            caller_loop.call_soon_threadsafe(blocking_work_started.set)
+            if not release_work.wait(timeout=10):
+                raise TimeoutError("test did not release blocking work")
+            work_finished.set()
 
         async def failing_hook() -> None:
             hook_started.set()
@@ -217,14 +224,17 @@ def test_failing_and_recancelled_hook_still_drains_and_propagates_cancellation()
             raise RuntimeError("reader shutdown failed")
 
         work_task = asyncio.create_task(run_blocking_with_cancel_hook(failing_hook, blocked_work))
-        await asyncio.sleep(0.05)
-        work_task.cancel()
-        await asyncio.wait_for(hook_started.wait(), timeout=10)
-        # A second cancellation must neither interrupt the hook nor skip the drain.
-        work_task.cancel()
-        await asyncio.sleep(0)
-        assert not work_task.done()
-        hook_may_fail.set()
+        try:
+            await asyncio.wait_for(blocking_work_started.wait(), timeout=10)
+            work_task.cancel()
+            await asyncio.wait_for(hook_started.wait(), timeout=10)
+            # A second cancellation must neither interrupt the hook nor skip the drain.
+            work_task.cancel()
+            await asyncio.sleep(0)
+            assert not work_task.done()
+        finally:
+            # Loop shutdown waits for the hook, so a failed wait above must not leave it blocked.
+            hook_may_fail.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(work_task, timeout=10)
         assert work_finished.is_set()
@@ -239,20 +249,24 @@ def test_hook_failing_before_returning_an_awaitable_still_drains() -> None:
     release_work = threading.Event()
     work_finished = threading.Event()
 
-    def blocked_work() -> None:
-        if not release_work.wait(timeout=10):
-            raise TimeoutError("test did not release blocking work")
-        work_finished.set()
-
     def hook_failing_during_setup() -> Awaitable[None]:
         release_work.set()
         raise RuntimeError("hook setup failed before returning an awaitable")
 
     async def scenario() -> None:
+        caller_loop = asyncio.get_running_loop()
+        blocking_work_started = asyncio.Event()
+
+        def blocked_work() -> None:
+            caller_loop.call_soon_threadsafe(blocking_work_started.set)
+            if not release_work.wait(timeout=10):
+                raise TimeoutError("test did not release blocking work")
+            work_finished.set()
+
         work_task = asyncio.create_task(
             run_blocking_with_cancel_hook(hook_failing_during_setup, blocked_work)
         )
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(blocking_work_started.wait(), timeout=10)
         work_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(work_task, timeout=10)
