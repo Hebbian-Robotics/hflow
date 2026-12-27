@@ -174,6 +174,21 @@ class _DatasetInformation:
     depth_map_feature_names: frozenset[str]
 
 
+class _TaskRegistry:
+    """Lazy, single-import cache for ``meta/tasks.parquet``."""
+
+    def __init__(self, repo_id: str, revision: str, cache_dir: Path) -> None:
+        self._repo_id = repo_id
+        self._revision = revision
+        self._cache_dir = cache_dir
+        self._tasks: dict[int, str] | None = None
+
+    def lookup(self, task_index: int) -> str:
+        if self._tasks is None:
+            self._tasks = _load_tasks_table(self._repo_id, self._revision, self._cache_dir)
+        return self._tasks.get(task_index, "")
+
+
 @dataclass(frozen=True)
 class _SourceArchive:
     """The downloaded corpus metadata every conversion step reads."""
@@ -183,6 +198,14 @@ class _SourceArchive:
     video_keys: tuple[str, ...]
     cache_dir: Path
     dataset: DatasetSource
+    task_registry: _TaskRegistry = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "task_registry",
+            _TaskRegistry(self.dataset.repo_id, self.dataset.revision, self.cache_dir),
+        )
 
     @property
     def fps(self) -> int | float:
@@ -571,8 +594,8 @@ def _download_file(repo_id: str, revision: str, filename: str, cache_dir: Path) 
         ) from error
 
 
-def _task_from_tasks_table(repo_id: str, revision: str, cache_dir: Path, task_index: int) -> str:
-    """The text of ``task_index`` in ``meta/tasks.parquet``, or "" when it is not there.
+def _load_tasks_table(repo_id: str, revision: str, cache_dir: Path) -> dict[int, str]:
+    """Load ``task_index -> task`` from ``meta/tasks.parquet``, or ``{}`` if absent.
 
     LeRobot v3 writes that table from a pandas frame indexed by task text, so the
     text is a ``task`` column or the saved index ``__index_level_0__``.
@@ -580,7 +603,7 @@ def _task_from_tasks_table(repo_id: str, revision: str, cache_dir: Path, task_in
     try:
         tasks_path = _download_file(repo_id, revision, "meta/tasks.parquet", cache_dir)
     except RemoteEntryNotFoundError:
-        return ""
+        return {}
     import duckdb
 
     escaped_tasks_path = str(tasks_path).replace("'", "''")
@@ -596,15 +619,17 @@ def _task_from_tasks_table(repo_id: str, revision: str, cache_dir: Path, task_in
             (name for name in ("task", "__index_level_0__") if name in tasks_columns), None
         )
         if text_column is None or "task_index" not in tasks_columns:
-            return ""
-        task_row = connection.execute(
-            f"SELECT \"{text_column}\" FROM read_parquet('{escaped_tasks_path}') "
-            'WHERE "task_index" = ? LIMIT 1',
-            [task_index],
-        ).fetchone()
+            return {}
+        rows = connection.execute(
+            f'SELECT "task_index", "{text_column}" FROM read_parquet(\'{escaped_tasks_path}\')'
+        ).fetchall()
     finally:
         connection.close()
-    return str(task_row[0]) if task_row and task_row[0] is not None else ""
+    tasks: dict[int, str] = {}
+    for raw_index, raw_text in rows:
+        if raw_index is not None and raw_text is not None:
+            tasks.setdefault(int(raw_index), str(raw_text))
+    return tasks
 
 
 #: The fields ``_convert_single_episode`` supplies to each template's ``format`` call.
@@ -1248,12 +1273,7 @@ def _convert_single_episode(
         if "task_index" in column_names:
             first_task_index = episode_data_rows[0][column_names.index("task_index")]
             if first_task_index is not None:
-                episode_task = _task_from_tasks_table(
-                    dataset_source.repo_id,
-                    dataset_source.revision,
-                    cache_directory,
-                    int(first_task_index),
-                )
+                episode_task = source_archive.task_registry.lookup(int(first_task_index))
 
     # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:

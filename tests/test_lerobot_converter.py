@@ -2156,6 +2156,99 @@ def test_task_label_comes_from_the_tasks_column_or_the_tasks_table(
         assert episode.metadata_records["episode/v1"]["task"] == expected_task
 
 
+@pytest.mark.parametrize(
+    ("include_table", "expected_tasks"),
+    [
+        pytest.param(True, ["pick the red cube", "stack the cups", ""], id="sparse-ids"),
+        pytest.param(False, ["", "", ""], id="missing-table"),
+    ],
+)
+def test_multi_episode_import_resolves_sparse_task_ids_and_missing_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    include_table: bool,
+    expected_tasks: list[str],
+) -> None:
+    """Published episode/v1 labels match sparse IDs in meta/tasks.parquet (or '' when absent)."""
+    import duckdb
+
+    from hflow.episode import Episode
+
+    root = tmp_path / "corpus"
+    corpus = _build_success_label_corpus(root, "none", 30, "task-index-without-table")
+    info = corpus["info"]
+    info["total_episodes"] = 3
+    info["total_frames"] = 6
+    (root / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+
+    episodes_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    data_path = root / "data" / "chunk-000" / "file-000.parquet"
+    conn = duckdb.connect()
+    try:
+        ep_values = ", ".join(
+            f"({ep}, 2, 0, 0, {ep * 2}, {ep * 2 + 2}, 0, 0, 0.0, 0.0)" for ep in range(3)
+        )
+        conn.execute(
+            f"COPY (SELECT * FROM (VALUES {ep_values}) AS t("
+            'episode_index, length, "data/chunk_index", "data/file_index", '
+            "dataset_from_index, dataset_to_index, "
+            '"videos/observation.images.up/chunk_index", '
+            '"videos/observation.images.up/file_index", '
+            '"videos/observation.images.up/from_timestamp", '
+            '"videos/observation.images.up/to_timestamp")) '
+            f"TO '{str(episodes_path).replace(chr(39), chr(39) * 2)}' (FORMAT parquet)"
+        )
+        data_values = ", ".join(
+            f"({ep * 2 + f}, {ep}, {f}, 0.0::DOUBLE, [0.1, 0.2]::FLOAT[], [0.3, 0.4]::FLOAT[], {tid})"
+            for ep, tid in enumerate((7, 42, 99))
+            for f in range(2)
+        )
+        conn.execute(
+            f"COPY (SELECT * FROM (VALUES {data_values}) AS t("
+            'index, episode_index, frame_index, timestamp, "observation.state", action, task_index)) '
+            f"TO '{str(data_path).replace(chr(39), chr(39) * 2)}' (FORMAT parquet)"
+        )
+        if include_table:
+            tasks_path = root / "meta" / "tasks.parquet"
+            conn.execute(
+                "COPY (SELECT * FROM (VALUES (7, 'pick the red cube'), (42, 'stack the cups')) "
+                'AS t(task_index, "__index_level_0__")) '
+                f"TO '{str(tasks_path).replace(chr(39), chr(39) * 2)}' (FORMAT parquet)"
+            )
+    finally:
+        conn.close()
+
+    output_dir = tmp_path / "out"
+    stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
+    stub_single_shard_hub_corpus(monkeypatch, root, info)
+    monkeypatch.setattr(
+        prep,
+        "_transcode_mp4_to_h264",
+        lambda mp4_path, gop, fps, **_kwargs: (
+            [
+                b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x67\x42\x00"
+                b"\x00\x00\x00\x01\x68\x88\x80\x00\x00\x00\x01\x65\x88"
+            ]
+            * 2
+        ),
+    )
+    monkeypatch.setattr(prep, "_get_video_pts_times", lambda path: [0, 0])
+    monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
+
+    prep.import_lerobot_dataset(
+        dataset_repo="fake/repo",
+        output_dir=output_dir,
+        camera_keys=("observation.images.up",),
+    )
+    landing = sorted((output_dir / "landing").glob("*.mcap"))
+    assert len(landing) == 3
+    tasks = []
+    for path in landing:
+        with Episode(path) as episode:
+            tasks.append(episode.metadata_records["episode/v1"]["task"])
+    assert tasks == expected_tasks
+
+
 def test_converter_version_bumped_with_the_label_support() -> None:
     """The converter version moves with any change to the published bytes.
 
