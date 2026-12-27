@@ -2,7 +2,8 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
+from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -91,17 +92,20 @@ def test_pinned_manifest_registry_cap_refuses_the_first_entry_past_the_limit(
 def test_a_filename_collision_is_refused_never_overwritten(
     writable_api: TestClient,
     writable_workspace: PopulatedWorkspace,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(_curation, "_manifest_timestamp", lambda: "20260821T000000000000Z")
-    entry = _pin(writable_api, "pinned once")
-    collision = writable_api.post(
-        "/api/v1/curation/pin", json={"sql": OK_CUT_SQL, "name": "pinned once"}
-    )
+    with patch("hflow.dataset.datetime") as clock:
+        clock.now.return_value = datetime(2026, 8, 21, tzinfo=UTC)
+        entry = _pin(writable_api, "pinned once")
+        manifest_file = writable_workspace.data_root / entry["manifest_path"]
+        original_bytes = manifest_file.read_bytes()
+        collision = writable_api.post(
+            "/api/v1/curation/pin", json={"sql": "SELECT 1", "name": "pinned once"}
+        )
     assert collision.status_code == 409
     assert "never overwritten" in collision.json()["detail"]
-    manifest_files = list((writable_workspace.data_root / "manifests").glob("*.parquet"))
-    assert [file.name for file in manifest_files] == [entry["manifest_path"].split("/")[-1]]
+    assert list(manifest_file.parent.glob("*.parquet")) == [manifest_file]
+    assert manifest_file.read_bytes() == original_bytes
+    assert writable_api.get("/api/v1/manifests").json()["manifests"] == [entry]
 
 
 def test_pin_requires_a_nonempty_name(writable_api: TestClient) -> None:
@@ -179,24 +183,9 @@ def test_pin_refuses_sql_that_is_not_a_single_select(
     assert writable_api.get("/api/v1/manifests").json()["manifests"] == []
 
 
-def test_pin_with_bad_sql_is_400_and_registers_nothing(
+def test_pin_reports_binder_and_catalog_errors_without_publishing(
     writable_api: TestClient, writable_workspace: PopulatedWorkspace
 ) -> None:
-    response = writable_api.post(
-        "/api/v1/curation/pin", json={"sql": "SELECT * FROM nope", "name": "broken"}
-    )
-    assert response.status_code == 400
-    manifests_directory = writable_workspace.data_root / "manifests"
-    if manifests_directory.exists():
-        assert list(manifests_directory.glob("*.parquet")) == []
-    assert writable_api.get("/api/v1/manifests").json()["manifests"] == []
-
-
-def test_pin_binder_and_catalog_errors_carry_the_diagnostic(writable_api: TestClient) -> None:
-    """Unlike preview and report, pin runs the caller's SQL verbatim
-    (``_stage_manifest_and_count``), so a location block in its 400 would be
-    the caller's own text and is legitimate to show. What this pins is the
-    diagnostic reaching the caller for both error classes (#482)."""
     binder = writable_api.post(
         "/api/v1/curation/pin", json={"sql": "SELECT nope FROM episodes", "name": "never lands"}
     )
@@ -210,6 +199,8 @@ def test_pin_binder_and_catalog_errors_carry_the_diagnostic(writable_api: TestCl
     assert catalog.status_code == 400
     assert "Catalog Error" in catalog.json()["detail"]
     assert "no_such_table" in catalog.json()["detail"]
+    assert list((writable_workspace.data_root / "manifests").glob("*.parquet")) == []
+    assert writable_api.get("/api/v1/manifests").json()["manifests"] == []
 
 
 def test_pin_is_403_when_read_only(read_only_api: TestClient) -> None:
@@ -280,7 +271,7 @@ def test_manifest_download_whose_file_vanished_is_404(
     assert writable_api.get(f"/api/v1/manifests/{entry['id']}/download").status_code == 404
 
 
-def test_pin_rejects_pragma_and_describe_consistently(
+def test_pin_and_preview_reject_introspection_with_the_same_message(
     writable_api: TestClient, api: TestClient
 ) -> None:
     # Mirrors preview's gate: PRAGMA/DESCRIBE/SHOW are StatementType.SELECT
@@ -301,8 +292,6 @@ def test_pin_rejects_pragma_and_describe_consistently(
         assert preview_response.status_code == 400, preview_response.text
         assert pin_response.json()["detail"] == "sql must be exactly one read-only SELECT statement"
         assert preview_response.json()["detail"] == pin_response.json()["detail"]
-        assert "DESCRIBE SELECT * FROM" not in pin_response.json()["detail"]
-        assert "syntax error at or near" not in pin_response.json()["detail"]
 
 
 @pytest.mark.parametrize(
