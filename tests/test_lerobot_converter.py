@@ -1995,13 +1995,26 @@ def _build_success_label_corpus(
         ]
     else:
         data_rows = [data_row + ")" for data_row in data_rows]
-    if task_source in ("tasks-table", "tasks-table-named-column", "task-index-without-table"):
+    if task_source in (
+        "tasks-table",
+        "tasks-table-named-column",
+        "tasks-table-mixed-frames",
+        "task-index-without-table",
+    ):
         data_cols += ", task_index"
-        task_index_type = "DOUBLE" if isinstance(frame_task_index, float) else "BIGINT"
-        data_rows = [
-            data_row[:-1] + f", {frame_task_index}::{task_index_type})" for data_row in data_rows
-        ]
-    if task_source in ("tasks-table", "tasks-table-named-column"):
+        if task_source == "tasks-table-mixed-frames":
+            frame_task_indices = [1, 0]
+            data_rows = [
+                data_row[:-1] + f", {frame_task_indices[frame_index]})"
+                for frame_index, data_row in enumerate(data_rows)
+            ]
+        else:
+            task_index_type = "DOUBLE" if isinstance(frame_task_index, float) else "BIGINT"
+            data_rows = [
+                data_row[:-1] + f", {frame_task_index}::{task_index_type})"
+                for data_row in data_rows
+            ]
+    if task_source in ("tasks-table", "tasks-table-named-column", "tasks-table-mixed-frames"):
         # LeRobot v3 saves meta/tasks.parquet from a pandas frame indexed by the
         # task text, so the text column is usually the saved index.
         text_column = "task" if task_source == "tasks-table-named-column" else "__index_level_0__"
@@ -2146,6 +2159,9 @@ def test_success_label_omitted_when_source_has_no_outcome_feature(
         pytest.param("tasks-table", "stack the cups", id="task-index-into-tasks-table"),
         pytest.param(
             "tasks-table-named-column", "stack the cups", id="tasks-table-with-a-task-column"
+        ),
+        pytest.param(
+            "tasks-table-mixed-frames", "stack the cups", id="first-frame-task-wins"
         ),
         pytest.param("task-index-without-table", "", id="task-index-without-a-tasks-table"),
         pytest.param("absent", "", id="no-task-anywhere-imports-with-an-empty-task"),
