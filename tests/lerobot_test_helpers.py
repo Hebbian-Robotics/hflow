@@ -272,6 +272,8 @@ def stub_single_shard_hub_corpus(
             shutil.copy(corpus_root / SINGLE_EPISODE_METADATA_SHARD, destination)
         elif filename.endswith("info.json"):
             shutil.copy(corpus_root / "meta" / "info.json", destination)
+        elif filename == "meta/tasks.parquet":
+            shutil.copy(corpus_root / "meta" / "tasks.parquet", destination)
         else:
             shutil.copy(corpus_root / SINGLE_DATA_FILE, destination)
 

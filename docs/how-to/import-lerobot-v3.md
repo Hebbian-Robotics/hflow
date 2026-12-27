@@ -147,7 +147,10 @@ would discard the depth quantization and physical-unit semantics.
 Every output records the source repository, resolved commit, source episode
 index, task, embodiment, importer version, and FFmpeg build. Video is encoded
 without B-frames so every source frame survives HFlow's Annex B-to-MP4 access
-path.
+path. The task is the first entry of the episode's `tasks` in `meta/episodes`.
+A corpus without that column, such as `lerobot/libero`, gets it from the
+first frame's `task_index` in `meta/tasks.parquet`; with neither, the task is
+empty.
 
 ## Call the Python API
 
