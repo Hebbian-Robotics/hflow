@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 from lerobot_test_helpers import (
+    TWO_CAMERA_KEYS,
     CorpusEpisodeRow,
     publish_staged_episode,
     split_episode_metadata_into_shards,
@@ -2154,6 +2155,97 @@ def test_task_label_comes_from_the_tasks_column_or_the_tasks_table(
     landing = sorted((output_dir / "landing").glob("*.mcap"))
     with Episode(landing[0]) as episode:
         assert episode.metadata_records["episode/v1"]["task"] == expected_task
+
+
+@pytest.mark.parametrize(
+    ("has_tasks_table", "expected_tasks"),
+    [
+        pytest.param(
+            True,
+            ["push the block", "stack the cups", "push the block", ""],
+            id="one-tasks-table-for-every-episode",
+        ),
+        pytest.param(False, ["", "", "", ""], id="no-tasks-table"),
+    ],
+)
+def test_episodes_without_a_tasks_column_label_each_episode_by_its_task_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_tasks_table: bool,
+    expected_tasks: list[str],
+) -> None:
+    """Several episodes share one task table: sparse IDs, a repeated ID, and an ID it lacks."""
+    import duckdb
+
+    from hflow.episode import Episode
+
+    corpus_root = tmp_path / "corpus"
+    info = two_camera_v3_info()
+    write_v3_corpus(
+        corpus_root,
+        info=info,
+        episode_rows=[
+            CorpusEpisodeRow(
+                episode_index=episode_index,
+                length=2,
+                dataset_from_index=2 * episode_index,
+                video_to_timestamp=0.0,
+                tasks=(),
+            )
+            for episode_index in range(4)
+        ],
+    )
+    episodes_path = corpus_root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    data_path = corpus_root / "data" / "chunk-000" / "file-000.parquet"
+    task_index_by_episode = (
+        "CASE episode_index WHEN 0 THEN 7 WHEN 1 THEN 3 WHEN 2 THEN 7 ELSE 12 END"
+    )
+    connection = duckdb.connect()
+    try:
+        for path, select in (
+            (episodes_path, "SELECT * EXCLUDE (tasks)"),
+            (data_path, f"SELECT *, {task_index_by_episode} AS task_index"),
+        ):
+            quoted_path = str(path).replace("'", "''")
+            connection.execute(
+                f"COPY ({select} FROM read_parquet('{quoted_path}')) "
+                f"TO '{quoted_path}.rewritten' (FORMAT parquet)"
+            )
+            Path(f"{path}.rewritten").replace(path)
+        if has_tasks_table:
+            tasks_path = str(corpus_root / "meta" / "tasks.parquet").replace("'", "''")
+            connection.execute(
+                "COPY (SELECT * FROM (VALUES (3, 'stack the cups'), (7, 'push the block')) "
+                f"AS t(task_index, \"__index_level_0__\")) TO '{tasks_path}' (FORMAT parquet)"
+            )
+    finally:
+        connection.close()
+    stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
+    stub_single_shard_hub_corpus(monkeypatch, corpus_root, info)
+    monkeypatch.setattr(
+        prep,
+        "_transcode_mp4_to_h264",
+        lambda _path, _gop, _fps: (
+            [
+                b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x67\x42\x00"
+                b"\x00\x00\x00\x01\x68\x88\x80\x00\x00\x00\x01\x65\x88"
+            ]
+            * 2
+        ),
+    )
+    monkeypatch.setattr(prep, "_get_video_pts_times", lambda _path: [0, 0])
+    monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
+    output_dir = tmp_path / "out"
+
+    prep.import_lerobot_dataset(
+        dataset_repo="fake/repo", output_dir=output_dir, camera_keys=(TWO_CAMERA_KEYS[0],)
+    )
+
+    published_tasks = []
+    for episode_path in sorted((output_dir / "landing").glob("*.mcap")):
+        with Episode(episode_path) as episode:
+            published_tasks.append(episode.metadata_records["episode/v1"]["task"])
+    assert published_tasks == expected_tasks
 
 
 def test_converter_version_bumped_with_the_label_support() -> None:
