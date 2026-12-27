@@ -571,40 +571,60 @@ def _download_file(repo_id: str, revision: str, filename: str, cache_dir: Path) 
         ) from error
 
 
-def _task_from_tasks_table(repo_id: str, revision: str, cache_dir: Path, task_index: int) -> str:
-    """The text of ``task_index`` in ``meta/tasks.parquet``, or "" when it is not there.
+class _TaskRegistry:
+    """The task texts of one import's ``meta/tasks.parquet``, read once on first use.
 
     LeRobot v3 writes that table from a pandas frame indexed by task text, so the
-    text is a ``task`` column or the saved index ``__index_level_0__``.
+    text is a ``task`` column or the saved index ``__index_level_0__``. An absent
+    table, or one without those columns, names no task, so lookups return "".
+    Other download failures propagate.
     """
-    try:
-        tasks_path = _download_file(repo_id, revision, "meta/tasks.parquet", cache_dir)
-    except RemoteEntryNotFoundError:
-        return ""
-    import duckdb
 
-    escaped_tasks_path = str(tasks_path).replace("'", "''")
-    connection = duckdb.connect()
-    try:
-        tasks_columns = [
-            column_description[0]
-            for column_description in connection.execute(
-                f"SELECT * FROM read_parquet('{escaped_tasks_path}') LIMIT 0"
-            ).description
-        ]
-        text_column = next(
-            (name for name in ("task", "__index_level_0__") if name in tasks_columns), None
-        )
-        if text_column is None or "task_index" not in tasks_columns:
-            return ""
-        task_row = connection.execute(
-            f"SELECT \"{text_column}\" FROM read_parquet('{escaped_tasks_path}') "
-            'WHERE "task_index" = ? LIMIT 1',
-            [task_index],
-        ).fetchone()
-    finally:
-        connection.close()
-    return str(task_row[0]) if task_row and task_row[0] is not None else ""
+    def __init__(self, repo_id: str, revision: str, cache_dir: Path) -> None:
+        self._repo_id = repo_id
+        self._revision = revision
+        self._cache_dir = cache_dir
+        self._tasks: dict[int, str] | None = None
+
+    def task(self, task_index: int) -> str:
+        if self._tasks is None:
+            self._tasks = self._read()
+        return self._tasks.get(task_index, "")
+
+    def _read(self) -> dict[int, str]:
+        try:
+            tasks_path = _download_file(
+                self._repo_id, self._revision, "meta/tasks.parquet", self._cache_dir
+            )
+        except RemoteEntryNotFoundError:
+            return {}
+        import duckdb
+
+        escaped_tasks_path = str(tasks_path).replace("'", "''")
+        connection = duckdb.connect()
+        try:
+            tasks_columns = [
+                column_description[0]
+                for column_description in connection.execute(
+                    f"SELECT * FROM read_parquet('{escaped_tasks_path}') LIMIT 0"
+                ).description
+            ]
+            text_column = next(
+                (name for name in ("task", "__index_level_0__") if name in tasks_columns), None
+            )
+            if text_column is None or "task_index" not in tasks_columns:
+                return {}
+            task_rows = connection.execute(
+                f'SELECT "task_index", "{text_column}" '
+                f"FROM read_parquet('{escaped_tasks_path}') WHERE \"task_index\" IS NOT NULL"
+            ).fetchall()
+        finally:
+            connection.close()
+        tasks: dict[int, str] = {}
+        for task_index, task_text in task_rows:
+            # The first row for an ID wins, as a single-row lookup by ID would read it.
+            tasks.setdefault(int(task_index), "" if task_text is None else str(task_text))
+        return tasks
 
 
 #: The fields ``_convert_single_episode`` supplies to each template's ``format`` call.
@@ -1112,6 +1132,10 @@ def import_lerobot_dataset(
     episodes_converted = 0
 
     dataset_source = source_archive.dataset
+    # Read at most once for this source, and only if an episode needs it.
+    task_registry = _TaskRegistry(
+        dataset_source.repo_id, dataset_source.revision, source_archive.cache_dir
+    )
     for selected_episode_index in selected_episode_indexes:
         reused_episode = _try_reuse_completed_episode(
             storage,
@@ -1136,6 +1160,7 @@ def import_lerobot_dataset(
                 camera_keys=resolved_camera_keys,
                 numeric_schemas=numeric_schemas,
                 frames_per_second=source_archive.fps,
+                task_registry=task_registry,
             )
         )
         episodes_converted += 1
@@ -1172,6 +1197,7 @@ def _convert_single_episode(
     camera_keys: tuple[str, ...],
     numeric_schemas: dict[str, _NumericSchema],
     frames_per_second: int | float,
+    task_registry: _TaskRegistry | None = None,
 ) -> _PublishedEpisode:
     """Convert a single episode to canonical MCAP and publish it.
 
@@ -1248,12 +1274,11 @@ def _convert_single_episode(
         if "task_index" in column_names:
             first_task_index = episode_data_rows[0][column_names.index("task_index")]
             if first_task_index is not None:
-                episode_task = _task_from_tasks_table(
-                    dataset_source.repo_id,
-                    dataset_source.revision,
-                    cache_directory,
-                    int(first_task_index),
-                )
+                if task_registry is None:
+                    task_registry = _TaskRegistry(
+                        dataset_source.repo_id, dataset_source.revision, cache_directory
+                    )
+                episode_task = task_registry.task(int(first_task_index))
 
     # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:
