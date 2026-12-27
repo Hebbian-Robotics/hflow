@@ -115,15 +115,22 @@ jobs:
       - run: git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments
 
   examples:
+    name: examples (${{ matrix.example }})
     runs-on:
       - nscloud-ubuntu-24.04-amd64-4x16-with-cache
-      - nscloud-cache-tag-hflow-ci-uv-${{ matrix.example }}-3.15
+      - nscloud-cache-tag-hflow-ci-uv-${{ matrix.cache-tag }}-3.15
       - nscloud-cache-allow-commit-from-main
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        example: [build_ai_evaluation, egosuite_evaluation, build_ai_autoresearch]
+        include:
+          - example: build_ai_evaluation
+            cache-tag: build-ai
+          - example: egosuite_evaluation
+            cache-tag: egosuite
+          - example: build_ai_autoresearch
+            cache-tag: autoresearch
     env:
       EXAMPLE: examples/${{ matrix.example }}
     steps:
