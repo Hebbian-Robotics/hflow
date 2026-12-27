@@ -333,9 +333,20 @@ handles video processing. Linux defaults to a verified FFmpeg build.
 [Environment overrides](./ENVIRONMENT.md#runtime-configuration) allow
 operator-managed binaries.
 
-The [reader](../src/hflow/reader.py) returns **encoded** payloads and NumPy
-timestamps in channel batches. [Episode](../src/hflow/episode.py) decodes
-CDR, protobuf or JSON above that interface.
+The [reader](../src/hflow/reader.py) returns encoded payloads and NumPy
+timestamps in channel batches. [Episode](../src/hflow/episode.py) normally
+decodes CDR, protobuf or JSON above that interface. With a batch-capable
+`hebbian-mcap` build, `Episode.channel()` can also load a standard ROS 2
+`JointState` channel into an ordered Rust snapshot. Rust verifies the schema
+and decodes the numeric sequences on demand. HFlow maps the resulting
+buffers to NumPy arrays or optional Arrow lists and owns resampling policy.
+
+The [adapter](../src/hflow/_joint_state.py) uses the Python reader for
+unsupported layouts, older wheels and data exceeding the native reader's
+buffer limit. Requesting raw payloads or message objects materializes the
+Python list for subsequent access. The streaming batch API and full integrity
+scan retain their existing behavior. The [telemetry benchmark](./BENCHMARKS.md#dense-ros-2-telemetry)
+measures each numeric accessor from a fresh episode.
 
 ## Tenancy
 
@@ -354,7 +365,7 @@ shipping those systems in the open-source core:
 | mmap/zero-copy manifest loading across ranks | 2 TB node RAM ceilings | [docs recipe](./how-to/load-manifest-mmap.md) (Arrow memory-map); trivial at small scale |
 | Topology-aware optimizer sharding, Slurm preflight gating, Ansible fleet provisioning | training-side, week-long runs on rented fleets | out of scope; this is a data pipeline, not a trainer |
 
-[The benchmark report](./BENCHMARKS.md) publishes what the current implementation achieves and where each limit is: storage versus per-frame JPEG, topic-group versus default chunking read performance, and camera evidence.
+[The benchmark report](./BENCHMARKS.md) publishes what the current implementation achieves and where each limit is: storage versus per-frame JPEG, topic-group versus default chunking read performance, camera evidence and dense telemetry conversion.
 
 ## References
 

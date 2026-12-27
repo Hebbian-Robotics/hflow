@@ -6,9 +6,9 @@ JPEG frames (``frames()``), a metadata dict (``metadata``) -- so user check
 functions run unchanged. Users who want none of it can open ``ep.path`` with
 the raw ``mcap`` package: the file is standard MCAP.
 
-Decoding happens here, above the batch reader seam: CDR via
-``mcap-ros2-support``, protobuf via ``mcap-protobuf-support``, JSON via the
-standard library.
+Standard JointState arrays use ``hebbian-mcap`` when available. The general
+decoders use ``mcap-ros2-support`` for CDR, ``mcap-protobuf-support`` for
+protobuf and the standard library for JSON.
 """
 
 import hashlib
@@ -29,6 +29,7 @@ import numpy as np
 from mcap.records import Attachment, Schema
 
 from hflow import video as video_module
+from hflow._joint_state import JointStates, ragged_field_error
 from hflow._video_measurements._frame_integrity import cleanly_decoded_frame_indices
 from hflow.ffmpeg import ffmpeg_path, ffprobe_path
 from hflow.ffmpeg._binary import _ffmpeg_filter_script_flag
@@ -43,6 +44,7 @@ from hflow.reader import (
     DEFAULT_BATCH_MAX_MESSAGES,
     EpisodeReader,
     EpisodeTimeBounds,
+    PythonMcapEpisodeReader,
     TopicInfo,
     open_reader,
 )
@@ -317,7 +319,7 @@ class ChannelData:
         info: TopicInfo,
         log_times: np.ndarray,
         publish_times: np.ndarray,
-        raw: list[bytes],
+        raw: list[bytes] | JointStates,
         decoder: RawDecoder | None,
     ) -> None:
         self.topic = topic
@@ -351,6 +353,9 @@ class ChannelData:
     @property
     def raw(self) -> list[bytes]:
         """Raw encoded message payloads. Does not decode."""
+        if isinstance(self._raw, JointStates):
+            # Once exposed, the mutable Python list owns all later reads.
+            self._raw = self._raw.channel.raw()
         return self._raw
 
     def iter_decoded(self) -> Iterator[Any]:
@@ -362,7 +367,7 @@ class ChannelData:
         """
         self._require_decoder()
         assert self._decoder is not None
-        for payload in self._raw:
+        for payload in self.raw:
             yield self._decoder(payload)
 
     @cached_property
@@ -395,8 +400,15 @@ class ChannelData:
         otherwise the only numeric array field, otherwise the only numeric
         scalar field -- and raises with the candidate list when ambiguous.
         """
-        if len(self._raw) == 0:
+        if not self:
             raise ValueError(f"topic {self.topic!r} has no messages")
+        if isinstance(self._raw, JointStates):
+            numeric = self._raw.numeric_array(self.topic, field)
+            if numeric is not None:
+                return numeric
+        return self._stack_messages(field)
+
+    def _stack_messages(self, field: str | None) -> np.ndarray:
         if field is None:
             sequence_fields, scalar_fields = self._numeric_field_candidates()
             if "position" in sequence_fields:
@@ -430,10 +442,7 @@ class ChannelData:
         try:
             array = np.asarray(values)
         except ValueError as error:
-            raise ValueError(
-                f"field {field!r} of topic {self.topic!r} is ragged (per-message "
-                "lengths differ); extract and align it manually from .messages"
-            ) from error
+            raise ragged_field_error(self.topic, field) from error
         if array.dtype.kind not in "iuf":
             raise ValueError(
                 f"field {field!r} of topic {self.topic!r} is not numeric (dtype {array.dtype})"
@@ -459,7 +468,10 @@ class ChannelData:
         columns: dict[str, Any] = {
             "log_time_ns": pyarrow.array(self._log_times, type=pyarrow.int64())
         }
-        if not self._raw:
+        if isinstance(self._raw, JointStates):
+            columns.update(self._raw.arrow_columns())
+            return pyarrow.table(columns)
+        if not self:
             return pyarrow.table(columns)
         # JSON objects can carry a key on any message, and the first sample of
         # a field may be null, empty, or nested. Typing the column from message
@@ -628,6 +640,26 @@ class Episode:
         cached = self._channel_data_by_id.get(info.channel_id)
         if cached is not None:
             return cached
+        log_times, publish_times, payloads = self._load_channel(info)
+        data = ChannelData(
+            topic=info.topic,
+            channel_id=info.channel_id,
+            info=info,
+            log_times=log_times,
+            publish_times=publish_times,
+            raw=payloads,
+            decoder=self._decoder_for(info),
+        )
+        self._channel_data_by_id[info.channel_id] = data
+        return data
+
+    def _load_channel(
+        self, info: TopicInfo
+    ) -> tuple[np.ndarray, np.ndarray, list[bytes] | JointStates]:
+        if isinstance(self._reader, PythonMcapEpisodeReader):
+            joints = self._reader.joint_states(info)
+            if joints is not None:
+                return joints.log_times, joints.publish_times, joints
         log_time_parts: list[np.ndarray] = []
         publish_time_parts: list[np.ndarray] = []
         raw: list[bytes] = []
@@ -639,17 +671,11 @@ class Episode:
             publish_time_parts.append(batch.publish_times)
             raw.extend(batch.data)
         empty = np.asarray([], dtype=np.int64)
-        data = ChannelData(
-            topic=info.topic,
-            channel_id=info.channel_id,
-            info=info,
-            log_times=np.concatenate(log_time_parts) if log_time_parts else empty,
-            publish_times=np.concatenate(publish_time_parts) if publish_time_parts else empty,
-            raw=raw,
-            decoder=self._decoder_for(info),
+        return (
+            np.concatenate(log_time_parts) if log_time_parts else empty,
+            np.concatenate(publish_time_parts) if publish_time_parts else empty,
+            raw,
         )
-        self._channel_data_by_id[info.channel_id] = data
-        return data
 
     def _channel_log_times(self, channel_id: int) -> np.ndarray:
         """Cache log times without retaining the channel's encoded payloads."""

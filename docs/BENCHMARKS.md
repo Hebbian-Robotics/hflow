@@ -1,7 +1,7 @@
-# HFlow storage, read, and camera-check benchmarks
+# HFlow storage, read, telemetry and camera benchmarks
 
 These reproducible benchmarks measure HFlow's in-band video compression,
-topic-group chunking, and cold camera-evidence throughput. Every HFlow number
+topic-group chunking, telemetry conversion and cold camera-evidence throughput. Every HFlow number
 below comes from a real run of the scripts in [`benchmarks/`](../benchmarks);
 nothing is extrapolated.
 
@@ -28,13 +28,14 @@ These are measurements of specific workloads, not universal performance
 claims. The methodology, caveats, input recordings, and reproduction commands
 are included below.
 
-**How to rerun** (each script prints these tables; `--quick` for a fast pass;
-`--input <recording.mcap>` measures a real recording; see the real-footage
-sections for the reference datasets):
+**How to rerun** from the repository root after `uv sync --locked`.
+The storage, read and camera scripts accept `--quick`. The storage and
+read scripts also take `--input` for the reference recordings below.
 
 ```bash
 uv run python benchmarks/storage_benchmark.py
 uv run python benchmarks/read_benchmark.py
+uv run python benchmarks/telemetry_benchmark.py
 uv run python benchmarks/camera_frame_stats_benchmark.py
 uv run python benchmarks/camera_frame_stats_benchmark.py --profile-filters
 uv run python benchmarks/storage_benchmark.py --input nuscenes-mini-sample.mcap
@@ -46,7 +47,7 @@ uv run python benchmarks/read_benchmark.py --input robotis-button-push-107.mcap 
 
 **Method caveats, up front.**
 
-- Three content sources: the synthetic fixture
+- The storage and read benchmarks use three content sources: the synthetic fixture
   (`hflow.testing.synthesize_episode`, ffmpeg test patterns at 320x240,
   defect injections disabled), a real six-camera driving recording, and a
   real three-camera manipulation recording. Synthetic patterns are
@@ -65,6 +66,46 @@ uv run python benchmarks/read_benchmark.py --input robotis-button-push-107.mcap 
   effect. File sizes are shown alongside but carry
   every non-camera channel passed through byte-for-byte; on a lidar-heavy
   recording those dwarf the cameras and would swamp a file-level comparison.
+
+## Dense ROS 2 telemetry
+
+The [telemetry benchmark](../benchmarks/telemetry_benchmark.py) generates
+30,000 seven-joint ROS 2 `JointState` messages at 1 kHz with no cameras.
+Each run transforms a new canonical file and verifies its integrity. The
+three operations below each open a fresh `Episode` and read the channel,
+including decoding, through the named public API. These are independent
+measurements. They exclude the transform, integrity scan and network I/O.
+
+Median **process CPU time** in milliseconds over five runs after one warm-up
+on a shared Linux x86-64 host (AMD EPYC 9B14) with Python 3.12.13,
+`mcap` 1.7.0, `mcap-ros2-support` 0.7.0 and PyArrow 26.0.1. The baseline
+used the published `hebbian-mcap` 0.2.0 wheel. The comparison used the Rust
+JointState reader built locally in release mode from the `mcap-tools`
+batch reader branch.
+
+| Operation | Published wheel | Native batch reader | Speedup |
+|---|---:|---:|---:|
+| Open through `to_arrow()` | 1257.7 | 27.2 | 46.2× |
+| Open through `to_numpy("position")` | 900.9 | 29.5 | 30.5× |
+| Open through `to_grid()` at 100 Hz | 891.6 | 29.6 | 30.1× |
+
+For the control, the script also materializes Python messages, stacks
+positions, resamples and builds an Arrow table both generically and with
+explicit types. It checks the direct outputs against those results on every
+run. Asking for message objects before a numeric read would measure the
+Python path even with the new wheel. Wall time varies with host load.
+
+To compare the two paths before the next release, run these commands in
+HFlow with a sibling `mcap-tools` checkout containing the batch reader.
+Maturin writes a wheel to a temporary directory. The uv override applies
+only to the last command.
+
+```bash
+wheel_dir=$(mktemp -d)
+(cd ../mcap-tools && uv run maturin build --locked --release --out "$wheel_dir")
+uv run --locked python benchmarks/telemetry_benchmark.py
+uv run --locked --with "$wheel_dir"/hebbian_mcap-*.whl python benchmarks/telemetry_benchmark.py
+```
 
 ## Camera evidence: cold per-frame throughput (issue #365)
 
@@ -418,7 +459,7 @@ as the explicit tuning path for a corpus whose workload has been measured.
 
 ## Provenance
 
-The synthetic tables and the original nuScenes tables were recorded on the
+The synthetic storage and read tables and the original nuScenes tables were recorded on the
 development box (local NVMe, Linux) and were included in the initial public
 repository snapshot (`6ab6ef9`). The issue #170 manipulation sweep and the
 same-run 800 KB versus 400 KB comparison were measured on GitHub Actions
