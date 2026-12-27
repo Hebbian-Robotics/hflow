@@ -71,7 +71,12 @@ def test_joint_state_views_preserve_sample_identity_after_close(tmp_path: Path) 
     np.testing.assert_array_equal(grid.values["velocity_0"], [3.0, 9.0])
     assert channel.to_arrow()["effort"].to_pylist() == [[0.25], [0.5], [0.75]]
     assert channel.raw == [second, first, third]
-    assert [message.position for message in channel.messages] == [[1.0], [4.0], [5.0]]
+
+    # Numeric reads must leave message objects lazy. Replacing a raw sample
+    # before the first object read must change both views of that sample.
+    channel.raw[1] = third
+    assert [message.position for message in channel.messages] == [[1.0], [5.0], [5.0]]
+    np.testing.assert_array_equal(channel.to_numpy(), [[1.0], [5.0], [5.0]])
 
 
 def test_joint_state_arrow_keeps_ragged_values_and_omits_absent_effort(tmp_path: Path) -> None:
