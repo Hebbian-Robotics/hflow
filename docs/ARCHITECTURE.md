@@ -335,17 +335,19 @@ operator-managed binaries.
 
 The [reader](../src/hflow/reader.py) returns encoded payloads and NumPy
 timestamps in channel batches. [Episode](../src/hflow/episode.py) normally
-decodes CDR, protobuf or JSON above that interface. With a batch-capable
-`hebbian-mcap` build, `Episode.channel()` can also load a standard ROS 2
-`JointState` channel into an ordered Rust snapshot. Rust verifies the schema
-and decodes the numeric sequences on demand. HFlow maps the resulting
-buffers to NumPy arrays or optional Arrow lists and owns resampling policy.
+decodes CDR, protobuf or JSON above that interface. For a standard ROS 2
+`JointState` channel, `Episode.channel()` uses `hebbian-mcap` to load
+an ordered snapshot. Rust verifies the schema and decodes the numeric
+sequences on demand. HFlow's [adapter](../src/hflow/_joint_state.py) maps
+the resulting buffers to NumPy arrays or optional Arrow lists. HFlow
+also handles resampling.
 
-The [adapter](../src/hflow/_joint_state.py) uses the Python reader for
-unsupported layouts, older wheels and data exceeding the native reader's
-buffer limit. Requesting raw payloads or message objects materializes the
-Python list for subsequent access. The streaming batch API and full integrity
-scan retain their existing behavior. The [telemetry benchmark](./BENCHMARKS.md#dense-ros-2-telemetry)
+HFlow falls back to the Python reader for unsupported layouts and data
+exceeding the native reader's buffer limit. Accessing `.raw` or `.messages`,
+or consuming `.iter_decoded()`, materializes a Python list of payloads.
+Subsequent numeric reads use the Python decoder. The streaming batch API
+and full integrity scan retain their existing behavior.
+The [telemetry benchmark](./BENCHMARKS.md#dense-ros-2-telemetry)
 measures each numeric accessor from a fresh episode.
 
 ## Tenancy

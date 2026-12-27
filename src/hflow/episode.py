@@ -6,7 +6,7 @@ JPEG frames (``frames()``), a metadata dict (``metadata``) -- so user check
 functions run unchanged. Users who want none of it can open ``ep.path`` with
 the raw ``mcap`` package: the file is standard MCAP.
 
-Standard JointState arrays use ``hebbian-mcap`` when available. The general
+Standard JointState arrays use ``hebbian-mcap``. The general
 decoders use ``mcap-ros2-support`` for CDR, ``mcap-protobuf-support`` for
 protobuf and the standard library for JSON.
 """

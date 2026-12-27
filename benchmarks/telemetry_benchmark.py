@@ -12,7 +12,6 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
 
-import hebbian_mcap
 import numpy as np
 import pyarrow
 
@@ -123,7 +122,6 @@ def main() -> None:
     print(
         f"JointState, {TELEMETRY.joint_count} joints, {TELEMETRY.duration_s:g} s at {TELEMETRY.joint_hz:g} Hz"
     )
-    print("Native JointState reader available:", hasattr(hebbian_mcap, "read_joint_state_channel"))
     print(f"Medians over {REPETITIONS} runs after one warm-up")
     for phase in runs[0]:
         wall_ms = 1000 * median(run[phase].wall_seconds for run in runs)

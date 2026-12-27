@@ -1,52 +1,13 @@
-"""Adapt the optional native JointState reader to HFlow's channel semantics."""
+"""Adapt the native JointState reader to HFlow's channel semantics."""
 
 from functools import cached_property
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
     import pyarrow
-
-
-# The pinned 0.2.0 wheel predates the batch reader. Keep the optional interface
-# here until the first wheel with these bindings becomes the minimum version.
-class _Column(Protocol):
-    @property
-    def offsets(self) -> bytes: ...
-    @property
-    def values(self) -> bytes: ...
-
-
-class _Batch(Protocol):
-    @property
-    def position(self) -> _Column: ...
-    @property
-    def velocity(self) -> _Column: ...
-    @property
-    def effort(self) -> _Column: ...
-
-
-class _Channel(Protocol):
-    @property
-    def log_times(self) -> bytes: ...
-    @property
-    def publish_times(self) -> bytes: ...
-    def raw(self) -> list[bytes]: ...
-    def decode(self) -> _Batch: ...
-    def __len__(self) -> int: ...
-
-
-def read_joint_states(path: Path, channel_id: int) -> "JointStates | None":
-    import hebbian_mcap
-
-    read_channel = getattr(hebbian_mcap, "read_joint_state_channel", None)
-    if read_channel is None:
-        return None
-    # Rust verifies the full recorded layout before reading any payloads.
-    channel = read_channel(path, channel_id)
-    return JointStates(channel) if channel is not None else None
+    from hebbian_mcap import JointStateChannel, JointStateColumn
 
 
 def _timestamps(buffer: bytes) -> np.ndarray:
@@ -64,7 +25,7 @@ def ragged_field_error(topic: str, field: str) -> ValueError:
 
 
 class JointStates:
-    def __init__(self, channel: _Channel) -> None:
+    def __init__(self, channel: "JointStateChannel") -> None:
         self.channel = channel
         self.log_times = _timestamps(channel.log_times)
         self.publish_times = _timestamps(channel.publish_times)
@@ -73,7 +34,7 @@ class JointStates:
         return len(self.channel)
 
     @cached_property
-    def _columns(self) -> dict[str, _Column]:
+    def _columns(self) -> dict[str, "JointStateColumn"]:
         batch = self.channel.decode()
         return {"position": batch.position, "velocity": batch.velocity, "effort": batch.effort}
 

@@ -79,15 +79,15 @@ measurements. They exclude the transform, integrity scan and network I/O.
 Median **process CPU time** in milliseconds over five runs after one warm-up
 on a shared Linux x86-64 host (AMD EPYC 9B14) with Python 3.12.13,
 `mcap` 1.7.0, `mcap-ros2-support` 0.7.0 and PyArrow 26.0.1. The baseline
-used the published `hebbian-mcap` 0.2.0 wheel. The comparison used the Rust
-JointState reader built locally in release mode from the `mcap-tools`
-batch reader branch.
+ran the same script with HFlow at `3289960` and `hebbian-mcap` 0.2.0.
+The comparison used HFlow's native adapter and the Linux x86-64 wheel
+from the `hebbian-mcap` 0.2.1 release workflow.
 
-| Operation | Published wheel | Native batch reader | Speedup |
+| Operation | HFlow with 0.2.0 | HFlow with 0.2.1 | Speedup |
 |---|---:|---:|---:|
-| Open through `to_arrow()` | 1257.7 | 27.2 | 46.2× |
-| Open through `to_numpy("position")` | 900.9 | 29.5 | 30.5× |
-| Open through `to_grid()` at 100 Hz | 891.6 | 29.6 | 30.1× |
+| Open through `to_arrow()` | 790.8 | 15.8 | 50.1× |
+| Open through `to_numpy("position")` | 552.9 | 16.2 | 34.1× |
+| Open through `to_grid()` at 100 Hz | 556.5 | 17.2 | 32.4× |
 
 For the control, the script also materializes Python messages, stacks
 positions, resamples and builds an Arrow table both generically and with
@@ -95,17 +95,9 @@ explicit types. It checks the direct outputs against those results on every
 run. Asking for message objects before a numeric read would measure the
 Python path even with the new wheel. Wall time varies with host load.
 
-To compare the two paths before the next release, run these commands in
-HFlow with a sibling `mcap-tools` checkout containing the batch reader.
-Maturin writes a wheel to a temporary directory. The uv override applies
-only to the last command.
-
-```bash
-wheel_dir=$(mktemp -d)
-(cd ../mcap-tools && uv run maturin build --locked --release --out "$wheel_dir")
-uv run --locked python benchmarks/telemetry_benchmark.py
-uv run --locked --with "$wheel_dir"/hebbian_mcap-*.whl python benchmarks/telemetry_benchmark.py
-```
+Run `uv run --locked python benchmarks/telemetry_benchmark.py` to measure
+the current reader and Python message controls. The 0.2.0 column records
+the pre-integration baseline.
 
 ## Camera evidence: cold per-frame throughput (issue #365)
 
