@@ -1,14 +1,9 @@
-"""The batch-oriented episode read interface: the Rust-swappable seam.
+"""Batch access to encoded MCAP messages.
 
-Episode reads go through :class:`EpisodeReader`, a batch interface -- decoded
-batches in, arrays/bytes out -- never per-message callbacks in the hot loop.
-The interface shape is the part that cannot be retrofitted: a future Rust
-backend (PyO3 over the official mcap crate, shipped as a separate wheel) must
-drop in behind this protocol unchanged, parity-tested against the pure-Python
-backend below. This is the frozen shape that backend implements: the seam is
-keyed by CHANNEL id (``channels()`` is the authoritative accessor; parity
-tests operate on it), and ``topics()`` is a derived convenience view that
-refuses ambiguous files.
+:class:`EpisodeReader` groups raw payloads and timestamp arrays by channel ID.
+``channels()`` represents every channel. The convenience view ``topics()``
+refuses a file when several channels share a topic. A native backend can
+implement the same protocol without a Python callback for each message.
 
 Guarantees:
 

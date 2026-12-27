@@ -28,12 +28,12 @@ from hflow.transform import TransformConfig, write_canonical_episode
 
 STATE_TOPIC = "/imu"
 BULK_TOPIC = "/lidar/points"
+BULK_PAYLOAD = json.dumps({"points": "x" * (BULK_MESSAGE_BYTES * 2)}).encode()
 
 
 def _source_with_a_bulk_channel(path: Path) -> Path:
     """Small telemetry beside a channel of point-cloud-sized messages."""
     small_payload = json.dumps({"angular_velocity": 0.1}).encode()
-    bulk_payload = json.dumps({"points": "x" * (BULK_MESSAGE_BYTES * 2)}).encode()
     with path.open("wb") as stream:
         writer = StockWriter(stream)
         writer.start(profile="", library="test")
@@ -44,12 +44,12 @@ def _source_with_a_bulk_channel(path: Path) -> Path:
             topic=BULK_TOPIC, message_encoding="json", schema_id=0
         )
         for index in range(8):
-            log_time = index * 10**8
+            log_time = index * 10**7
             writer.add_message(
                 state_channel, log_time=log_time, data=small_payload, publish_time=log_time
             )
             writer.add_message(
-                bulk_channel, log_time=log_time, data=bulk_payload, publish_time=log_time
+                bulk_channel, log_time=log_time, data=BULK_PAYLOAD, publish_time=log_time
             )
         writer.add_metadata(METADATA_RECORD_EPISODE, {"task": "grouping-demo"})
         writer.finish()
@@ -114,7 +114,7 @@ def test_a_manipulation_recording_is_laid_out_exactly_as_before(tmp_path: Path) 
 
 
 class TestDerivedChunkTargets:
-    """Per-group chunk sizing, opt-in via `chunk_size_bytes=None`."""
+    """Per-group chunk sizing is the default unless a fixed target is configured."""
 
     def test_the_formula_balances_fetches_against_bytes(self) -> None:
         """C = R*W is where fetches x bytes is minimized. Checked at the
@@ -136,10 +136,17 @@ class TestDerivedChunkTargets:
         # Six cameras over a 6 s world-model window: the ceiling does the work.
         assert derived_chunk_size_bytes(5_411_000, 6.0) == MAXIMUM_DERIVED_CHUNK_SIZE_BYTES
 
-    def test_a_zero_span_group_falls_back_rather_than_dividing_by_zero(self) -> None:
-        from hflow.format import MINIMUM_DERIVED_CHUNK_SIZE_BYTES, derived_chunk_size_bytes
+    def test_single_timestamp_window_records_the_minimum_chunk_target(self, tmp_path: Path) -> None:
+        from hflow.format import MINIMUM_DERIVED_CHUNK_SIZE_BYTES
 
-        assert derived_chunk_size_bytes(0.0, 1.0) == MINIMUM_DERIVED_CHUNK_SIZE_BYTES
+        source = _source_with_a_bulk_channel(tmp_path / "source.mcap")
+        canonical = tmp_path / "instant.mcap"
+        write_canonical_episode(source, canonical, topics=[BULK_TOPIC], end_ns=1)
+
+        with hflow.Episode(canonical) as episode:
+            assert episode.channel(BULK_TOPIC).timestamps.tolist() == [0]
+            target = episode.metadata[f"{PROVENANCE_KEY_CHUNK_TARGET_PREFIX}{DEFAULT_BULK_GROUP}"]
+            assert int(target) == MINIMUM_DERIVED_CHUNK_SIZE_BYTES
 
     def test_the_default_derives_and_records_a_target_per_group(
         self, canonical_with_bulk: Path
@@ -151,10 +158,11 @@ class TestDerivedChunkTargets:
                 if key.startswith(PROVENANCE_KEY_CHUNK_TARGET_PREFIX)
             }
 
-        # A derived target is a fact about this episode's own byte rates and
-        # exists nowhere else, unlike a configured one.
-        assert set(targets) == {DEFAULT_STATE_GROUP, DEFAULT_BULK_GROUP}
-        assert all(target >= 800_000 for target in targets.values())
+        # Eight messages span 70 ms. The default read window is one second.
+        assert targets == {
+            DEFAULT_STATE_GROUP: 800_000,
+            DEFAULT_BULK_GROUP: 8 * len(BULK_PAYLOAD) * 1000 // 70,
+        }
 
     def test_pinning_a_target_records_none_because_the_config_already_has_it(
         self, tmp_path: Path
