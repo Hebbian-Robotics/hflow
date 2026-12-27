@@ -1902,9 +1902,13 @@ def _build_success_label_corpus(
     """One two-frame episode.
 
     outcome_mode: 'transition', 'all-false', 'empty-aggregate', or 'none'.
-    task_source: 'episodes-column' (meta/episodes has ``tasks``), 'tasks-table'
-    (no ``tasks`` column; frames carry ``task_index`` into meta/tasks.parquet,
-    as lerobot/libero is published), or 'absent' (neither).
+    task_source: 'episodes-column' (meta/episodes has ``tasks``),
+    'episodes-column-capitalized' (``Tasks``), 'tasks-table' (no ``tasks``
+    column; frames carry ``task_index`` into meta/tasks.parquet, as
+    lerobot/libero is published, with the text as the saved pandas index),
+    'tasks-table-named-column' (the text in a ``task`` column),
+    'task-index-without-table' (frames carry ``task_index`` but the repository
+    has no meta/tasks.parquet), or 'absent' (no task anywhere).
     """
     has_outcome = outcome_mode != "none"
     info = {
@@ -1940,8 +1944,8 @@ def _build_success_label_corpus(
         "videos/observation.images.up/to_timestamp",
     ]
     row: list[object] = [0, 2, "000", "000", 0, 2, "000", "000", 0.0, 0.0]
-    if task_source == "episodes-column":
-        ep_cols.append("tasks")
+    if task_source in ("episodes-column", "episodes-column-capitalized"):
+        ep_cols.append("Tasks" if task_source == "episodes-column-capitalized" else "tasks")
         row.append(["push the block"])
     if has_outcome:
         if outcome_mode == "transition":
@@ -1989,14 +1993,16 @@ def _build_success_label_corpus(
         ]
     else:
         data_rows = [data_row + ")" for data_row in data_rows]
-    if task_source == "tasks-table":
-        # LeRobot v3 saves meta/tasks.parquet from a pandas frame indexed by the
-        # task text, so the text column is the saved index.
+    if task_source in ("tasks-table", "tasks-table-named-column", "task-index-without-table"):
         data_cols += ", task_index"
         data_rows = [data_row[:-1] + ", 1)" for data_row in data_rows]
+    if task_source in ("tasks-table", "tasks-table-named-column"):
+        # LeRobot v3 saves meta/tasks.parquet from a pandas frame indexed by the
+        # task text, so the text column is usually the saved index.
+        text_column = "task" if task_source == "tasks-table-named-column" else "__index_level_0__"
         conn.execute(
             "COPY (SELECT * FROM (VALUES (0, 'push the block'), (1, 'stack the cups')) "
-            'AS t(task_index, "__index_level_0__")) '
+            f'AS t(task_index, "{text_column}")) '
             f"TO '{str(root / 'meta' / 'tasks.parquet').replace(chr(39), chr(39) * 2)}' "
             "(FORMAT parquet)"
         )
@@ -2124,9 +2130,16 @@ def test_success_label_omitted_when_source_has_no_outcome_feature(
     ("task_source", "expected_task"),
     [
         pytest.param("episodes-column", "push the block", id="episodes-column"),
+        pytest.param(
+            "episodes-column-capitalized", "push the block", id="episodes-column-any-case"
+        ),
         # lerobot/libero has no tasks column in meta/episodes: the importer
         # failed on the missing column instead of reading the frames' task_index.
         pytest.param("tasks-table", "stack the cups", id="task-index-into-tasks-table"),
+        pytest.param(
+            "tasks-table-named-column", "stack the cups", id="tasks-table-with-a-task-column"
+        ),
+        pytest.param("task-index-without-table", "", id="task-index-without-a-tasks-table"),
         pytest.param("absent", "", id="no-task-anywhere-imports-with-an-empty-task"),
     ],
 )

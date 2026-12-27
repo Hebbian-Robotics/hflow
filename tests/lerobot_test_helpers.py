@@ -16,6 +16,8 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from httpx2 import Request, Response
+from huggingface_hub.errors import RemoteEntryNotFoundError
 
 import hflow.importers.lerobot as lerobot_importer
 from hflow.storage import StorageRoot
@@ -273,6 +275,13 @@ def stub_single_shard_hub_corpus(
         elif filename.endswith("info.json"):
             shutil.copy(corpus_root / "meta" / "info.json", destination)
         elif filename == "meta/tasks.parquet":
+            if not (corpus_root / "meta" / "tasks.parquet").exists():
+                raise RemoteEntryNotFoundError(
+                    "missing meta/tasks.parquet",
+                    response=Response(
+                        404, request=Request("GET", "https://huggingface.co/missing")
+                    ),
+                )
             shutil.copy(corpus_root / "meta" / "tasks.parquet", destination)
         else:
             shutil.copy(corpus_root / SINGLE_DATA_FILE, destination)

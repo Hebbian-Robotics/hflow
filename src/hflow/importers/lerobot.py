@@ -777,8 +777,12 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
         has_outcome_aggregate = _OUTCOME_AGGREGATE_COLUMN in episodes_columns
         # ``tasks`` is optional too: some v3 corpora (lerobot/libero) keep task
         # text only in meta/tasks.parquet, referenced by each frame's task_index.
-        has_tasks_column = "tasks" in episodes_columns
-        tasks_selector = '"tasks"' if has_tasks_column else "NULL AS tasks"
+        # Matched without case, as DuckDB resolves the identifier.
+        tasks_column_name = next(
+            (column for column in episodes_columns if column.lower() == "tasks"), None
+        )
+        has_tasks_column = tasks_column_name is not None
+        tasks_selector = f'"{tasks_column_name}"' if has_tasks_column else "NULL AS tasks"
         outcome_aggregate_selector = (
             f', "{_OUTCOME_AGGREGATE_COLUMN}"' if has_outcome_aggregate else ""
         )
