@@ -25,6 +25,7 @@ from uuid import uuid4
 import duckdb
 
 from hflow._file_digest import sha256_hex_of_file
+from hflow._sql_quoting import quote_sql_string
 from hflow.app import ARTIFACT_MEASUREMENT_KEY_PREFIX, MEDIA_CONTACT_SHEET_STEP_NAME
 from hflow.catalog import episode_status_case_sql
 from hflow.curation import open_catalog_connection
@@ -125,10 +126,6 @@ class DatasetSnapshotReport:
 
     def __str__(self) -> str:
         return self.summary()
-
-
-def _quote_sql_string(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def _marker_identifies_dataset_snapshot(format_marker: dict) -> bool:
@@ -315,11 +312,11 @@ def _copy_query_to_parquet(
     connection: duckdb.DuckDBPyConnection, query: str, destination: Path
 ) -> int:
     connection.execute(
-        f"COPY ({query}) TO {_quote_sql_string(str(destination))} "
+        f"COPY ({query}) TO {quote_sql_string(str(destination))} "
         "(FORMAT PARQUET, COMPRESSION ZSTD)"
     )
     (row_count,) = connection.execute(
-        f"SELECT count(*) FROM read_parquet({_quote_sql_string(str(destination))})"
+        f"SELECT count(*) FROM read_parquet({quote_sql_string(str(destination))})"
     ).fetchone() or (0,)
     return int(row_count)
 
@@ -412,7 +409,7 @@ def _samples_snapshot_query(connection: duckdb.DuckDBPyConnection) -> str:
         """
 
     quoted_measurement_keys = ", ".join(
-        _quote_sql_string(measurement_key) for measurement_key in numeric_measurement_keys
+        quote_sql_string(measurement_key) for measurement_key in numeric_measurement_keys
     )
     return f"""
         SELECT

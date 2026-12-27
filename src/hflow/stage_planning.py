@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from hflow._sql_quoting import quote_sql_string
 from hflow.step_selection import (
     RegisteredStepSelection,
     registered_step_is_selected,
@@ -157,10 +158,6 @@ def _required_steps_by_stage(
     }
 
 
-def _quote_sql_string(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _settled_step_names(
     connection: "duckdb.DuckDBPyConnection",
     episode_ids: Sequence[str],
@@ -183,7 +180,7 @@ def _settled_step_names(
         return {}
     episode_placeholders = ", ".join("?" for _ in episode_ids)
     identity_clauses = " OR ".join("(check_name = ? AND check_version = ?)" for _ in identity_pairs)
-    statuses = ", ".join(_quote_sql_string(status.value) for status in SETTLED_STATUSES)
+    statuses = ", ".join(quote_sql_string(status.value) for status in SETTLED_STATUSES)
     parameters: list[str] = list(episode_ids)
     for name, version in identity_pairs:
         parameters.extend((name, version))
@@ -225,7 +222,7 @@ def _camera_presence_by_episode(
         return {}
 
     episode_placeholders = ", ".join("?" for _ in episode_ids)
-    statuses = ", ".join(_quote_sql_string(status.value) for status in RAN_STATUSES)
+    statuses = ", ".join(quote_sql_string(status.value) for status in RAN_STATUSES)
     rows = connection.execute(
         f"""
         SELECT runs.episode_id, count(measurements.key) > 0

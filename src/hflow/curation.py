@@ -59,6 +59,7 @@ from pathlib import Path
 
 import duckdb
 
+from hflow._sql_quoting import quote_sql_string
 from hflow.catalog import (
     EPISODES_VIEW_STATUS_COLUMN,
     TABLE_COLUMN_DDL,
@@ -214,10 +215,6 @@ class StaleEpisode:
     schema_version: str
 
 
-def _quote_sql_string(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _verify_catalog_format(location: StorageRoot) -> None:
     try:
         found_version = location.read_bytes("format_version").decode().strip()
@@ -263,7 +260,7 @@ def _apply_connection_constraints(
     """
     if allowed_directories:
         quoted_directories = ", ".join(
-            _quote_sql_string(str(Path(directory).resolve())) for directory in allowed_directories
+            quote_sql_string(str(Path(directory).resolve())) for directory in allowed_directories
         )
         connection.execute(f"SET allowed_directories = [{quoted_directories}]")
     connection.execute("SET enable_external_access = false")
@@ -333,7 +330,7 @@ def _register_catalog_relations(
         directory_name = _TABLE_DIRECTORIES[view_name]
         table_directory = root / directory_name
         if any(table_directory.glob("*.parquet")):
-            pattern = _quote_sql_string(str(table_directory / "*.parquet"))
+            pattern = quote_sql_string(str(table_directory / "*.parquet"))
             if constrained:
                 # A real table, not a view: reads happen here, once, while
                 # file access is still allowed; tenant SQL later queries the
@@ -468,7 +465,7 @@ def _register_catalog_relations(
         # A PIVOT inside a view needs its values enumerated, so the wide view
         # is bound to the keys present when this connection was opened; a key
         # recorded later appears on the next open (curate() always reopens).
-        quoted_keys = ", ".join(_quote_sql_string(key) for key in measurement_keys)
+        quoted_keys = ", ".join(quote_sql_string(key) for key in measurement_keys)
         connection.execute(
             f"""
             CREATE VIEW episodes AS
@@ -741,7 +738,7 @@ def _stage_manifest_and_count(
     connection.sql(_tenant_relation_sql(sql)).write_parquet(str(staged_manifest))
 
     (row_count,) = connection.execute(
-        f"SELECT count(*) FROM read_parquet({_quote_sql_string(str(staged_manifest))})"
+        f"SELECT count(*) FROM read_parquet({quote_sql_string(str(staged_manifest))})"
     ).fetchone() or (0,)
     return int(row_count)
 
@@ -757,7 +754,7 @@ def _collect_coverage(connection: duckdb.DuckDBPyConnection) -> tuple[int, list[
     (total_episodes,) = connection.execute("SELECT count(*) FROM episodes_latest").fetchall()[0]
     if total_episodes == 0:
         return 0, []
-    status_list = ", ".join(_quote_sql_string(status) for status in _RAN_STATUSES)
+    status_list = ", ".join(quote_sql_string(status) for status in _RAN_STATUSES)
     # Joined on episode_id alone, NOT on (episode_id, run_fingerprint): a
     # stage-profile rerun appends check_runs rows only for the steps that
     # ran, under a fresh fingerprint, so matching the latest fingerprint too
