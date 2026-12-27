@@ -1,8 +1,7 @@
 """Shared quoting for string literals embedded in DuckDB SQL text.
 
-Bind values as query parameters wherever DuckDB accepts them. This helper is
-for the places that need a literal in the statement itself, such as a ``COPY``
-destination or SQL text handed to another caller. It does not quote
+This helper is for queries that build a string value into the SQL text. Values
+bound as query parameters must not be quoted with it, and neither must
 identifiers, which use double quotes and different escaping.
 
 Keep this module free of DuckDB imports so importing a utility stays cheap.
