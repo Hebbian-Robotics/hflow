@@ -1,6 +1,6 @@
 """``hflow serve`` flags to :class:`hflow_server.ServerSettings` -- the launch contract.
 
-``_command_ui`` is the only place that turns the CLI's flags into a launch, so
+``_command_serve`` is the only place that turns the CLI's flags into a launch, so
 a flag that stops reaching ``ServerSettings`` (or a default that drifts) is
 invisible to every hflow-server test, which builds its settings by hand.
 ``--host`` is the one flag with a posture consequence: the server
@@ -94,7 +94,7 @@ def test_a_bare_ui_launch_uses_the_documented_defaults(
     assert settings.pipeline is None
 
 
-def test_ui_without_the_package_exits_with_the_install_hint(
+def test_serve_without_the_package_explains_how_to_run_from_a_checkout(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """hflow-server is optional, so its absence is an instruction, not a traceback."""
@@ -102,7 +102,9 @@ def test_ui_without_the_package_exits_with_the_install_hint(
     assert main(["serve", "--data-root", str(tmp_path)]) == 2
     streams = capsys.readouterr()
     assert streams.out == ""
-    assert "uv add hflow-server" in streams.err
+    assert "hflow-server" in streams.err
+    assert "uv sync --locked" in streams.err
+    assert "uv run hflow serve" in streams.err
     assert "Traceback" not in streams.err
 
 

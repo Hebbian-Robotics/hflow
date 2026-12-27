@@ -69,18 +69,15 @@ password.
 
 ## The environment injection contract
 
-Environment variables are how a deployment (Compose bundle, managed Airflow,
-or a control plane provisioning a workspace) configures pipeline code it
-must not edit. The full set:
+Use the [environment reference](./ENVIRONMENT.md#runtime-configuration) for
+variable names, defaults, and remote runtime selection. Generated DAG tasks
+export `HFLOW_DATA_ROOT` before importing the pipeline, so an App without an
+explicit `data_root` uses the deployment's workspace.
 
-| variable | read by | meaning |
-|---|---|---|
-| `HFLOW_DATA_ROOT` | `hflow.App` (when constructed without `data_root`) | the workspace's data root; the generated DAG tasks export it before importing the pipeline, so one file runs unedited at every vantage |
-| `HFLOW_AIRFLOW_URL` / `HFLOW_AIRFLOW_DAG_ID` | `hflow ingest` / `hflow status` | the remote runtime to address when no `--airflow-url`/`--dag-id` flag is given |
-| `HFLOW_AIRFLOW_TOKEN`, `HFLOW_AIRFLOW_USERNAME`, `HFLOW_AIRFLOW_PASSWORD` | remote-endpoint resolution | credentials for the remote runtime (environment only, never argv; token wins) |
-| `HFLOW_USER_DIR` | generated DAG tasks | where the pipeline file lives on the workers (default `/opt/user`) |
-| `HFLOW_MIRROR_DIR` | `hflow.storage` | base directory for bucket-root spool mirrors; point it at per-job ephemeral disk on shared workers so tenant bytes do not accumulate in a machine-global cache |
-| `HFLOW_FFMPEG` / `HFLOW_FFPROBE` | `hflow.ffmpeg` | operator-managed binaries instead of the pinned auto-download; bake these into hosted worker images (see licensing below) |
+On shared workers, point `HFLOW_MIRROR_DIR` at per-job ephemeral storage to
+keep tenant data out of a shared cache. If you manage the media tools, bake
+them into the worker image and set `HFLOW_FFMPEG` and `HFLOW_FFPROBE`
+(see licensing below).
 
 Step configuration and credentials stay in the customer's own client code via
 the environment, exactly like the examples. `hflow up --pass-env NAME` forwards

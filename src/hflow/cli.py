@@ -51,6 +51,7 @@ from hflow.project import (
     ProjectConfig,
     find_project_config,
 )
+from hflow.runtime._bundle import DEFAULT_API_PORT, default_bundle_directory
 from hflow.runtime._deploy import DEFAULT_DEPLOY_VENV_PYTHON
 from hflow.steps import RUN_PROFILES
 from hflow.storage import is_bucket_url
@@ -60,9 +61,6 @@ if TYPE_CHECKING:
     from hflow.runtime import RemoteRuntimeEndpoint
 
 DEFAULT_DEPLOY_OUTPUT_DIR = Path("./deploy")
-# Mirrors RuntimeConfig.api_port; kept here so the parser can state it without
-# importing the runtime package, which `up` defers until it actually runs.
-DEFAULT_API_PORT = 8080
 # The workspace UI's fixed default port ("HFLO" on a phone keypad); stated
 # here so the parser needs no import from the optional hflow-server package.
 DEFAULT_SERVER_PORT = 4356
@@ -73,24 +71,47 @@ MediaMode = enum.Enum("MediaMode", {"references": "references", "copy": "copy"},
 
 _PIPELINE_OPTION_HELP = (
     "pipeline file, optionally with the App variable name: "
-    "path/to/pipeline.py[:app]. Defaults to hflow.toml's `pipeline`, "
-    f"else ./{DEFAULT_PIPELINE_FILE_NAME}"
+    f"path/to/pipeline.py[:app]. Defaults to {PROJECT_CONFIG_FILE_NAME}'s `pipeline`, "
+    f"then {DEFAULT_PIPELINE_FILE_NAME} beside the config or in the current directory "
+    "when there is no config"
 )
+_DATA_ROOT_DEFAULT = (
+    f"$HFLOW_DATA_ROOT, then {PROJECT_CONFIG_FILE_NAME}'s data_root, then {DEFAULT_DATA_ROOT}"
+)
+_CATALOG_OPTION_HELP = (
+    "catalog directory or object-store prefix (s3://, gs://, az://). "
+    f"Defaults to {CATALOG_DIRECTORY_NAME} under the data root ({_DATA_ROOT_DEFAULT})."
+)
+_BUNDLE_DIR_HELP = (
+    f"rendered bundle directory. Search {RUNTIME_BUNDLE_DIRECTORY_NAME} under the data root, "
+    f"then ./{RUNTIME_BUNDLE_DIRECTORY_NAME} (only the latter for buckets). "
+    f"Data root defaults to {_DATA_ROOT_DEFAULT}."
+)
+_AIRFLOW_URL_HELP = (
+    "Airflow API base URL of a remote runtime (or export HFLOW_AIRFLOW_URL). "
+    "Set HFLOW_AIRFLOW_TOKEN or both HFLOW_AIRFLOW_USERNAME and HFLOW_AIRFLOW_PASSWORD."
+)
+_DAG_ID_HELP = "master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)"
 
 
-def _catalog_option_help() -> str:
-    return (
-        "catalog directory or object-store prefix "
-        f"(default: $HFLOW_DATA_ROOT, else {PROJECT_CONFIG_FILE_NAME}'s data_root, "
-        f"else {DEFAULT_DATA_ROOT} -- plus /catalog)"
-    )
+def _check_workspace_directory(location: str) -> None:
+    # A fresh workspace can be absent until the first write.
+    if not is_bucket_url(location):
+        directory = Path(location)
+        if directory.exists() and not directory.is_dir():
+            raise ValueError(f"{os.strerror(errno.ENOTDIR)}: {directory}")
 
 
-def _bundle_dir_help() -> str:
-    return (
-        "the rendered bundle to talk to (default: $HFLOW_DATA_ROOT/runtime, "
-        f"else {DEFAULT_DATA_ROOT}/runtime; ./runtime for bucket data roots)"
-    )
+def _bucket_errors(location: str) -> tuple[type[Exception], ...]:
+    """Only load the optional backend for commands addressing a bucket."""
+    if not is_bucket_url(location):
+        return ()
+    try:
+        from obstore.exceptions import BaseError
+    except ModuleNotFoundError:
+        # Let the storage layer report how to install the missing extra.
+        return ()
+    return (BaseError,)
 
 
 def _environment_data_root() -> str:
@@ -186,10 +207,7 @@ def _resolve_bundle_dir(bundle_dir_argument: Path | None) -> Path:
     found_bundle_dir = _found_bundle_dir(bundle_dir_argument)
     if found_bundle_dir is not None:
         return found_bundle_dir
-    environment_data_root = _environment_data_root()
-    if is_bucket_url(environment_data_root):
-        return Path(RUNTIME_BUNDLE_DIRECTORY_NAME)
-    return Path(environment_data_root) / RUNTIME_BUNDLE_DIRECTORY_NAME
+    return default_bundle_directory(_environment_data_root())
 
 
 def _command_dataset_create(
@@ -226,19 +244,7 @@ def _command_import_lerobot(
     from hflow.importers.lerobot import DEFAULT_CAMERA_KEY, import_lerobot_dataset
 
     resolved_camera_keys = camera_keys or [DEFAULT_CAMERA_KEY]
-    bucket_destination = is_bucket_url(output_dir)
-    bucket_storage_error: type[BaseException] | None = None
-    if bucket_destination:
-        # Import while the optional extra is already known to be required for
-        # this path, so a later handler cannot mask an unrelated failure with
-        # ModuleNotFoundError from this import.
-        try:
-            from obstore.exceptions import BaseError as BucketStorageError
-        except ModuleNotFoundError:
-            bucket_storage_error = None
-        else:
-            bucket_storage_error = BucketStorageError
-
+    bucket_errors = _bucket_errors(output_dir)
     try:
         output_uris = import_lerobot_dataset(
             dataset_repo=repo,
@@ -247,14 +253,9 @@ def _command_import_lerobot(
             episode_index=episode_indexes or None,
             camera_keys=resolved_camera_keys,
         )
-    except (ValueError, RuntimeError, OSError, ModuleNotFoundError) as error:
+    except (ValueError, RuntimeError, OSError, ModuleNotFoundError, *bucket_errors) as error:
         print(f"import lerobot: {error}", file=sys.stderr)
         return 2
-    except Exception as error:
-        if bucket_storage_error is not None and isinstance(error, bucket_storage_error):
-            print(f"import lerobot: {error}", file=sys.stderr)
-            return 2
-        raise
     print(f"import lerobot: converted {len(output_uris)} episode(s)")
     return 0
 
@@ -344,36 +345,16 @@ def _command_up(
             api_port=api_port,
             passthrough_environment_variables=tuple(pass_env),
         )
+        _check_workspace_directory(data_root)
     except ValueError as error:
         # Its own block, not the start_runtime handler below: nothing has been
         # rendered or started yet, so that handler's teardown advice would all
         # be false.
         print(f"up: {error}", file=sys.stderr)
         return 2
-    # A bucket data root has no local directory to check, the same distinction
-    # drawn for the bundle dir below. Only a root that exists and is not a
-    # directory is refused here: every one of the three `mkdir` calls in
-    # render_bundle raises NotADirectoryError against it, and nothing has been
-    # rendered or started when that happens, so it is bad input (2).
-    # A *missing* local root is deliberately left alone. `serve` refuses that
-    # case too, but whether it should is open on #143, and until that lands the
-    # two commands agreeing on the wrong answer is worse than only this one
-    # answering the case that is bad input under any reading.
-    if not is_bucket_url(data_root):
-        local_data_root = Path(data_root)
-        if local_data_root.exists() and not local_data_root.is_dir():
-            print(
-                f"up: {os.strerror(errno.ENOTDIR)}: {local_data_root}",
-                file=sys.stderr,
-            )
-            return 2
-    # A bucket data root has no local directory to host the bundle: ./runtime.
-    default_bundle_dir = (
-        Path(RUNTIME_BUNDLE_DIRECTORY_NAME)
-        if is_bucket_url(data_root)
-        else Path(data_root) / RUNTIME_BUNDLE_DIRECTORY_NAME
+    resolved_bundle_dir = (
+        bundle_dir if bundle_dir is not None else default_bundle_directory(data_root)
     )
-    resolved_bundle_dir = bundle_dir if bundle_dir is not None else default_bundle_dir
     from hflow.runtime import ComposeError
 
     # Narration goes to stderr so stdout stays exactly the final summary
@@ -833,28 +814,9 @@ def _command_catalog_ui(catalog: str, port: int, no_browser: bool) -> int:
         serve_catalog_ui,
     )
 
-    if not is_bucket_url(catalog):
-        local_catalog_root = Path(catalog)
-        if local_catalog_root.exists() and not local_catalog_root.is_dir():
-            print(
-                f"catalog ui: {os.strerror(errno.ENOTDIR)}: {local_catalog_root}",
-                file=sys.stderr,
-            )
-            return 2
-    bucket_catalog = is_bucket_url(catalog)
-    bucket_storage_error: type[BaseException] | None = None
-    if bucket_catalog:
-        # Import while the optional extra is already known to be required for
-        # this path, so a later handler cannot mask an unrelated failure with
-        # ModuleNotFoundError from this import.
-        try:
-            from obstore.exceptions import BaseError as BucketStorageError
-        except ModuleNotFoundError:
-            bucket_storage_error = None
-        else:
-            bucket_storage_error = BucketStorageError
-
+    bucket_errors = _bucket_errors(catalog)
     try:
+        _check_workspace_directory(catalog)
         settings = CatalogUiSettings(
             catalog_root=catalog,
             port=port,
@@ -866,14 +828,10 @@ def _command_catalog_ui(catalog: str, port: int, no_browser: bool) -> int:
         OSError,
         ValueError,
         ModuleNotFoundError,
+        *bucket_errors,
     ) as error:
         print(f"catalog ui: {error}", file=sys.stderr)
         return 2
-    except Exception as error:
-        if bucket_storage_error is not None and isinstance(error, bucket_storage_error):
-            print(f"catalog ui: {error}", file=sys.stderr)
-            return 2
-        raise
     return 0
 
 
@@ -884,9 +842,9 @@ def _command_serve(
         from hflow_server import ServerSettings, ServerStartupError, serve
     except ImportError:
         print(
-            "serve: the workspace server ships as a separate package so pipeline "
-            "workers never carry it; install it with `uv add hflow-server` "
-            "(or `pip install hflow-server`)",
+            "serve: could not import hflow-server. From a trusted checkout of "
+            "https://github.com/Hebbian-Robotics/hflow, run `uv sync --locked` "
+            "and then `uv run hflow serve`.",
             file=sys.stderr,
         )
         return 2
@@ -902,33 +860,12 @@ def _command_serve(
             # so this stays the one place a missing pipeline is not an error.
             pipeline=pipeline or _configured_pipeline_spec(),
         )
+        _check_workspace_directory(settings.data_root)
     except ValueError as error:
         # Its own block, before anything is built: nothing is serving, so this
         # is bad input (2) and not a launch that started and then died (1).
         print(f"serve: {error}", file=sys.stderr)
         return 2
-    # A bucket data root has no local directory to check, the same distinction
-    # `up` draws for its bundle dir. A local root that EXISTS and is not a
-    # directory otherwise serves an empty workspace at a printed URL and says
-    # nothing about why it is empty.
-    #
-    # A root that is not there yet is deliberately allowed through, and `up`
-    # agrees (#145). Nothing creates the data root eagerly -- the catalog makes
-    # it on first append -- so on a fresh install ./data does not exist until
-    # something ingests, and `serve` is a reasonable first command. The server
-    # is built for that state: /api/v1/config reports the missing catalog as a
-    # capability the frontend hides affordances behind, rather than refusing.
-    # An absent root and an empty one look the same to someone who has not
-    # ingested yet, so refusing one and serving the other would be a
-    # distinction only we can see.
-    if not is_bucket_url(settings.data_root):
-        local_data_root = Path(settings.data_root)
-        if local_data_root.exists() and not local_data_root.is_dir():
-            print(
-                f"serve: {os.strerror(errno.ENOTDIR)}: {local_data_root}",
-                file=sys.stderr,
-            )
-            return 2
     try:
         serve(settings)
     except ServerStartupError as error:
@@ -957,16 +894,13 @@ def _register_curate_command(app: CliApp) -> None:
         sql_file: Annotated[
             Path | None, Parameter(help="read the SELECT from a file instead of the command line")
         ] = None,
-        catalog: Annotated[
-            str, Parameter(help=_catalog_option_help())
-        ] = _default_catalog_location(),
+        catalog: Annotated[str, Parameter(help=_CATALOG_OPTION_HELP)] = _default_catalog_location(),
         output: Annotated[
             str,
             Parameter(
                 alias="-o",
-                help="manifest path or object-store URL "
-                f"(default: $HFLOW_DATA_ROOT, else {PROJECT_CONFIG_FILE_NAME}'s data_root, "
-                f"else {DEFAULT_DATA_ROOT} -- plus /manifest.parquet)",
+                help="manifest path or object-store URL. Defaults to manifest.parquet "
+                f"under the data root ({_DATA_ROOT_DEFAULT}).",
                 group=output_mode,
             ),
         ] = f"{_environment_data_root().rstrip('/')}/manifest.parquet",
@@ -1004,11 +938,7 @@ def _register_catalog_group(app: CliApp) -> None:
         *,
         catalog: Annotated[
             str,
-            Parameter(
-                help="catalog root: local directory or object-store prefix "
-                f"(s3://, gs://, az://; default: $HFLOW_DATA_ROOT, else "
-                f"{PROJECT_CONFIG_FILE_NAME}'s data_root, else {DEFAULT_DATA_ROOT} -- plus /catalog)"
-            ),
+            Parameter(help=_CATALOG_OPTION_HELP),
         ] = _default_catalog_location(),
         port: Annotated[
             int, Parameter(help=f"local DuckDB UI port (default {DEFAULT_CATALOG_UI_PORT})")
@@ -1142,9 +1072,7 @@ def _register_export_group(app: CliApp) -> None:
     )
     def export_snapshot_command(
         *,
-        catalog: Annotated[
-            str, Parameter(help=_catalog_option_help())
-        ] = _default_catalog_location(),
+        catalog: Annotated[str, Parameter(help=_CATALOG_OPTION_HELP)] = _default_catalog_location(),
         manifest: Annotated[
             str | None,
             Parameter(
@@ -1249,15 +1177,11 @@ def _register_stale_command(app: CliApp) -> None:
     )
     def stale_command(
         *,
-        catalog: Annotated[
-            str, Parameter(help=_catalog_option_help())
-        ] = _default_catalog_location(),
+        catalog: Annotated[str, Parameter(help=_CATALOG_OPTION_HELP)] = _default_catalog_location(),
         pipeline: Annotated[
             str | None,
             Parameter(
-                help="pipeline file to compute the current version from, optionally with the "
-                "App variable name: path/to/pipeline.py[:app]. Defaults to hflow.toml's "
-                f"`pipeline`, else ./{DEFAULT_PIPELINE_FILE_NAME}",
+                help=f"{_PIPELINE_OPTION_HELP}. Used to compute the current pipeline version.",
                 group=pipeline_choice,
             ),
         ] = None,
@@ -1337,14 +1261,13 @@ def _register_up_command(app: CliApp) -> None:
             Parameter(
                 help="host directory mounted at /opt/airflow/data, or a bucket URL "
                 "(gs://, s3://, az://) the runtime talks to natively "
-                f"(default: $HFLOW_DATA_ROOT, else {PROJECT_CONFIG_FILE_NAME}'s "
-                f"data_root, else {DEFAULT_DATA_ROOT})"
+                f"(default: {_DATA_ROOT_DEFAULT})"
             ),
         ] = _environment_data_root(),
         bundle_dir: Annotated[
             Path | None,
             Parameter(
-                help="where to render the bundle (default: <data-root>/runtime; ./runtime for bucket URLs)"
+                help="where to render the bundle (default: runtime under the data root, or ./runtime for buckets)"
             ),
         ] = None,
         api_port: Annotated[
@@ -1438,10 +1361,7 @@ def _register_down_command(app: CliApp) -> None:
         *,
         bundle_dir: Annotated[
             Path | None,
-            Parameter(
-                help="the rendered bundle to stop (default: $HFLOW_DATA_ROOT/runtime, "
-                f"else {DEFAULT_DATA_ROOT}/runtime; ./runtime for bucket data roots)"
-            ),
+            Parameter(help=_BUNDLE_DIR_HELP),
         ] = None,
         volumes: Annotated[
             bool, Parameter(help="also remove the metadata-DB and user-venv volumes (full reset)")
@@ -1466,21 +1386,14 @@ def _register_ingest_command(app: CliApp) -> None:
         ],
         /,
         *,
-        bundle_dir: Annotated[Path | None, Parameter(help=_bundle_dir_help())] = None,
+        bundle_dir: Annotated[Path | None, Parameter(help=_BUNDLE_DIR_HELP)] = None,
         airflow_url: Annotated[
             str | None,
-            Parameter(
-                help="Airflow API base URL of a remote runtime, e.g. a hosted workspace "
-                "(or export HFLOW_AIRFLOW_URL); credentials come from the environment "
-                "only: HFLOW_AIRFLOW_TOKEN, or HFLOW_AIRFLOW_USERNAME and "
-                "HFLOW_AIRFLOW_PASSWORD"
-            ),
+            Parameter(help=_AIRFLOW_URL_HELP),
         ] = None,
         dag_id: Annotated[
             str | None,
-            Parameter(
-                help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)"
-            ),
+            Parameter(help=_DAG_ID_HELP),
         ] = None,
         profile: Annotated[
             RunProfile,
@@ -1513,10 +1426,8 @@ def _register_ingest_command(app: CliApp) -> None:
         pipeline: Annotated[
             str | None,
             Parameter(
-                help="pipeline to run when no runtime is addressed and the episodes are "
-                "processed in this process; ignored when a bundle or --airflow-url "
-                f"is addressed, since the runtime holds its own copy. Defaults to "
-                f"{PROJECT_CONFIG_FILE_NAME}'s `pipeline`, else ./{DEFAULT_PIPELINE_FILE_NAME}"
+                help=f"{_PIPELINE_OPTION_HELP}. Only used for in-process ingestion. "
+                "A local or remote runtime uses its own pipeline."
             ),
         ] = None,
     ) -> int:
@@ -1544,21 +1455,14 @@ def _register_status_command(app: CliApp) -> None:
     )
     def status_command(
         *,
-        bundle_dir: Annotated[Path | None, Parameter(help=_bundle_dir_help())] = None,
+        bundle_dir: Annotated[Path | None, Parameter(help=_BUNDLE_DIR_HELP)] = None,
         airflow_url: Annotated[
             str | None,
-            Parameter(
-                help="Airflow API base URL of a remote runtime, e.g. a hosted workspace "
-                "(or export HFLOW_AIRFLOW_URL); credentials come from the environment "
-                "only: HFLOW_AIRFLOW_TOKEN, or HFLOW_AIRFLOW_USERNAME and "
-                "HFLOW_AIRFLOW_PASSWORD"
-            ),
+            Parameter(help=_AIRFLOW_URL_HELP),
         ] = None,
         dag_id: Annotated[
             str | None,
-            Parameter(
-                help="master ingest DAG id on the remote runtime (or export HFLOW_AIRFLOW_DAG_ID)"
-            ),
+            Parameter(help=_DAG_ID_HELP),
         ] = None,
     ) -> int:
         return _command_status(bundle_dir, airflow_url, dag_id)
@@ -1578,9 +1482,7 @@ def _register_serve_command(app: CliApp) -> None:
         *,
         data_root: Annotated[
             str,
-            Parameter(
-                help=f"workspace data root to browse (default: $HFLOW_DATA_ROOT, else {DEFAULT_DATA_ROOT})"
-            ),
+            Parameter(help=f"workspace data root to browse (default: {_DATA_ROOT_DEFAULT})"),
         ] = _environment_data_root(),
         host: Annotated[
             str,
@@ -1604,9 +1506,7 @@ def _register_serve_command(app: CliApp) -> None:
         pipeline: Annotated[
             str | None,
             Parameter(
-                help="pipeline file for the Pipeline page, optionally with the App variable "
-                "name: path/to/pipeline.py[:app]; importing EXECUTES the file, exactly "
-                "like `hflow manifest`"
+                help=f"{_PIPELINE_OPTION_HELP}. The server executes the resolved file on import, even in read-only mode."
             ),
         ] = None,
     ) -> int:

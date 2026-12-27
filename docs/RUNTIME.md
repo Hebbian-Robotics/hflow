@@ -1,6 +1,6 @@
 # Run HFlow pipelines with Airflow
 
-Your pipeline already works: `app.test("episode_0001.mcap")` runs every check
+Your pipeline already works: `await app.test("episode_0001.mcap")` runs every check
 in-process, in seconds, with no Docker and no scheduler. This page is the
 graduation step: running **the same pipeline, unchanged**, as an Airflow DAG.
 `hflow up` provisions a local Airflow in Docker Compose, `hflow ingest`
@@ -13,24 +13,29 @@ with per-task logs) instead of your terminal.
 
 ## `hflow ingest` without a runtime
 
-`hflow ingest` addresses a rendered bundle or a remote Airflow when either is
-there. When neither is -- no `data/runtime`, no `--bundle-dir`, no
-`--airflow-url`, no `HFLOW_AIRFLOW_URL` -- it is not an error: the pipeline is
-imported and the stages run **in this process**, with the same stage-graph
-order and the same mass-failure budgets a scheduled run applies.
+Unless you [select a remote Airflow](#remote-runtimes---airflow-url) or pass
+`--bundle-dir`, `hflow ingest` looks for a rendered bundle at
+`<data-root>/runtime` (local roots only), then `./runtime`. A
+`docker-compose.yaml` marks a bundle, even if its containers are stopped.
+If neither location has a bundle, HFlow imports your pipeline and runs the
+stages **in this process** with the same stage order and failure budgets as a
+scheduled run.
+
+From a project with `pipeline.py` and a recording at
+`./data/episodes-in/run_0001.mcap`, pass the path relative to the data root.
+Your shell expands wildcards in the working directory, so list the recording
+paths explicitly when the two directories differ.
 
 ```bash
-hflow ingest episodes-in/*.mcap        # no `up` first, nothing to provision
+hflow ingest episodes-in/run_0001.mcap
 ```
 
-That is the whole third executor. It has no scheduler, so it has no retries,
-no per-task logs, and no UI: an episode that produced no catalog row is
-recorded in the [`ingest_failures`](./CATALOG.md) table instead, and the
-command says so. `--profile` still selects which stages run; `--online` and
-`--bundle-dir` have nothing to answer here, since there is one process and no
-bundle to address. Nothing starts Airflow on your behalf -- pulling several GB
-of images is far too much to do inside an ordinary ingest -- so `hflow up`
-stays an explicit step for when you want one.
+In-process runs have no scheduler retries, per-task logs, or Airflow UI.
+HFlow records a source that failed to produce an episode in the
+[`ingest_failures`](./CATALOG.md) table. Use `--profile` to select stages
+and `--pipeline` to override the [project defaults](#the-one-rule-the-apps-data-root-is-the-runtimes-data-root).
+`--online` only affects scheduled runs. Passing `--bundle-dir` requires a
+valid bundle and disables the in-process fallback.
 
 ### Re-ingesting costs only what is not already current
 
@@ -57,10 +62,10 @@ whether a *file* still exists.
 
 The one thing the catalog cannot see is an artifact deleted out from under a
 step whose rows still say it ran -- a cleaned `media/` directory keeps its
-`media/contact_sheet` rows. `--all-stages` is the escape hatch:
+`media/contact_sheet` rows. Use `--all-stages` for an in-process rerun.
 
 ```bash
-hflow ingest --all-stages episodes-in/*.mcap
+hflow ingest --all-stages episodes-in/run_0001.mcap
 ```
 
 The Airflow lane plans too, and asks the same question in the same place. Each
@@ -73,8 +78,8 @@ same selection works in-process and through a rendered Airflow bundle. Keep
 episode URIs together, with flags before or after the list:
 
 ```bash
-hflow ingest episodes-in/*.mcap --profile metadata-backfill \
-  --step camera_integrity --step hand_activity
+hflow ingest episodes-in/run_0001.mcap --profile metadata-backfill \
+  --step episode_duration --step timestamp_regularity
 ```
 
 The profile must enable every selected step's owning stage. In-process, a name
@@ -83,10 +88,10 @@ refused with exit code 2 before any episode is read. `sync` still runs
 when the profile includes it; unselected steps write no catalog rows and
 remain available to a later run.
 
-`--all-stages` has a counterpart there: pass `all_stages: true` in the trigger
-conf and every stage runs over everything it was handed, whatever the catalog
-says. The master passes it down to every sub-DAG it triggers, and a directly
-triggered sub-DAG takes it in its own conf.
+For Airflow, set `"all_stages": true` directly in the trigger configuration.
+The CLI's `--all-stages` flag only applies in-process. The master passes the
+setting to each enabled sub-DAG, and you can also set it when triggering a
+sub-DAG directly.
 
 ## Prerequisites
 
@@ -311,7 +316,7 @@ container, and that is where episode URIs resolve and outputs land. The
 recommended shape is to construct the App **without** a `data_root` argument:
 
 ```python
-app = hflow.App("my-pipeline")  # resolves HFLOW_DATA_ROOT, else ./data
+app = hflow.App("my-pipeline")
 ```
 
 Locally, an `hflow.toml` at the root of your project supplies the same root
@@ -323,14 +328,17 @@ data_root = "./data"        # or gs://…, s3://…, az://…
 pipeline = "pipeline.py"    # optional; ./pipeline.py is assumed
 ```
 
-Resolution is `--flag`, then the environment, then the nearest ancestor
-`hflow.toml`, then `./data`. The environment outranks the file deliberately:
-the file is committed beside your pipeline, so a shell (or a control plane)
-pointing at a different workspace must never require editing the repository.
-Relative paths in it resolve against the file's own directory, so running a
-command from a subdirectory addresses the same workspace as running it from
-the project root. Runtime URLs and credentials are **not** in this file and
-stay environment-injected (see [HOSTING.md](./HOSTING.md#the-environment-injection-contract)).
+HFlow looks for the nearest `hflow.toml` in the working directory or its
+ancestors. Relative paths in the file resolve against its own directory.
+
+- **Data root** — an explicit `--data-root` or `data_root=` wins, followed by
+  `HFLOW_DATA_ROOT`, the file's `data_root`, then `./data`.
+- **Pipeline** — `--pipeline` wins, followed by the file's `pipeline`, then
+  `pipeline.py` beside `hflow.toml` (in the working directory if there is no
+  project file).
+
+Keep runtime URLs and credentials in the
+[environment](./HOSTING.md#the-environment-injection-contract).
 
 The generated process task exports `HFLOW_DATA_ROOT=/opt/airflow/data` before
 importing your pipeline, so the same file runs unedited in the dev loop
@@ -389,9 +397,9 @@ What changes against local mode, all decided at render time:
   container restarts and are shared by all stages.
 - **The bundle defaults to `./runtime`** (a bucket has no local directory to
   host it; override with `--bundle-dir`), and XCom's file store moves to the
-  bundle-local `xcom/` directory. `ingest`/`status`/`down` look in
-  `./data/runtime` and then `./runtime` automatically, so the commands above
-  work without `--bundle-dir`.
+  bundle-local `xcom/` directory. If your default data root is local and
+  already has a bundle, pass `--bundle-dir ./runtime` to `ingest`, `status`,
+  and `down` to select the bucket deployment.
 - **Credentials pass through, never in.** GCS: on GCE/GKE the containers
   reach the instance metadata server and need nothing at all; elsewhere the
   renderer mounts your `GOOGLE_APPLICATION_CREDENTIALS` file (or gcloud's

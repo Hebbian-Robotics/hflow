@@ -40,7 +40,7 @@ class _StubAirflowHandler(BaseHTTPRequestHandler):
     task_instances_response_body: ClassVar[dict[str, Any] | bytes | None] = None
     mapped_instance_count: ClassVar[int] = 0
     task_instance_pages_served: ClassVar[list[tuple[int, int]]] = []
-    fail_task_instances_at_offset: ClassVar[int | None] = None
+    fail_task_instances_on_page: ClassVar[int | None] = None
     task_instance_page_overlap: ClassVar[int] = 0
     task_instance_max_page_limit: ClassVar[int | None] = None
     task_instance_omit_total: ClassVar[bool] = False
@@ -137,7 +137,7 @@ class _StubAirflowHandler(BaseHTTPRequestHandler):
         if ceiling is not None:
             limit = min(limit, ceiling)
         type(self).task_instance_pages_served.append((limit, offset))
-        if offset == type(self).fail_task_instances_at_offset:
+        if len(type(self).task_instance_pages_served) == type(self).fail_task_instances_on_page:
             return None
         every_instance = [{"task_id": "plan", "map_index": -1}] + [
             {"task_id": "process_batch", "map_index": index}
@@ -1027,74 +1027,46 @@ def test_wait_until_healthy_times_out_with_last_status(stub_server: str) -> None
     assert instantly_advancing_clock.current_time_s == pytest.approx(0.3)
 
 
-def test_task_instances_returns_every_page_of_a_wide_fan_out(stub_server: str) -> None:
-    # 250 mapped batches plus plan: more than one page at any page size the
-    # client picks, so a single request could only ever return a prefix.
+def _assert_plan_and_batches(instances: list[AirflowTaskInstance], batch_count: int) -> None:
+    expected_batches = {("process_batch", index) for index in range(batch_count)}
+    assert len(instances) == batch_count + 1
+    assert {(entry.task_id, entry.map_index) for entry in instances} == expected_batches | {
+        ("plan", -1)
+    }
+
+
+@pytest.mark.parametrize("server_page_limit", [None, 25], ids=["normal", "clamped"])
+def test_task_instances_returns_every_page_of_a_wide_fan_out(
+    stub_server: str,
+    server_page_limit: int | None,
+) -> None:
+    # Airflow can clamp every page below the requested size. With a reported
+    # total, a short page alone is insufficient evidence of exhaustion.
     _StubAirflowHandler.mapped_instance_count = 250
+    _StubAirflowHandler.task_instance_max_page_limit = server_page_limit
     client = AirflowClient(stub_server, "airflow", "right-password")
 
     instances = client.task_instances("pipeline_ingest", "manual__1")
 
-    assert len(instances) == 251
-    mapped = [entry.map_index for entry in instances if entry.task_id == "process_batch"]
-    assert sorted(mapped) == list(range(250))
-    assert len(mapped) == len(set(mapped))
+    _assert_plan_and_batches(instances, batch_count=250)
+    pages = _StubAirflowHandler.task_instance_pages_served
+    assert len(pages) > 1
+    page_size = server_page_limit or pages[0][0]
+    assert pages == [(page_size, offset) for offset in range(0, 251, page_size)]
 
 
-def test_task_instances_completes_when_the_server_clamps_the_page_limit(
+@pytest.mark.parametrize("omit_total", [False, True], ids=["with-total", "without-total"])
+def test_task_instances_stops_after_one_short_page(
     stub_server: str,
+    omit_total: bool,
 ) -> None:
-    # api.maximum_page_limit below the limit the client asks for: every page
-    # comes back short, so a short page cannot mean the run is exhausted.
-    _StubAirflowHandler.mapped_instance_count = 250
-    _StubAirflowHandler.task_instance_max_page_limit = 25
-    client = AirflowClient(stub_server, "airflow", "right-password")
-
-    instances = client.task_instances("pipeline_ingest", "manual__1")
-
-    assert len(instances) == 251
-    assert len(_StubAirflowHandler.task_instance_pages_served) == 11
-
-
-def test_task_instances_stops_on_a_short_page_when_no_total_is_reported(
-    stub_server: str,
-) -> None:
-    # Without total_entries a short page is the only exhaustion signal left,
-    # so one under-full page has to end the run in a single request.
     _StubAirflowHandler.mapped_instance_count = 9
-    _StubAirflowHandler.task_instance_omit_total = True
+    _StubAirflowHandler.task_instance_omit_total = omit_total
     client = AirflowClient(stub_server, "airflow", "right-password")
 
     instances = client.task_instances("pipeline_ingest", "manual__1")
 
-    assert len(instances) == 10
-    assert len(_StubAirflowHandler.task_instance_pages_served) == 1
-
-
-def test_task_instances_asks_for_each_page_in_turn(stub_server: str) -> None:
-    _StubAirflowHandler.mapped_instance_count = 250
-    client = AirflowClient(stub_server, "airflow", "right-password")
-
-    client.task_instances("pipeline_ingest", "manual__1")
-
-    limits = {limit for limit, _offset in _StubAirflowHandler.task_instance_pages_served}
-    offsets = [offset for _limit, offset in _StubAirflowHandler.task_instance_pages_served]
-    # More than one request, or the fan-out was never paged at all.
-    assert len(offsets) > 1
-    assert len(limits) == 1
-    page_size = limits.pop()
-    assert offsets == [page_size * page for page in range(len(offsets))]
-    assert offsets[-1] < 251
-
-
-def test_task_instances_stops_once_the_run_is_exhausted(stub_server: str) -> None:
-    # One short page is the whole run: no second request for an empty tail.
-    _StubAirflowHandler.mapped_instance_count = 3
-    client = AirflowClient(stub_server, "airflow", "right-password")
-
-    instances = client.task_instances("pipeline_ingest", "manual__1")
-
-    assert len(instances) == 4
+    _assert_plan_and_batches(instances, batch_count=9)
     assert len(_StubAirflowHandler.task_instance_pages_served) == 1
 
 
@@ -1102,9 +1074,8 @@ def test_task_instances_raises_when_a_later_page_fails(stub_server: str) -> None
     # A failure past the first page must not return the pages already read as
     # though they were the whole run.
     _StubAirflowHandler.mapped_instance_count = 250
+    _StubAirflowHandler.fail_task_instances_on_page = 2
     client = AirflowClient(stub_server, "airflow", "right-password")
-    page_size = _page_size_the_client_asks_for(client)
-    _StubAirflowHandler.fail_task_instances_at_offset = page_size
 
     with pytest.raises(AirflowClientError) as error_info:
         client.task_instances("pipeline_ingest", "manual__1")
@@ -1121,9 +1092,7 @@ def test_task_instances_keeps_paging_when_pages_overlap(stub_server: str) -> Non
 
     instances = client.task_instances("pipeline_ingest", "manual__1")
 
-    mapped = {entry.map_index for entry in instances if entry.task_id == "process_batch"}
-    assert mapped == set(range(250))
-    assert len(instances) == 251
+    _assert_plan_and_batches(instances, batch_count=250)
 
 
 def test_task_instances_stops_when_a_page_repeats_what_was_already_read(
@@ -1138,9 +1107,10 @@ def test_task_instances_stops_when_a_page_repeats_what_was_already_read(
 
     instances = client.task_instances("pipeline_ingest", "manual__1")
 
-    assert len(_StubAirflowHandler.task_instance_pages_served) == 2
-    # What it did read comes back whole rather than duplicated.
-    assert len(instances) == len({(entry.task_id, entry.map_index) for entry in instances})
+    pages = _StubAirflowHandler.task_instance_pages_served
+    assert len(pages) == 2
+    first_page_size, _ = pages[0]
+    _assert_plan_and_batches(instances, batch_count=first_page_size - 1)
 
 
 def test_task_instances_raises_when_a_page_carries_no_list(stub_server: str) -> None:
@@ -1150,16 +1120,6 @@ def test_task_instances_raises_when_a_page_carries_no_list(stub_server: str) -> 
 
     with pytest.raises(AirflowClientError):
         client.task_instances("pipeline_ingest", "manual__1")
-
-
-def _page_size_the_client_asks_for(client: AirflowClient) -> int:
-    """Whatever page size the client picks, read off a throwaway request."""
-    _StubAirflowHandler.mapped_instance_count = 0
-    client.task_instances("pipeline_ingest", "probe")
-    page_size = _StubAirflowHandler.task_instance_pages_served[0][0]
-    _StubAirflowHandler.task_instance_pages_served = []
-    _StubAirflowHandler.mapped_instance_count = 250
-    return page_size
 
 
 def test_dag_runs_is_still_capped_by_its_caller(stub_server: str) -> None:

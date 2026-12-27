@@ -147,7 +147,9 @@ uv run python examples/quickstart.py
 The quickstart synthesizes a small multimodal episode with camera and state
 streams when no input file is given, runs the pipeline in-process, and writes
 its outputs under the gitignored `data/` directory. It needs no Docker or
-Airflow. To use your own recording:
+Airflow. To use your own recording, choose an MCAP with a numeric
+`/joint_states` channel and a camera topic containing `wrist_cam`, or adapt
+the [quickstart checks](./examples/quickstart.py) to your topics.
 
 ```bash
 uv run python examples/quickstart.py path/to/episode.mcap
@@ -179,9 +181,9 @@ for the supported feature subset and a multi-camera example.
 
 ## What it looks like
 
-Get started in six lines of code. This fuller example uses a robot
-teleoperation episode, but the same step interface applies to egocentric video
-and other physical-AI recordings.
+This example wraps an existing joint check and adds a camera blackout gate
+for a robot teleoperation episode. The same step interface applies to
+egocentric video and other physical-AI recordings.
 
 ```python
 import asyncio
@@ -214,7 +216,7 @@ async def camera_blackout(ep: hflow.Episode) -> hflow.CheckResult:
 
 
 if __name__ == "__main__":
-    asyncio.run(app.test("episode_0001.mcap"))  # whole pipeline, in-process, no infra
+    asyncio.run(app.test("episode_0001.mcap", record=True))  # include this run in the catalog
     # Or call app.run() here to start the Compose runtime, then use `hflow ingest`.
 ```
 
@@ -246,7 +248,7 @@ WHERE task = 'fold_napkin'
 - Python ≥ 3.12
 - Docker (for the pipeline runtime; `app.test()` needs none), or bring your own Airflow deployment (Astronomer, MWAA, Cloud Composer, self-managed)
 - The first `hflow up` downloads ~2 GB of container images and builds the task venv (one-time; `app.test()` needs none of this)
-- Native `s3://`, `gs://`, and Azure data roots use the optional bucket backend (`uv sync --extra bucket`); local paths do not import it
+- Native `s3://`, `gs://`, and Azure data roots use the optional bucket backend (`uv add 'hflow[bucket]'` in your project)
 - On Linux x86_64/aarch64, the first video operation downloads a checksum-verified, pinned ffmpeg/ffprobe build into the user cache. Set `HFLOW_FFMPEG` and `HFLOW_FFPROBE` to use binaries you manage instead.
 - Windows is supported via WSL2 (Airflow does not run natively on Windows)
 
