@@ -312,8 +312,7 @@ def _copy_query_to_parquet(
     connection: duckdb.DuckDBPyConnection, query: str, destination: Path
 ) -> int:
     connection.execute(
-        f"COPY ({query}) TO {quote_sql_string(str(destination))} "
-        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        f"COPY ({query}) TO {quote_sql_string(str(destination))} (FORMAT PARQUET, COMPRESSION ZSTD)"
     )
     (row_count,) = connection.execute(
         f"SELECT count(*) FROM read_parquet({quote_sql_string(str(destination))})"
