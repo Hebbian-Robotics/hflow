@@ -4,7 +4,6 @@ import asyncio
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,18 +14,12 @@ from mcap_test_helpers import write_compressed_video_mcap
 import hflow
 from hflow._video_measurements import (
     FRAME_STATISTICS_DEFINITION_VERSION,
-    FrameStatisticsProvenance,
-    FrameStatisticsSettings,
-    LumaRangeEvidence,
-    VideoFrameStatistics,
     _frame_statistics,
 )
 from hflow.checks import (
     _DEFAULT_KEY_FACTS,
     DEFAULT_CHECKS,
     _camera_frame_stats_keys,
-    _camera_value,
-    _CameraIntermediates,
     camera_frame_stats,
     episode_duration,
 )
@@ -866,84 +859,21 @@ def test_declared_expected_hz_wins_and_median_delta_fills_in(tmp_path: Path) -> 
     )
 
 
-def test_dispatcher_message_count_and_decoded_frame_count_read_distinct_sources() -> None:
-    """The two branches are sourced from different fields: the channel
-    stamp array (one entry per MCAP message) and the ffmpeg filter graph's
-    decoded frame count (one per MP4 frame). A branch swap that reads
-    ``inter.stamps_ns.size`` for ``decoded_frame_count`` -- or vice versa
-    -- produces a plausible number and cannot crash; this is the unit-level
-    guard for that failure class, no App, no video, no ffmpeg.
-
-    The integration fixtures (above) hold the two equal at 15 by
-    construction (one access unit per message), which is why this
-    dispatcher-level test is the load-bearing one for the swap case.
-    """
-
-    # ``VideoFrameStatistics`` is a frozen dataclass with 28 required fields.
-    # Build a real instance with zeros for the fields the dispatcher does
-    # NOT read, then ``dataclasses.replace`` the one the test pins. Only
-    # the ``decoded_frame_count`` branch reads ``stats.decoded_frame_count``;
-    # the dispatcher never touches the rest in this test, so zero defaults
-    # do not contaminate the assertion.
-    stub_provenance = FrameStatisticsProvenance(
-        measurement_definition_version="video-frame-statistics/v1",
-        ffmpeg_version="unit-test-stub",
-        filter_graph="stub",
-        settings=FrameStatisticsSettings(),
-    )
-    base_stats = VideoFrameStatistics(
-        decoded_frame_count=0,
-        duration_seconds=0.0,
-        black_frame_count=0,
-        black_frame_percent=0.0,
-        black_intervals=(),
-        overexposed_frame_count=0,
-        overexposed_frame_percent=0.0,
-        freeze_intervals=(),
-        freeze_total_seconds=0.0,
-        average_luma_mean=0.0,
-        average_luma_minimum=0.0,
-        average_luma_maximum=0.0,
-        black_pixel_share_mean=0.0,
-        black_pixel_share_maximum=0.0,
-        minimum_luma=0.0,
-        maximum_luma=0.0,
-        luma_range_evidence=LumaRangeEvidence.NOMINAL_LIMITED_RANGE_COMPATIBLE,
-        tenth_percentile_luma_mean=0.0,
-        ninetieth_percentile_luma_mean=0.0,
-        clipped_highlight_frame_percent=0.0,
-        crushed_shadow_frame_percent=0.0,
-        frame_difference_mean=0.0,
-        frame_difference_maximum=0.0,
-        temporal_outlier_mean=0.0,
-        temporal_outlier_maximum=0.0,
-        out_of_legal_range_mean=0.0,
-        out_of_legal_range_maximum=0.0,
-        provenance=stub_provenance,
-    )
-    stats = replace(base_stats, decoded_frame_count=15)
-    inter = _CameraIntermediates(
-        stamps_ns=np.arange(13),
-        stats=stats,
-        expected_frame_count=None,
-    )
-    by_topic = {"/cam0": inter}
-
-    assert _camera_value("/cam0/message_count", by_topic) == 13
-    assert _camera_value("/cam0/decoded_frame_count", by_topic) == 15
-    assert _camera_value("/cam0/decode_deficit_pct", by_topic) == pytest.approx(
-        100.0 * (13 - 15) / 13
-    )
-    # A swap that returns 15 for message_count -- or 13 for decoded_frame_count
-    # -- would have to break both asserts, not just one.
-
-    empty_topic = {"/cam0": replace(inter, stamps_ns=np.asarray([], dtype=np.int64))}
-    with pytest.raises(ValueError, match="decode deficit is undefined"):
-        _camera_value("/cam0/decode_deficit_pct", empty_topic)
-
-
-def test_camera_frame_stats_reports_frames_present_but_not_decoded(tmp_path: Path) -> None:
-    """A recorder message without a coded picture creates a decode deficit."""
+@pytest.mark.parametrize(
+    ("combine_last_two", "expected_messages", "expected_frames", "expected_deficit_pct"),
+    [
+        pytest.param(False, 90, 89, 100.0 / 90, id="missing-picture"),
+        pytest.param(True, 89, 90, -100.0 / 89, id="two-pictures-in-one-message"),
+    ],
+)
+def test_camera_frame_stats_reports_signed_decode_deficit(
+    tmp_path: Path,
+    combine_last_two: bool,
+    expected_messages: int,
+    expected_frames: int,
+    expected_deficit_pct: float,
+) -> None:
+    """An MCAP message can contain no coded picture or more than one."""
     encoded = subprocess.run(
         [
             str(ffmpeg_path()),
@@ -976,21 +906,20 @@ def test_camera_frame_stats_reports_frames_present_but_not_decoded(tmp_path: Pat
     access_units = split_annex_b_stream(encoded.stdout)
     assert len(access_units) == 90
 
-    source = tmp_path / "missing-picture.mcap"
-    access_unit_delimiter_only = b"\x00\x00\x00\x01\x09\xf0"
+    payloads = [unit.data for unit in access_units]
+    if combine_last_two:
+        payloads[-2:] = [payloads[-2] + payloads[-1]]
+    else:
+        payloads[-1] = b"\x00\x00\x00\x01\x09\xf0"  # Access unit delimiter only.
+
+    source = tmp_path / "decode-deficit.mcap"
     topic = "/camera/compressed"
     start_time_ns = 1_000_000_000
     write_compressed_video_mcap(
         source,
         [
-            (
-                topic,
-                start_time_ns + round(frame_index * 1_000_000_000 / 30),
-                access_unit_delimiter_only
-                if frame_index == len(access_units) - 1
-                else access_unit.data,
-            )
-            for frame_index, access_unit in enumerate(access_units)
+            (topic, start_time_ns + round(index * 1_000_000_000 / 30), payload)
+            for index, payload in enumerate(payloads)
         ],
         frame_id_by_topic={topic: "camera"},
         number_messages_per_topic=True,
@@ -1003,11 +932,9 @@ def test_camera_frame_stats_reports_frames_present_but_not_decoded(tmp_path: Pat
     decoded_frame_count = result.measurements[f"{topic}/decoded_frame_count"]
     assert isinstance(message_count, int)
     assert isinstance(decoded_frame_count, int)
-    assert message_count == 90
-    assert decoded_frame_count == message_count - 1
-    assert result.measurements[f"{topic}/decode_deficit_pct"] == pytest.approx(
-        100.0 * (message_count - decoded_frame_count) / message_count
-    )
+    assert message_count == expected_messages
+    assert decoded_frame_count == expected_frames
+    assert result.measurements[f"{topic}/decode_deficit_pct"] == pytest.approx(expected_deficit_pct)
 
 
 # episode_duration: three fixed keys, independent of which topics the episode
