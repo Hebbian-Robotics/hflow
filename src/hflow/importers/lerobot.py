@@ -614,9 +614,12 @@ class _TaskRegistry:
             )
             if text_column is None or "task_index" not in tasks_columns:
                 return {}
+            # Only IDs equal to a whole number can match an episode's integer
+            # task_index, the same rows ``"task_index" = <id>`` would compare equal.
             task_rows = connection.execute(
-                f'SELECT "task_index", "{text_column}" '
-                f"FROM read_parquet('{escaped_tasks_path}') WHERE \"task_index\" IS NOT NULL"
+                f'SELECT TRY_CAST("task_index" AS BIGINT), "{text_column}" '
+                f"FROM read_parquet('{escaped_tasks_path}') "
+                'WHERE TRY_CAST("task_index" AS DOUBLE) = TRY_CAST("task_index" AS BIGINT)'
             ).fetchall()
         finally:
             connection.close()
