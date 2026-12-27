@@ -183,6 +183,16 @@ class _SourceArchive:
     video_keys: tuple[str, ...]
     cache_dir: Path
     dataset: DatasetSource
+    #: ``meta/tasks.parquet`` of this source, read at most once and only if an
+    #: episode needs it.
+    task_registry: "_TaskRegistry" = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "task_registry",
+            _TaskRegistry(self.dataset.repo_id, self.dataset.revision, self.cache_dir),
+        )
 
     @property
     def fps(self) -> int | float:
@@ -1135,10 +1145,6 @@ def import_lerobot_dataset(
     episodes_converted = 0
 
     dataset_source = source_archive.dataset
-    # Read at most once for this source, and only if an episode needs it.
-    task_registry = _TaskRegistry(
-        dataset_source.repo_id, dataset_source.revision, source_archive.cache_dir
-    )
     for selected_episode_index in selected_episode_indexes:
         reused_episode = _try_reuse_completed_episode(
             storage,
@@ -1163,7 +1169,6 @@ def import_lerobot_dataset(
                 camera_keys=resolved_camera_keys,
                 numeric_schemas=numeric_schemas,
                 frames_per_second=source_archive.fps,
-                task_registry=task_registry,
             )
         )
         episodes_converted += 1
@@ -1200,7 +1205,6 @@ def _convert_single_episode(
     camera_keys: tuple[str, ...],
     numeric_schemas: dict[str, _NumericSchema],
     frames_per_second: int | float,
-    task_registry: _TaskRegistry | None = None,
 ) -> _PublishedEpisode:
     """Convert a single episode to canonical MCAP and publish it.
 
@@ -1277,11 +1281,7 @@ def _convert_single_episode(
         if "task_index" in column_names:
             first_task_index = episode_data_rows[0][column_names.index("task_index")]
             if first_task_index is not None:
-                if task_registry is None:
-                    task_registry = _TaskRegistry(
-                        dataset_source.repo_id, dataset_source.revision, cache_directory
-                    )
-                episode_task = task_registry.task(int(first_task_index))
+                episode_task = source_archive.task_registry.task(int(first_task_index))
 
     # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:
