@@ -1110,19 +1110,15 @@ def _measure_action_rate(episode: Episode, *, topics: Sequence[str]) -> CheckRes
     return CheckResult(measurements=measurements)
 
 
-@dataclass(frozen=True)
-class _ContentDigestIntermediates:
-    """The single 32-byte SHA-256 state for ``content_digest``.
-
-    Channels are walked in ``(topic, channel_id)`` order so the digest is
-    stable across container layouts, and the body composes the same way
-    the fact's single key advertises.
-    """
-
-    digest_hex: str
+_CONTENT_DIGEST_KEY = "content_digest"
 
 
-def _content_digest_intermediates(episode: Episode) -> _ContentDigestIntermediates:
+def _content_digest_keys(_episode: Episode) -> set[str]:
+    """The one statement of ``content_digest``'s measurement key set."""
+    return {_CONTENT_DIGEST_KEY}
+
+
+def _content_digest(episode: Episode) -> str:
     digest = hashlib.sha256()
     ordered_channels = sorted(
         episode.channels.values(), key=lambda info: (info.topic, info.channel_id)
@@ -1135,18 +1131,7 @@ def _content_digest_intermediates(episode: Episode) -> _ContentDigestIntermediat
             digest.update(int(log_time_ns).to_bytes(8, "big", signed=True))
             digest.update(len(payload).to_bytes(8, "big"))
             digest.update(payload)
-    return _ContentDigestIntermediates(digest_hex=digest.hexdigest())
-
-
-def _content_digest_keys(_episode: Episode) -> set[str]:
-    """The one statement of ``content_digest``'s measurement key set."""
-    return {"content_digest"}
-
-
-def _content_digest_value(key: str, inter: _ContentDigestIntermediates) -> MeasurementValue:
-    if key == "content_digest":
-        return inter.digest_hex
-    raise ValueError(f"content_digest has no branch for the key {key!r}")
+    return digest.hexdigest()
 
 
 async def content_digest(episode: Episode) -> CheckResult:
@@ -1170,12 +1155,7 @@ async def content_digest(episode: Episode) -> CheckResult:
 
 
 def _measure_content_digest(episode: Episode) -> CheckResult:
-    inter = _content_digest_intermediates(episode)
-    return CheckResult(
-        measurements={
-            key: _content_digest_value(key, inter) for key in sorted(_content_digest_keys(episode))
-        }
-    )
+    return CheckResult(measurements={_CONTENT_DIGEST_KEY: _content_digest(episode)})
 
 
 async def camera_stability(
