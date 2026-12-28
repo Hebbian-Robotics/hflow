@@ -2160,9 +2160,7 @@ def test_success_label_omitted_when_source_has_no_outcome_feature(
         pytest.param(
             "tasks-table-named-column", "stack the cups", id="tasks-table-with-a-task-column"
         ),
-        pytest.param(
-            "tasks-table-mixed-frames", "stack the cups", id="first-frame-task-wins"
-        ),
+        pytest.param("tasks-table-mixed-frames", "stack the cups", id="first-frame-task-wins"),
         pytest.param("task-index-without-table", "", id="task-index-without-a-tasks-table"),
         pytest.param("absent", "", id="no-task-anywhere-imports-with-an-empty-task"),
     ],
