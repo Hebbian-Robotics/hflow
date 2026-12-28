@@ -33,6 +33,7 @@ from huggingface_hub.errors import RemoteEntryNotFoundError
 from mcap.reader import make_reader
 from mcap.writer import Writer as McapWriter
 
+from hflow._sql_quoting import quote_sql_string
 from hflow.catalog import content_episode_id
 from hflow.ffmpeg import ffmpeg_path, ffmpeg_version, ffprobe_path
 from hflow.format import METADATA_RECORD_EPISODE, METADATA_RECORD_PROVENANCE
@@ -584,6 +585,18 @@ def _download_file(repo_id: str, revision: str, filename: str, cache_dir: Path) 
         ) from error
 
 
+def _source_parquet_relation(source_files: Sequence[Path]) -> str:
+    """A ``read_parquet`` call returning only the columns stored in ``source_files``.
+
+    By default DuckDB turns a ``key=value`` directory above a file into a column
+    that replaces a stored one of that name. The source cache sits under the
+    caller's output directory, so a ``task=pour`` directory there would replace
+    the labels in ``meta/tasks.parquet``.
+    """
+    quoted_files = ", ".join(quote_sql_string(str(source_file)) for source_file in source_files)
+    return f"read_parquet([{quoted_files}], union_by_name=true, hive_partitioning=false)"
+
+
 class _TaskRegistry:
     """The task texts of one import's ``meta/tasks.parquet``, read once on first use.
 
@@ -613,13 +626,13 @@ class _TaskRegistry:
             return {}
         import duckdb
 
-        escaped_tasks_path = str(tasks_path).replace("'", "''")
+        tasks_relation = _source_parquet_relation([tasks_path])
         connection = duckdb.connect()
         try:
             tasks_columns = [
                 column_description[0]
                 for column_description in connection.execute(
-                    f"SELECT * FROM read_parquet('{escaped_tasks_path}') LIMIT 0"
+                    f"SELECT * FROM {tasks_relation} LIMIT 0"
                 ).description
             ]
             text_column = next(
@@ -631,7 +644,7 @@ class _TaskRegistry:
             # task_index, the same rows ``"task_index" = <id>`` would compare equal.
             task_rows = connection.execute(
                 f'SELECT TRY_CAST("task_index" AS BIGINT), "{text_column}" '
-                f"FROM read_parquet('{escaped_tasks_path}') "
+                f"FROM {tasks_relation} "
                 'WHERE TRY_CAST("task_index" AS DOUBLE) = TRY_CAST("task_index" AS BIGINT)'
             ).fetchall()
         finally:
@@ -790,14 +803,7 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
     # Index of per-episode data windows across chunks. Every shard is one
     # relation: v3 splits episode metadata by size, so an episode and its
     # video window can sit in any file, not only the first (#293).
-    episode_metadata_relation = (
-        "read_parquet(["
-        + ", ".join(
-            "'" + str(episode_metadata_file).replace("'", "''") + "'"
-            for episode_metadata_file in episode_metadata_files
-        )
-        + "], union_by_name=true)"
-    )
+    episode_metadata_relation = _source_parquet_relation(episode_metadata_files)
     connection = duckdb.connect()
     try:
         # Column discovery first: the outcome aggregate is optional in v3
@@ -1267,14 +1273,14 @@ def _convert_single_episode(
     connection = duckdb.connect()
     try:
         # data window query uses `index` (row position in chunk file), not frame_index
-        escaped_data_path = str(local_data_path).replace("'", "''")
+        data_relation = _source_parquet_relation([local_data_path])
         index_column_name = (
             "index"
             if "index"
             in [
                 column_description[0]
                 for column_description in connection.execute(
-                    f"SELECT * FROM read_parquet('{escaped_data_path}') LIMIT 0"
+                    f"SELECT * FROM {data_relation} LIMIT 0"
                 ).description
             ]
             else "frame_index"
@@ -1282,7 +1288,7 @@ def _convert_single_episode(
         data_start_index = int(episode_row.data_from)
         data_end_index = int(episode_row.data_to)
         episode_data_rows = connection.execute(
-            f"SELECT * FROM read_parquet('{escaped_data_path}') "
+            f"SELECT * FROM {data_relation} "
             f"WHERE {index_column_name} >= {data_start_index} "
             f"AND {index_column_name} < {data_end_index} "
             f"ORDER BY {index_column_name}"

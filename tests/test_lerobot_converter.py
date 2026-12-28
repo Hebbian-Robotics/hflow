@@ -2165,6 +2165,36 @@ def test_task_label_comes_from_the_tasks_column_or_the_tasks_table(
 
 
 @pytest.mark.parametrize(
+    ("directory_name", "task_source", "expected_task"),
+    [
+        pytest.param("tasks=pour", "episodes-column", "push the block", id="episodes-column"),
+        pytest.param("task=pour", "tasks-table", "stack the cups", id="tasks-table-index"),
+        pytest.param(
+            "task=pour", "tasks-table-named-column", "stack the cups", id="tasks-table-column"
+        ),
+        # The frames name task 1. Task 0 is "push the block".
+        pytest.param("task_index=0", "tasks-table", "stack the cups", id="frame-task-index"),
+    ],
+)
+def test_import_under_a_key_value_directory_keeps_the_source_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory_name: str,
+    task_source: str,
+    expected_task: str,
+) -> None:
+    """DuckDB would read the directory as a partition column that replaces the source's own."""
+    from hflow.episode import Episode
+
+    output_dir = _import_success_label_corpus(
+        tmp_path / directory_name, monkeypatch, "none", task_source=task_source
+    )
+    (landing,) = (output_dir / "landing").glob("*.mcap")
+    with Episode(landing) as episode:
+        assert episode.metadata_records["episode/v1"]["task"] == expected_task
+
+
+@pytest.mark.parametrize(
     ("task_id_type", "tasks_table_rows", "expected_tasks"),
     [
         pytest.param(
