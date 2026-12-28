@@ -6,7 +6,7 @@ JPEG frames (``frames()``), a metadata dict (``metadata``) -- so user check
 functions run unchanged. Users who want none of it can open ``ep.path`` with
 the raw ``mcap`` package: the file is standard MCAP.
 
-Standard JointState arrays use ``hebbian-mcap``. The general
+Standard JointState, Imu and Odometry numeric fields use ``hebbian-mcap``. The general
 decoders use ``mcap-ros2-support`` for CDR, ``mcap-protobuf-support`` for
 protobuf and the standard library for JSON.
 """
@@ -29,7 +29,7 @@ import numpy as np
 from mcap.records import Attachment, Schema
 
 from hflow import video as video_module
-from hflow._joint_state import JointStates, ragged_field_error
+from hflow._mcap_buffers import JointStates, Telemetry, ragged_field_error
 from hflow._video_measurements._frame_integrity import cleanly_decoded_frame_indices
 from hflow.ffmpeg import ffmpeg_path, ffprobe_path
 from hflow.ffmpeg._binary import _ffmpeg_filter_script_flag
@@ -319,7 +319,7 @@ class ChannelData:
         info: TopicInfo,
         log_times: np.ndarray,
         publish_times: np.ndarray,
-        raw: list[bytes] | JointStates,
+        raw: list[bytes] | JointStates | Telemetry,
         decoder: RawDecoder | None,
     ) -> None:
         self.topic = topic
@@ -353,9 +353,9 @@ class ChannelData:
     @property
     def raw(self) -> list[bytes]:
         """Raw encoded message payloads. Does not decode."""
-        if isinstance(self._raw, JointStates):
+        if not isinstance(self._raw, list):
             # Once exposed, the mutable Python list owns all later reads.
-            self._raw = self._raw.channel.raw()
+            self._raw = self._raw.raw()
         return self._raw
 
     def iter_decoded(self) -> Iterator[Any]:
@@ -395,6 +395,9 @@ class ChannelData:
     def to_numpy(self, field: str | None = None) -> np.ndarray:
         """Stack one message field into an array of shape (n_messages, ...).
 
+        For ROS 2 CDR, use a dotted name for a nested numeric field,
+        such as ``linear_acceleration.x`` or ``pose.pose.position.x``.
+
         With ``field=None``, picks the field automatically: the numeric
         array field named ``position`` if present (the JointState case),
         otherwise the only numeric array field, otherwise the only numeric
@@ -402,7 +405,7 @@ class ChannelData:
         """
         if not self:
             raise ValueError(f"topic {self.topic!r} has no messages")
-        if isinstance(self._raw, JointStates):
+        if not isinstance(self._raw, list):
             numeric = self._raw.numeric_array(self.topic, field)
             if numeric is not None:
                 return numeric
@@ -433,12 +436,28 @@ class ChannelData:
                     f"fields; available fields: {_message_field_names(self.messages[0])}"
                 )
         else:
+            if self.info.message_encoding == "cdr" and "." in field:
+                return self._stack_nested_field(field)
             available = _message_field_names(self.messages[0])
             if field not in available:
                 raise KeyError(
                     f"field {field!r} not in topic {self.topic!r}; available: {available}"
                 )
-        values = [_message_field(message, field) for message in self.messages]
+        return self._numeric_values(
+            field, [_message_field(message, field) for message in self.messages]
+        )
+
+    def _stack_nested_field(self, field: str) -> np.ndarray:
+        values = self.messages
+        for name in field.split("."):
+            # Restrict traversal to recorded fields, including after a caller
+            # has materialized or modified the Python messages.
+            if name not in getattr(values[0], "__slots__", ()):
+                raise KeyError(f"field {field!r} not in topic {self.topic!r}")
+            values = [getattr(value, name) for value in values]
+        return self._numeric_values(field, values)
+
+    def _numeric_values(self, field: str, values: list[Any]) -> np.ndarray:
         try:
             array = np.asarray(values)
         except ValueError as error:
@@ -468,11 +487,13 @@ class ChannelData:
         columns: dict[str, Any] = {
             "log_time_ns": pyarrow.array(self._log_times, type=pyarrow.int64())
         }
-        if isinstance(self._raw, JointStates):
-            columns.update(self._raw.arrow_columns())
-            return pyarrow.table(columns)
         if not self:
             return pyarrow.table(columns)
+        if not isinstance(self._raw, list):
+            projected = self._raw.arrow_columns()
+            if projected is not None:
+                columns.update(projected)
+                return pyarrow.table(columns)
         # JSON objects can carry a key on any message, and the first sample of
         # a field may be null, empty, or nested. Typing the column from message
         # 0 drops every later value (#656).
@@ -655,7 +676,7 @@ class Episode:
 
     def _load_channel(
         self, info: TopicInfo
-    ) -> tuple[np.ndarray, np.ndarray, list[bytes] | JointStates]:
+    ) -> tuple[np.ndarray, np.ndarray, list[bytes] | JointStates | Telemetry]:
         if isinstance(self._reader, PythonMcapEpisodeReader):
             joints = self._reader.joint_states(info)
             if joints is not None:
@@ -670,11 +691,24 @@ class Episode:
             log_time_parts.append(batch.log_times)
             publish_time_parts.append(batch.publish_times)
             raw.extend(batch.data)
+        payloads: list[bytes] | Telemetry = raw
+        if (
+            info.message_encoding == "cdr"
+            and info.schema_encoding == "ros2msg"
+            and info.schema_name
+            in {
+                "sensor_msgs/msg/Imu",
+                "sensor_msgs/Imu",
+                "nav_msgs/msg/Odometry",
+                "nav_msgs/Odometry",
+            }
+        ):
+            payloads = Telemetry(info.schema_name, info.schema_data, raw)
         empty = np.asarray([], dtype=np.int64)
         return (
             np.concatenate(log_time_parts) if log_time_parts else empty,
             np.concatenate(publish_time_parts) if publish_time_parts else empty,
-            raw,
+            payloads,
         )
 
     def _channel_log_times(self, channel_id: int) -> np.ndarray:

@@ -17,6 +17,7 @@ reference points, not targets or claims about HFlow.
 
 | Workload | Measured result | Why it matters |
 | --- | --- | --- |
+| [Indexed MCAP reads](#indexed-mcap-reads) | **1.95× faster** to read all 354,926 messages in a 2 GB canonical episode | Measures batch delivery including Python payloads and NumPy timestamps |
 | Six-camera real footage | **48-50.5% less video payload** than the source JPEG payloads | Quantifies the storage effect without relying on synthetic test patterns |
 | One-camera 1080p30 evidence pass | **4.90 s median** to inspect every frame of a 30 s episode | Establishes the cold `camera_frame_stats` cost without mixing in transform or cache time |
 | Four-camera synthetic training windows | **2.42x fewer chunk fetches** than per-topic chunking | Shows how grouping topics by read pattern reduces sample assembly work |
@@ -98,6 +99,84 @@ Python path even with the new wheel. Wall time varies with host load.
 Run `uv run --locked python benchmarks/telemetry_benchmark.py` to measure
 the current reader and Python message controls. The 0.2.0 column records
 the pre-integration baseline.
+
+## Indexed MCAP reads
+
+The [reader benchmark](../benchmarks/reader_benchmark.py) measures each
+operation from a fresh reader. These are median process CPU milliseconds
+over five runs after one warm-up on a shared AMD EPYC 9B14 Linux host
+with CPython 3.12.13, NumPy 2.5.5 and `mcap` 1.7.0. The baseline used
+HFlow at `1b81bc0` with `hebbian-mcap` 0.2.1. The new implementation
+used the 0.2.2 Linux release build. The operating system cached file data.
+The results exclude network access, transformation and video decoding.
+
+| Recording and operation | Messages | 0.2.1 (ms) | 0.2.2 (ms) |
+| --- | ---: | ---: | ---: |
+| EgoDemo canonical, integrity check | 354,926 | 4,080.28 | 454.51 |
+| EgoDemo canonical, all channels | 354,926 | 2,145.27 | 1,102.27 |
+| EgoDemo canonical, head pose | 16,901 | 576.65 | 165.85 |
+| EgoDemo canonical, head pose for one second | 30 | 11.19 | 1.59 |
+| EgoDemo canonical, left head camera | 16,901 | 918.78 | 357.74 |
+| EgoDemo canonical, left head camera for one second | 30 | 11.51 | 1.86 |
+| ROBOTIS, all channels | 8,313 | 58.24 | 44.92 |
+| ROBOTIS, joint states | 2,267 | 28.06 | 16.64 |
+
+The four-camera EgoDemo canonical file has 23 channels, 736 checksummed
+chunks and 2,002,102,447 bytes. The scan reads the indexed message stream
+and checks stored chunk CRCs. Allocation patterns affect the absolute
+timings. An earlier experiment on this host measured 2,148 ms for the
+Python scan. ROBOTIS had no chunk CRCs, so the table omits its integrity
+timing. The one-second windows start at the midpoint of the recording.
+Separate parity checks compared every topic, channel ID, batch boundary,
+payload and timestamp against the Python reader on the source, canonical
+and ROBOTIS files. Rebuilding the canonical file preserved its SHA-256.
+
+Use the [ROBOTIS sample](#manipulation-footage-for-the-chunk-floor) or
+follow the [EgoDemo access instructions](./how-to/run-egosuite-hand-evaluation.md).
+The EgoDemo source is `EgoProStandard-body/mcap/Return Meeting Table Clutter to Place/08526909-8bd3-4f60-9765-75a0af9254d3.mcap`
+with SHA-256 `fa70f8de6b50f934af1e7b7c2f313a765f500fac074dc3df621507ce0bf5d49f`.
+Set `EGO_SOURCE` to the local file and allow 2 GB for the new canonical file.
+
+```bash
+mkdir -p data
+output_dir=$(mktemp -d data/mcap-reader.XXXXXXXX)
+uv run --locked python - "$EGO_SOURCE" "$output_dir/ego-canonical.mcap" <<'PYTHON'
+import sys
+from hflow.transform import write_canonical_episode
+write_canonical_episode(sys.argv[1], sys.argv[2])
+PYTHON
+uv run --locked python benchmarks/reader_benchmark.py \
+  --input "$output_dir/ego-canonical.mcap" \
+  --topic /pose/head --topic /sensor/camera/head_left/video
+```
+
+### Recorded IMU and odometry
+
+These measurements compare two ways to read a numeric field with 0.2.2.
+The first materializes `.messages` and calls `.to_numpy(field)`. The
+second calls `.to_numpy(field)` directly. Both open a fresh episode and
+read the channel. The script checks that the arrays agree.
+
+| Recorded ROS 2 field | Messages | Via objects (ms) | Direct (ms) |
+| --- | ---: | ---: | ---: |
+| IMU `linear_acceleration.x` | 144,706 | 3,149.65 | 209.52 |
+| Odometry `pose.pose.position.x` | 72,380 | 2,489.02 | 160.00 |
+
+The [campus drive](https://huggingface.co/datasets/OneLegend/av-campus-drives/tree/main/av-20261023T205524/bag)
+was a ROS 2 SQLite bag. The conversion copied each topic's CDR payloads
+unchanged into a separate zstd MCAP, ordered by timestamp and row ID,
+using the recording timestamp for both MCAP times. The bag supplied type
+names only. The numeric projection matched dynamic decoding for all 37
+IMU and 85 odometry doubles per sample using the standard definitions.
+Repeating with schemas from a [second recording](https://huggingface.co/datasets/OneLegend/av-campus-drives/tree/main/campus_2026-10-23_00-10/bag)
+gave identical values. No recordings are distributed with HFlow.
+
+```bash
+uv run --locked python benchmarks/reader_benchmark.py \
+  --input imu.mcap --topic /xsens/imu/data --field linear_acceleration.x
+uv run --locked python benchmarks/reader_benchmark.py \
+  --input odometry.mcap --topic /odometry/filtered --field pose.pose.position.x
+```
 
 ## Camera evidence: cold per-frame throughput (issue #365)
 

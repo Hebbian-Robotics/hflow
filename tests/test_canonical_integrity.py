@@ -13,6 +13,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from mcap.writer import Writer
 from reuse_test_helpers import corrupt_first_chunk_crc, corrupt_zstd_chunk_payload
 
 import hflow
@@ -28,6 +29,34 @@ from hflow.stage_execution import process_stage_batch
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
 SPEC = SyntheticEpisodeSpec(duration_s=2.0, cameras=())
+
+
+def test_unindexed_integrity_still_checks_the_data_section_crc(tmp_path: Path) -> None:
+    path = tmp_path / "unindexed.mcap"
+    with path.open("wb") as stream:
+        writer = Writer(stream, use_chunking=False, enable_data_crcs=True)
+        writer.start()
+        channel = writer.register_channel("/state", "json", 0)
+        writer.add_message(channel, 1, b'{"state":1}', 1)
+        writer.finish()
+
+    assert verify_canonical_integrity(path) == (True, None)
+    path.write_bytes(path.read_bytes().replace(b'{"state":1}', b'{"state":2}'))
+    assert verify_canonical_integrity(path) == (False, CANONICAL_CRC_MISMATCH_REASON)
+
+
+def test_missing_summary_channel_is_a_reader_error_even_with_a_valid_crc(tmp_path: Path) -> None:
+    path = tmp_path / "missing-channel.mcap"
+    with path.open("wb") as stream:
+        writer = Writer(stream, repeat_channels=False)
+        writer.start()
+        channel = writer.register_channel("/state", "json", 0)
+        writer.add_message(channel, 1, b"1", 1)
+        writer.finish()
+
+    with pytest.raises(KeyError) as raised:
+        verify_canonical_integrity(path)
+    assert raised.value.args == (channel,)
 
 
 @pytest.fixture
