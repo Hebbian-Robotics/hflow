@@ -2165,20 +2165,40 @@ def test_task_label_comes_from_the_tasks_column_or_the_tasks_table(
 
 
 @pytest.mark.parametrize(
-    ("has_tasks_table", "expected_tasks"),
+    ("task_id_type", "tasks_table_rows", "expected_tasks"),
     [
         pytest.param(
-            True,
+            "INTEGER",
+            [(3, "stack the cups"), (7, "push the block")],
             ["push the block", "stack the cups", "push the block", ""],
             id="one-tasks-table-for-every-episode",
         ),
-        pytest.param(False, ["", "", "", ""], id="no-tasks-table"),
+        # Truncating or rounding a fractional ID would give task 7 or 12 the wrong label.
+        pytest.param(
+            "DOUBLE",
+            [
+                (7.5, "wrong task"),
+                (7.0, "push the block"),
+                (3.0, "stack the cups"),
+                (12.5, "another task"),
+            ],
+            ["push the block", "stack the cups", "push the block", ""],
+            id="fractional-ids-match-no-episode",
+        ),
+        pytest.param(
+            "VARCHAR",
+            [("7.0", "push the block"), ("3.0", "stack the cups")],
+            ["push the block", "stack the cups", "push the block", ""],
+            id="whole-number-ids-stored-as-text",
+        ),
+        pytest.param(None, [], ["", "", "", ""], id="no-tasks-table"),
     ],
 )
 def test_episodes_without_a_tasks_column_label_each_episode_by_its_task_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    has_tasks_table: bool,
+    task_id_type: str | None,
+    tasks_table_rows: list[tuple[int | float | str, str]],
     expected_tasks: list[str],
 ) -> None:
     """Several episodes share one task table: sparse IDs, a repeated ID, and an ID it lacks."""
@@ -2219,12 +2239,13 @@ def test_episodes_without_a_tasks_column_label_each_episode_by_its_task_id(
                 f"TO '{quoted_path}.rewritten' (FORMAT parquet)"
             )
             Path(f"{path}.rewritten").replace(path)
-        if has_tasks_table:
+        if task_id_type is not None:
             tasks_path = str(corpus_root / "meta" / "tasks.parquet").replace("'", "''")
             connection.execute(
-                "COPY (SELECT * FROM (VALUES (3, 'stack the cups'), (7, 'push the block')) "
-                f"AS t(task_index, \"__index_level_0__\")) TO '{tasks_path}' (FORMAT parquet)"
+                f'CREATE TABLE tasks (task_index {task_id_type}, "__index_level_0__" VARCHAR)'
             )
+            connection.executemany("INSERT INTO tasks VALUES (?, ?)", tasks_table_rows)
+            connection.execute(f"COPY tasks TO '{tasks_path}' (FORMAT parquet)")
     finally:
         connection.close()
     stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
