@@ -8,18 +8,20 @@ use, cannot.
 """
 
 import json
-from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
-from mcap.writer import CompressionType
+from mcap.stream_reader import CRCValidationError
 from mcap.writer import Writer as StockWriter
+from reuse_test_helpers import corrupt_first_chunk_crc, corrupt_zstd_chunk_payload
+from zstandard import ZstdError
 
 from hflow.episode import Episode
 from hflow.format import METADATA_RECORD_EPISODE
 from hflow.ingest_ledger import IngestFailureKind, classify_ingest_failure
-from hflow.reader import EpisodeReader, PythonMcapEpisodeReader, open_reader
+from hflow.reader import open_reader
 from hflow.transform import SourceNotConforming, write_canonical_episode
 
 SHARED_TOPIC = "/status"
@@ -119,299 +121,141 @@ def test_episode_addresses_channels_by_id(dual_channel_source: Path) -> None:
         assert json_channel.messages == [json.loads(payload) for payload in JSON_PAYLOADS]
 
         cdr_channel = episode.channel(by_encoding["cdr"].channel_id)
+        assert cdr_channel.raw == CDR_PAYLOADS
         assert [message.data for message in cdr_channel.messages] == [
             bool(payload[-1]) for payload in CDR_PAYLOADS
         ]
 
 
 def _write_two_topic_mcap(
-    path: Path,
-    target_payloads: list[bytes],
-    camera_payloads: list[bytes],
-    **writer_kwargs: Any,
+    path: Path, *, indexed: bool = True, statistics: bool = True
 ) -> tuple[int, int]:
-    """Write a small ``/target`` channel and a large ``/camera`` channel.
-
-    The default small chunk size keeps the two streams in separate chunks,
-    the layout where an early topic filter can skip unrelated data. Returns
-    the two channel ids in registration order.
-    """
-    writer_kwargs.setdefault("chunk_size", 1024)
+    """Write the camera first so its chunk can be damaged independently."""
     with path.open("wb") as stream:
-        writer = StockWriter(stream, compression=CompressionType.NONE, **writer_kwargs)
-        writer.start(profile="", library="test")
-        target_channel_id = writer.register_channel(
-            topic="/target", message_encoding="json", schema_id=0
+        writer = StockWriter(
+            stream,
+            chunk_size=1,
+            use_chunking=indexed,
+            use_statistics=statistics,
+            use_summary_offsets=indexed,
+            repeat_channels=indexed,
+            repeat_schemas=indexed,
         )
-        camera_channel_id = writer.register_channel(
-            topic="/camera", message_encoding="json", schema_id=0
-        )
-        for index, payload in enumerate(target_payloads):
-            writer.add_message(
-                target_channel_id, log_time=1 + index, data=payload, publish_time=1 + index
-            )
-        for index, payload in enumerate(camera_payloads):
-            writer.add_message(
-                camera_channel_id, log_time=10 + index, data=payload, publish_time=10 + index
-            )
+        writer.start()
+        camera = writer.register_channel("/camera", "json", 0)
+        target = writer.register_channel("/target", "json", 0)
+        writer.add_message(camera, log_time=1, data=b"42", publish_time=1)
+        writer.add_message(target, log_time=11, data=b"1", publish_time=7)
+        writer.add_message(target, log_time=10, data=b"0", publish_time=9)
+        writer.add_message(target, log_time=11, data=b"2", publish_time=6)
         writer.finish()
-    return target_channel_id, camera_channel_id
+    return target, camera
 
 
-def _trace_mcap_iter_messages(
-    hflow_reader: EpisodeReader, monkeypatch: pytest.MonkeyPatch
-) -> tuple[list[Any], list[str]]:
-    """Record the ``topics`` argument HFlow passes to the stock mcap reader
-    and the topic of every message that crosses that library boundary."""
-    assert isinstance(hflow_reader, PythonMcapEpisodeReader)
-    mcap_reader = hflow_reader._reader
-    original_iter_messages = mcap_reader.iter_messages
-    topics_passed: list[Any] = []
-    topics_yielded: list[str] = []
-
-    def traced_iter_messages(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        topics_passed.append(kwargs.get("topics", args[0] if args else None))
-        for schema, channel, message in original_iter_messages(*args, **kwargs):
-            topics_yielded.append(channel.topic)
-            yield schema, channel, message
-
-    monkeypatch.setattr(mcap_reader, "iter_messages", traced_iter_messages)
-    return topics_passed, topics_yielded
-
-
-def test_channel_read_is_constrained_to_the_requested_topic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Reading one small channel must not pull a large unrelated stream
-    through the underlying MCAP reader: the channel's topic is passed down,
-    so only that topic's messages cross the library boundary."""
-    path = tmp_path / "two_topics.mcap"
-    target_payload = b"t" * 4096
-    camera_payloads = [bytes([65 + index]) * 4096 for index in range(8)]
-    _write_two_topic_mcap(path, [target_payload], camera_payloads)
+def test_channel_selection_skips_an_unrelated_damaged_chunk(tmp_path: Path) -> None:
+    path = tmp_path / "damaged-camera.mcap"
+    target_id, camera_id = _write_two_topic_mcap(path)
+    corrupt_zstd_chunk_payload(path)
 
     with Episode(path) as episode:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(episode._reader, monkeypatch)
-        channel = episode.channel("/target")
-        assert channel.raw == [target_payload]
-        assert channel.timestamps.tolist() == [1]
-        assert topics_passed == [["/target"]]
-        assert topics_yielded == ["/target"]
+        target = episode.channel("/target")
+        assert target.raw == [b"0", b"1", b"2"]
+        assert target.timestamps.tolist() == [10, 11, 11]
+        assert target.publish_times.tolist() == [9, 7, 6]
+
+        batches = episode.iter_decoded_batches(channel_ids=[target_id, 9999])
+        assert [message for batch in batches for message in batch.messages] == [0, 1, 2]
+        with pytest.raises((ValueError, ZstdError), match=r"(?i)zstd|frame|decompress"):
+            episode.channel(camera_id)
 
 
-def test_shared_topic_channel_read_keeps_channel_id_selection(
-    dual_channel_source: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The topic constraint narrows the read but never replaces channel-id
-    selection: with two channels on one topic, the MCAP reader receives the
-    shared topic, yields both channels, and exactly the requested channel's
-    messages come back."""
-    with Episode(dual_channel_source) as episode:
-        by_encoding = {info.message_encoding: info for info in episode.channels.values()}
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(episode._reader, monkeypatch)
-        cdr_channel = episode.channel(by_encoding["cdr"].channel_id)
-        assert topics_passed == [[SHARED_TOPIC]]
-        assert set(topics_yielded) == {SHARED_TOPIC}
-        assert cdr_channel.channel_id == by_encoding["cdr"].channel_id
-        assert cdr_channel.raw == CDR_PAYLOADS
+def test_empty_or_disjoint_filters_leave_damaged_chunks_unread(tmp_path: Path) -> None:
+    path = tmp_path / "empty-selection.mcap"
+    _, camera_id = _write_two_topic_mcap(path)
+    corrupt_zstd_chunk_payload(path)
 
-
-def test_decoded_batches_by_channel_id_derive_the_topic_filter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``Episode.channel()`` passes its topic explicitly, but
-    ``iter_decoded_batches(channel_ids=...)`` still reaches the reader with
-    ``topics=None`` -- the reader itself must derive the topic filter from
-    the channel ids so the underlying read narrows to the requested stream."""
-    path = tmp_path / "two_topics_decoded.mcap"
-    target_payloads = [json.dumps({"joint": index}).encode() for index in range(2)]
-    camera_payloads = [json.dumps({"pad": "y" * 4096}).encode() for _ in range(8)]
-    target_channel_id, _ = _write_two_topic_mcap(path, target_payloads, camera_payloads)
-
-    with Episode(path) as episode:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(episode._reader, monkeypatch)
-        batches = list(episode.iter_decoded_batches(channel_ids=[target_channel_id]))
-        assert [message for batch in batches for message in batch.messages] == [
-            {"joint": 0},
-            {"joint": 1},
-        ]
-        assert topics_passed == [["/target"]]
-        assert topics_yielded == ["/target", "/target"]
-
-
-def test_an_explicit_topic_filter_is_never_replaced_by_the_derived_one(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The derivation fires only when the caller left ``topics`` unset.
-
-    ``Episode.channel()`` passes both a topic and a channel id (#475), so if
-    the ``topics is None`` condition were dropped, the caller's explicit
-    filter would be silently replaced by one derived from the channel ids.
-    For that caller the two agree, which is why deleting the condition left
-    the whole suite green. Asking for one topic while naming a channel on a
-    different one is what separates them: the reader must receive what the
-    caller asked for, and yield nothing, rather than quietly reading the
-    other stream instead.
-    """
-    path = tmp_path / "two_topics_explicit.mcap"
-    _, camera_channel_id = _write_two_topic_mcap(path, [b"t" * 16], [b"c" * 16])
-
-    with Episode(path) as episode:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(episode._reader, monkeypatch)
-        batches = list(
-            episode._reader.iter_batches(topics=["/target"], channel_ids=[camera_channel_id])
-        )
-
-    assert topics_passed == [["/target"]]
-    assert topics_yielded == ["/target"]
-    assert batches == []
-
-
-def test_channel_id_read_without_a_summary_falls_back_to_a_full_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A file with no summary section cannot map channel ids to topics, so a
-    channel-id read falls back to the unconstrained scan instead of refusing,
-    and the channel-id filter still selects the right messages. A truncated
-    file is deliberately not this case: ``channels()`` raises mcap's
-    ``RecordLengthLimitExceeded`` rather than ``ValueError``, and any read of
-    such a file surfaces the same error, so damage stays loud."""
-    path = tmp_path / "unindexed.mcap"
-    target_payload = b'{"v": 1}'
-    target_channel_id, _ = _write_two_topic_mcap(
-        path,
-        [target_payload],
-        [b"y" * 4096 for _ in range(8)],
-        use_chunking=False,
-        use_statistics=False,
-        use_summary_offsets=False,
-        repeat_channels=False,
-        repeat_schemas=False,
-    )
-
-    reader = open_reader(path)
-    try:
-        with pytest.raises(ValueError, match="no MCAP summary section"):
-            reader.channels()
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(reader, monkeypatch)
-        batches = list(reader.iter_batches(channel_ids=[target_channel_id]))
-        assert [payload for batch in batches for payload in batch.data] == [target_payload]
-        assert [batch.topic for batch in batches] == ["/target"]
-        assert topics_passed == [None]
-        assert set(topics_yielded) == {"/target", "/camera"}
-    finally:
-        reader.close()
-
-
-def test_empty_channel_ids_or_topics_skips_reading_entirely(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An empty channel_ids or empty topics selection yields nothing immediately
-    without calling the underlying MCAP reader or scanning any messages."""
-    path = tmp_path / "empty_selection.mcap"
-    _write_two_topic_mcap(path, [b"t" * 16], [b"c" * 16])
-
-    reader = open_reader(path)
-    try:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(reader, monkeypatch)
-
+    with closing(open_reader(path)) as reader:
         assert list(reader.iter_batches(channel_ids=[])) == []
-        assert topics_passed == []
-        assert topics_yielded == []
-
         assert list(reader.iter_batches(topics=[])) == []
-        assert topics_passed == []
-        assert topics_yielded == []
-    finally:
-        reader.close()
+        assert list(reader.iter_batches(channel_ids=[9999])) == []
+        assert list(reader.iter_batches(topics=["/target"], channel_ids=[camera_id])) == []
 
 
-def test_indexed_read_with_unknown_channel_id_skips_reading_entirely(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("statistics", [False, True])
+def test_channel_selection_without_repeated_channels(tmp_path: Path, statistics: bool) -> None:
+    path = tmp_path / "unindexed.mcap"
+    target_id, _ = _write_two_topic_mcap(path, indexed=False, statistics=statistics)
+
+    with closing(open_reader(path)) as reader:
+        if statistics:
+            assert reader.channels() == {}
+        else:
+            with pytest.raises(ValueError, match="no MCAP summary section"):
+                reader.channels()
+        batches = list(reader.iter_batches(channel_ids=[target_id]))
+        assert [(batch.topic, batch.channel_id, batch.data) for batch in batches] == [
+            ("/target", target_id, [b"0", b"1", b"2"])
+        ]
+        assert list(reader.iter_batches(channel_ids=[9999])) == []
+
+
+def test_chunk_crc_validation_is_opt_in(tmp_path: Path) -> None:
+    path = tmp_path / "bad-crc.mcap"
+    _, camera_id = _write_two_topic_mcap(path)
+    corrupt_first_chunk_crc(path)
+
+    with closing(open_reader(path)) as reader:
+        assert [batch.data for batch in reader.iter_batches(channel_ids=[camera_id])] == [[b"42"]]
+    with (
+        closing(open_reader(path, validate_crcs=True)) as reader,
+        pytest.raises(CRCValidationError),
+    ):
+        list(reader.iter_batches(channel_ids=[camera_id]))
+
+
+def test_batch_windows_include_start_and_exclude_end(tmp_path: Path) -> None:
+    path = tmp_path / "bounds.mcap"
+    _write_two_topic_mcap(path)
+    with closing(open_reader(path)) as reader:
+        assert [batch.data for batch in reader.iter_batches(start_ns=10, end_ns=11)] == [[b"0"]]
+        assert list(reader.iter_batches(start_ns=11, end_ns=11)) == []
+        wide = reader.iter_batches(topics=["/target"], start_ns=-1, end_ns=2**64)
+        assert [batch.data for batch in wide] == [[b"0", b"1", b"2"]]
+
+
+@pytest.mark.parametrize(
+    ("messages", "size", "expected"),
+    [
+        (-1, 100, [[b"0"], [b"1"], [b"2"]]),
+        (100, -1, [[b"0"], [b"1"], [b"2"]]),
+        (100, 2, [[b"0", b"1"], [b"2"]]),
+    ],
+)
+def test_batch_limits_flush_after_adding_the_message(
+    tmp_path: Path, messages: int, size: int, expected: list[list[bytes]]
 ) -> None:
-    """When an indexed file has a summary section and channel_ids names only
-    channels not present in the summary, iter_batches yields nothing immediately
-    without calling the underlying MCAP reader or scanning the file."""
-    path = tmp_path / "unknown_channel.mcap"
-    target_channel_id, camera_channel_id = _write_two_topic_mcap(
-        path, [b"t" * 16 for _ in range(2)], [b"c" * 16 for _ in range(8)]
-    )
-    unknown_channel_id = max(target_channel_id, camera_channel_id) + 9999
-
-    reader = open_reader(path)
-    try:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(reader, monkeypatch)
-
-        # Querying an unknown channel id on an indexed file does not scan
-        assert list(reader.iter_batches(channel_ids=[unknown_channel_id])) == []
-        assert topics_passed == []
-        assert topics_yielded == []
-
-        # Combining a known channel with an unknown channel still narrows to the known channel's topic
-        topics_passed.clear()
-        topics_yielded.clear()
-        batches = list(reader.iter_batches(channel_ids=[target_channel_id, unknown_channel_id]))
-        assert len(batches) == 1
-        assert batches[0].channel_id == target_channel_id
-        assert topics_passed == [["/target"]]
-        assert topics_yielded == ["/target", "/target"]
-    finally:
-        reader.close()
+    path = tmp_path / "limits.mcap"
+    _write_two_topic_mcap(path)
+    with closing(open_reader(path)) as reader:
+        batches = reader.iter_batches(
+            topics=["/target"], batch_max_messages=messages, batch_max_bytes=size
+        )
+        assert [batch.data for batch in batches] == expected
 
 
-def test_unindexed_read_with_unknown_channel_id_falls_back_to_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("log_time", "publish_time"), [(2**63, 1), (1, 2**63)])
+def test_timestamps_outside_signed_nanoseconds_never_wrap(
+    tmp_path: Path, log_time: int, publish_time: int
 ) -> None:
-    """An unindexed file without a summary section falls back to an unconstrained
-    scan when channel_ids is given, even if the channel id turns out to be absent."""
-    path = tmp_path / "unindexed_absent.mcap"
-    target_channel_id, camera_channel_id = _write_two_topic_mcap(
-        path,
-        [b"t" * 16],
-        [b"c" * 16],
-        use_chunking=False,
-        use_statistics=False,
-        use_summary_offsets=False,
-        repeat_channels=False,
-        repeat_schemas=False,
-    )
-    unknown_channel_id = max(target_channel_id, camera_channel_id) + 9999
-
-    reader = open_reader(path)
-    try:
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(reader, monkeypatch)
-        assert list(reader.iter_batches(channel_ids=[unknown_channel_id])) == []
-        assert topics_passed == [None]
-        assert set(topics_yielded) == {"/target", "/camera"}
-    finally:
-        reader.close()
-
-
-def test_summary_without_repeated_channels_falls_back_to_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A file with a summary section but no repeated channel records (repeat_channels=False)
-    returns {} for channels(); iter_batches falls back to scanning instead of dropping real channels."""
-    path = tmp_path / "summary_no_channels.mcap"
-    target_channel_id, _ = _write_two_topic_mcap(
-        path,
-        [b"t" * 16],
-        [b"c" * 16],
-        use_chunking=False,
-        repeat_channels=False,
-    )
-
-    reader = open_reader(path)
-    try:
-        assert reader.channels() == {}
-        topics_passed, topics_yielded = _trace_mcap_iter_messages(reader, monkeypatch)
-        batches = list(reader.iter_batches(channel_ids=[target_channel_id]))
-        assert len(batches) == 1
-        assert batches[0].channel_id == target_channel_id
-        assert topics_passed == [None]
-        assert set(topics_yielded) == {"/target", "/camera"}
-    finally:
-        reader.close()
+    path = tmp_path / "overflow.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream)
+        writer.start()
+        channel_id = writer.register_channel("/target", "json", 0)
+        writer.add_message(channel_id, log_time, b"0", publish_time)
+        writer.finish()
+    with closing(open_reader(path)) as reader, pytest.raises(OverflowError):
+        list(reader.iter_batches())
 
 
 def test_episode_streams_several_decoded_channels_in_bounded_batches(

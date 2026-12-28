@@ -333,22 +333,36 @@ handles video processing. Linux defaults to a verified FFmpeg build.
 [Environment overrides](./ENVIRONMENT.md#runtime-configuration) allow
 operator-managed binaries.
 
-The [reader](../src/hflow/reader.py) returns encoded payloads and NumPy
-timestamps in channel batches. [Episode](../src/hflow/episode.py) normally
-decodes CDR, protobuf or JSON above that interface. For a standard ROS 2
-`JointState` channel, `Episode.channel()` uses `hebbian-mcap` to load
-an ordered snapshot. Rust verifies the schema and decodes the numeric
-sequences on demand. HFlow's [adapter](../src/hflow/_joint_state.py) maps
-the resulting buffers to NumPy arrays or optional Arrow lists. HFlow
-also handles resampling.
+The [reader](../src/hflow/reader.py) streams indexed chunks through
+`hebbian-mcap`. Rust selects chunks by topic, channel ID and log-time window,
+orders equal timestamps by file position and returns encoded payloads in
+per-channel batches. The [buffer adapter](../src/hflow/_mcap_buffers.py)
+checks that unsigned MCAP timestamps fit signed NumPy nanoseconds.
 
-HFlow falls back to the Python reader for unsupported layouts and data
-exceeding the native reader's buffer limit. Accessing `.raw` or `.messages`,
-or consuming `.iter_decoded()`, materializes a Python list of payloads.
-Subsequent numeric reads use the Python decoder. The streaming batch API
-and full integrity scan retain their existing behavior.
-The [telemetry benchmark](./BENCHMARKS.md#dense-ros-2-telemetry)
-measures each numeric accessor from a fresh episode.
+Python still handles summaries for metadata access, attachments and strict
+source reads. A missing or incomplete index, an excessive overlap between
+chunks, or a replaced path can prevent native streaming. HFlow chooses the
+Python reader before yielding the first batch. A later stream failure
+propagates so callers never see a replayed prefix.
+
+The check lane scans indexed chunks in Rust, decompresses them and checks
+stored chunk CRCs and message references. On a validation error or an
+unsupported layout it retries with the strict Python reader. This preserves
+the distinction between CRC failures, zstd errors and infrastructure failures.
+Unindexed files retain the sequential reader's data section CRC checks.
+
+[Episode](../src/hflow/episode.py) decodes general CDR, protobuf and JSON
+messages on demand. Rust verifies recorded ROS 2 definitions before decoding
+standard `JointState`, `Imu` and `Odometry` numeric fields. Use
+`channel.to_numpy("linear_acceleration.x")` for IMU samples or
+`channel.to_numpy("pose.pose.position.x")` for odometry. Dotted CDR field
+paths also work through the Python decoder. Arrow retains its top-level
+column policy, including the IMU covariance arrays.
+
+Accessing `.raw`, `.messages` or `.iter_decoded()` exposes Python payloads.
+Later numeric reads use those objects so that caller mutations remain visible.
+See the [reader benchmarks](./BENCHMARKS.md#indexed-mcap-reads) for
+measurements on camera and sensor recordings.
 
 ## Tenancy
 

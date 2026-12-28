@@ -2,8 +2,7 @@
 
 :class:`EpisodeReader` groups raw payloads and timestamp arrays by channel ID.
 ``channels()`` represents every channel. The convenience view ``topics()``
-refuses a file when several channels share a topic. A native backend can
-implement the same protocol without a Python callback for each message.
+refuses a file when several channels share a topic. Indexed reads cross the Rust boundary once per batch.
 
 Guarantees:
 
@@ -16,7 +15,7 @@ Guarantees:
 import inspect
 import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -28,7 +27,7 @@ from mcap.records import Attachment, Metadata
 from mcap.stream_reader import CRCValidationError
 from zstandard import ZstdError
 
-from hflow._joint_state import JointStates
+from hflow._mcap_buffers import JointStates, signed_timestamps
 
 logger = logging.getLogger(__name__)
 
@@ -151,11 +150,20 @@ class EpisodeReader(Protocol):
         ...
 
 
+def _native_window(start_ns: int | None, end_ns: int | None) -> bool:
+    return (
+        (start_ns is None or 0 <= start_ns < 2**64)
+        and (end_ns is None or 0 <= end_ns < 2**64)
+        and (start_ns is None or end_ns is None or start_ns <= end_ns)
+    )
+
+
 class PythonMcapEpisodeReader:
-    """Read batches with ``mcap`` and standard JointState snapshots with ``hebbian-mcap``."""
+    """Read MCAP summaries and use Rust for indexed batches and numeric snapshots."""
 
     def __init__(self, path: Path | str, *, validate_crcs: bool = False) -> None:
         self.path = Path(path)
+        self._validate_crcs = validate_crcs
         self._stream: IO[bytes] = self.path.open("rb")
         try:
             self._reader: McapReader = make_reader(self._stream, validate_crcs=validate_crcs)
@@ -177,8 +185,12 @@ class PythonMcapEpisodeReader:
 
         from hebbian_mcap import read_joint_state_channel
 
-        # The native reader opens its own handle. If the recording was
-        # replaced, keep using the file that supplied this episode's summary.
+        snapshot = self._native_read(lambda: read_joint_state_channel(self.path, info.channel_id))
+        return JointStates(snapshot) if snapshot is not None else None
+
+    def _native_read[Result](self, read: Callable[[], Result | None]) -> Result | None:
+        # Native readers open a second handle. Never mix a replacement file
+        # with the summary and metadata from the original open stream.
         def same_recording() -> bool:
             try:
                 return os.path.samestat(os.fstat(self._stream.fileno()), self.path.stat())
@@ -188,15 +200,14 @@ class PythonMcapEpisodeReader:
         if not same_recording():
             return None
         try:
-            snapshot = read_joint_state_channel(self.path, info.channel_id)
+            result = read()
         except BufferError:
-            # The bounded native ordering buffer can reject large valid chunks.
             return None
         except (OSError, ValueError):
             if same_recording():
                 raise
             return None
-        return JointStates(snapshot) if snapshot is not None and same_recording() else None
+        return result if same_recording() else None
 
     def channels(self) -> dict[int, TopicInfo]:
         if self._channels is not None:
@@ -289,38 +300,67 @@ class PythonMcapEpisodeReader:
             return
         if topics is not None and not topics:
             return
-        if topics is None and wanted_channel_ids is not None:
-            # Constrain the underlying read to the topics the requested
-            # channels live on, so the MCAP reader can skip unrelated streams
-            # (e.g. multi-gigabyte camera topics) instead of yielding messages
-            # that would be discarded below. Topic filtering alone is not
-            # exact -- several channels may share one topic -- so the
-            # channel-id filter in the loop still applies.
-            try:
-                known_channels = self.channels()
-            except ValueError:
-                # No summary section to derive topics from: a legitimately
-                # unindexed file, still readable by linear scan, so fall back
-                # to the unconstrained read. A truncated file is not this
-                # case -- channels() raises mcap's RecordLengthLimitExceeded,
-                # and the same error surfaces from iter_messages below with
-                # or without this catch, so damage stays loud.
-                known_channels = {}
-            derived_topics = sorted(
-                {
-                    known_channels[channel_id].topic
-                    for channel_id in wanted_channel_ids
-                    if channel_id in known_channels
-                }
+        # Strict source reads preserve the MCAP library's exact CRC and
+        # decompression exceptions. Once a native stream starts, never replay
+        # it on failure, even when earlier batches have already been consumed.
+        if not self._validate_crcs and _native_window(start_ns, end_ns):
+            from hebbian_mcap import open_batches
+
+            selected_ids = (
+                [identifier for identifier in wanted_channel_ids if 0 <= identifier < 2**16]
+                if wanted_channel_ids is not None
+                else None
             )
-            # Only return early when the summary actually lists channels. A file
-            # written with repeat_channels=False has a summary section but no
-            # repeated channel records in it (known_channels is empty), so fall
-            # back to scanning instead of dropping real channels.
-            if known_channels and not derived_topics:
+            batches = self._native_read(
+                lambda: open_batches(
+                    self.path,
+                    channel_ids=selected_ids,
+                    topics=list(topics) if topics is not None else None,
+                    start_ns=start_ns,
+                    end_ns=end_ns,
+                    max_messages=max(1, batch_max_messages),
+                    max_bytes=max(0, batch_max_bytes),
+                )
+            )
+            if batches is not None:
+                for channel_id, topic, log_times, publish_times, payloads in batches:
+                    yield MessageBatch(
+                        topic=topic,
+                        channel_id=channel_id,
+                        log_times=signed_timestamps(log_times),
+                        publish_times=signed_timestamps(publish_times),
+                        data=payloads,
+                    )
                 return
-            if derived_topics:
-                topics = derived_topics
+
+        # The Python reader can skip chunks by topic. Keep the exact ID
+        # filter too, since a topic may be shared by several channels.
+        if topics is None and wanted_channel_ids is not None:
+            summary = self._reader.get_summary()
+            if summary is not None and summary.channels:
+                topics = sorted(
+                    {
+                        channel.topic
+                        for channel in summary.channels.values()
+                        if channel.id in wanted_channel_ids
+                    }
+                )
+                if not topics:
+                    return
+
+        yield from self._python_batches(
+            topics, wanted_channel_ids, start_ns, end_ns, batch_max_messages, batch_max_bytes
+        )
+
+    def _python_batches(
+        self,
+        topics: Sequence[str] | None,
+        wanted_channel_ids: frozenset[int] | None,
+        start_ns: int | None,
+        end_ns: int | None,
+        batch_max_messages: int,
+        batch_max_bytes: int,
+    ) -> Iterator[MessageBatch]:
         topics_by_channel_id: dict[int, str] = {}
         pending_log_times: dict[int, list[int]] = {}
         pending_publish_times: dict[int, list[int]] = {}
@@ -400,21 +440,20 @@ def open_reader(path: Path | str, *, validate_crcs: bool = False) -> EpisodeRead
 def verify_canonical_integrity(path: Path | str) -> tuple[bool, str | None]:
     """Validate one episode file's decompression and chunk CRCs with a strict full read.
 
-    The check lane's front door. ``Episode`` reads run with CRC validation
-    off (the reader docstring's trust argument covers bytes identified by
-    content hash at sync time), so a canonical that decayed on disk after
-    sync would otherwise be measured by checks as if it were intact. This
-    re-opens the file the strict way and reads every message, which forces
-    the chunk CRC pass over exactly the bytes the checks are about to
-    certify.
-
-    Returns ``(is_valid, reason)``: ``(True, None)`` when every chunk
-    decompresses and matches its stored CRC, or ``(False, reason)`` for a
-    CRC mismatch or zstd decompression failure. Both exceptions are caught
-    by precise type: MCAP propagates ``ZstdError`` directly from the chunk
-    decompressor, before it can validate the CRC. Filesystem failures and
-    unrelated reader errors still propagate to the caller.
+    Indexed recordings use a Rust scan without materializing Python messages.
+    For unsupported layouts or failed validation, the strict Python reader
+    supplies the same corruption reasons and exceptions as source ingestion.
+    Filesystem errors always propagate.
     """
+    from hebbian_mcap import verify_integrity
+
+    try:
+        verify_integrity(path)
+    except (ValueError, NotImplementedError):
+        pass
+    else:
+        return (True, None)
+
     with Path(path).open("rb") as stream:
         try:
             reader = make_reader(stream, validate_crcs=True)
