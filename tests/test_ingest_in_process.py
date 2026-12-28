@@ -6,6 +6,7 @@ without rewriting these.
 """
 
 import asyncio
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -289,14 +290,16 @@ def test_a_source_that_is_not_there_is_not_blamed_on_the_data(
 def test_replaying_the_same_failure_records_one_row(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-
+    staging_root = project / "robot's data"
+    staging_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(staging_root))
     monkeypatch.delenv("HFLOW_DATA_ROOT", raising=False)
     monkeypatch.delenv("HFLOW_AIRFLOW_URL", raising=False)
     (project / "data" / "episodes-in" / "corrupt.mcap").write_bytes(b"not an mcap file")
     monkeypatch.chdir(project)
 
-    cli_main(["ingest", "episodes-in/corrupt.mcap"])
-    cli_main(["ingest", "episodes-in/corrupt.mcap"])
+    assert cli_main(["ingest", "episodes-in/corrupt.mcap"]) == 1
+    assert cli_main(["ingest", "episodes-in/corrupt.mcap"]) == 1
 
     connection = open_catalog_connection(project / "data" / "catalog")
     try:
