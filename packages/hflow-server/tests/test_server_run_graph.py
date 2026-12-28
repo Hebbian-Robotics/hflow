@@ -13,7 +13,6 @@ import pytest
 from fastapi.testclient import TestClient
 from hflow_server import ServerSettings, create_app
 
-from hflow.runtime import RuntimeConfig, render_bundle
 from hflow.runtime._client import (
     AirflowClient,
     AirflowClientError,
@@ -21,42 +20,14 @@ from hflow.runtime._client import (
     AirflowTaskInstance,
 )
 
-PIPELINE_SOURCE = "import hflow\n\napp = hflow.App('demo', data_root='/opt/airflow/data')\n"
-
 MASTER_DAG_ID = "demo_pipeline_ingest"
 MASTER_RUN_ID = "manual__2026-08-21T10:00:00+00:00"
 MASTER_STARTED_AT = "2026-08-21T10:00:00+00:00"
 YESTERDAYS_MASTER_RUN_ID = "manual__2026-08-20T09:00:00+00:00"
 
 
-@pytest.fixture()
-def runtime_free_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    working_directory = tmp_path / "cwd"
-    working_directory.mkdir()
-    monkeypatch.chdir(working_directory)
-    for variable in ("HFLOW_AIRFLOW_URL", "HFLOW_AIRFLOW_DAG_ID", "HFLOW_AIRFLOW_TOKEN"):
-        monkeypatch.delenv(variable, raising=False)
-    return working_directory
-
-
-@pytest.fixture()
-def bundle_workspace(tmp_path: Path) -> Path:
-    data_root = tmp_path / "data"
-    pipeline_file = tmp_path / "demo_pipeline.py"
-    pipeline_file.write_text(PIPELINE_SOURCE)
-    render_bundle(
-        RuntimeConfig(pipeline_file=pipeline_file, data_root=data_root), data_root / "runtime"
-    )
-    return data_root
-
-
 def _client_over(data_root: Path, assets_dir: Path) -> TestClient:
     return TestClient(create_app(ServerSettings(data_root=str(data_root), assets_dir=assets_dir)))
-
-
-@pytest.fixture()
-def bundle_api(bundle_workspace: Path, unbuilt_assets_dir: Path) -> TestClient:
-    return _client_over(bundle_workspace, unbuilt_assets_dir)
 
 
 def _task_instance(
