@@ -8,11 +8,9 @@ bundle is ADDRESSED.
 
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 from hflow_server import ServerSettings, create_app
 
-from hflow.runtime import RuntimeConfig, render_bundle
 from hflow.steps import RUN_PROFILES, Stage
 
 # Mixed tiers on purpose: `cheap_check` declares no requirements (tier 1),
@@ -59,19 +57,6 @@ async def just_evidence(episode):
     return hflow.CheckResult(measurements={"value": 1.0})
 """
 
-BUNDLE_PIPELINE_SOURCE = "import hflow\n\napp = hflow.App('demo', data_root='/opt/airflow/data')\n"
-
-
-@pytest.fixture()
-def runtime_free_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """A cwd with no ./runtime fallback and no remote environment exported."""
-    working_directory = tmp_path / "cwd"
-    working_directory.mkdir()
-    monkeypatch.chdir(working_directory)
-    for variable in ("HFLOW_AIRFLOW_URL", "HFLOW_AIRFLOW_DAG_ID", "HFLOW_AIRFLOW_TOKEN"):
-        monkeypatch.delenv(variable, raising=False)
-    return working_directory
-
 
 def _client_over(data_root: Path, assets_dir: Path, *, pipeline: str | None = None) -> TestClient:
     settings = ServerSettings(data_root=str(data_root), assets_dir=assets_dir, pipeline=pipeline)
@@ -82,17 +67,6 @@ def _written_pipeline_file(tmp_path: Path, source: str, name: str = "graph_pipel
     pipeline_file = tmp_path / name
     pipeline_file.write_text(source)
     return pipeline_file
-
-
-def _rendered_bundle_root(tmp_path: Path) -> Path:
-    data_root = tmp_path / "bundle-data"
-    bundle_pipeline_file = tmp_path / "demo_pipeline.py"
-    bundle_pipeline_file.write_text(BUNDLE_PIPELINE_SOURCE)
-    render_bundle(
-        RuntimeConfig(pipeline_file=bundle_pipeline_file, data_root=data_root),
-        data_root / "runtime",
-    )
-    return data_root
 
 
 def test_graph_with_neither_runtime_nor_pipeline_is_explicit_not_an_error(
@@ -137,10 +111,9 @@ def test_graph_without_a_runtime_uses_the_pipeline_name_as_a_display_only_id(
 
 
 def test_graph_over_a_rendered_bundle_serves_the_real_dag_ids(
-    runtime_free_cwd: Path, tmp_path: Path, unbuilt_assets_dir: Path
+    runtime_free_cwd: Path, bundle_api: TestClient
 ) -> None:
-    data_root = _rendered_bundle_root(tmp_path)
-    payload = _client_over(data_root, unbuilt_assets_dir).get("/api/v1/pipeline/graph").json()
+    payload = bundle_api.get("/api/v1/pipeline/graph").json()
     assert payload["dag_ids_known"] is True
     assert payload["steps_known"] is False
     assert payload["master"]["dag_id"] == "demo_pipeline_ingest"

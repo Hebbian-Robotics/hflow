@@ -8,8 +8,11 @@ from hflow_server import ServerSettings, create_app
 from ui_test_fixtures import PopulatedWorkspace, build_populated_workspace
 
 from hflow.catalog import Catalog
+from hflow.runtime import RuntimeConfig, render_bundle
 from hflow.storage import BucketStorageRoot, StorageRoot
 from hflow.storage import parse_storage_root as real_parse_storage_root
+
+BUNDLE_PIPELINE_SOURCE = "import hflow\n\napp = hflow.App('demo', data_root='/opt/airflow/data')\n"
 
 
 @pytest.fixture(scope="session")
@@ -87,6 +90,36 @@ def empty_catalog_api(
     data_root = tmp_path_factory.mktemp("ui-empty-catalog-root")
     Catalog(data_root / "catalog")
     settings = ServerSettings(data_root=str(data_root), assets_dir=unbuilt_assets_dir)
+    return TestClient(create_app(settings))
+
+
+@pytest.fixture()
+def runtime_free_cwd(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A cwd with no ./runtime fallback and no remote environment exported."""
+    working_directory = tmp_path / "cwd"
+    working_directory.mkdir()
+    monkeypatch.chdir(working_directory)
+    for variable in ("HFLOW_AIRFLOW_URL", "HFLOW_AIRFLOW_DAG_ID", "HFLOW_AIRFLOW_TOKEN"):
+        monkeypatch.delenv(variable, raising=False)
+    return working_directory
+
+
+@pytest.fixture()
+def bundle_workspace(tmp_path: Path) -> Path:
+    """A data root whose ``runtime/`` holds a really rendered Compose bundle."""
+    data_root = tmp_path / "data"
+    pipeline_file = tmp_path / "demo_pipeline.py"
+    pipeline_file.write_text(BUNDLE_PIPELINE_SOURCE)
+    render_bundle(
+        RuntimeConfig(pipeline_file=pipeline_file, data_root=data_root), data_root / "runtime"
+    )
+    return data_root
+
+
+@pytest.fixture()
+def bundle_api(bundle_workspace: Path, unbuilt_assets_dir: Path) -> TestClient:
+    """A client over a data root whose runtime is the rendered bundle."""
+    settings = ServerSettings(data_root=str(bundle_workspace), assets_dir=unbuilt_assets_dir)
     return TestClient(create_app(settings))
 
 
