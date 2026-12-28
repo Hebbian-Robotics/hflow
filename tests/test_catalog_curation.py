@@ -2,7 +2,7 @@
 
 import asyncio
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -22,11 +22,13 @@ import hflow
 from hflow.catalog import (
     _EPISODES_VIEW_RESERVED_COLUMNS,
     TABLE_COLUMN_DDL,
+    AppendResult,
     Catalog,
     CheckRunRow,
     _run_fingerprint,
     content_episode_id,
     episode_status_case_sql,
+    latest_quarantine_tags,
 )
 from hflow.checks import camera_frame_stats
 from hflow.cli import main as cli_main
@@ -2610,6 +2612,45 @@ def test_replaying_an_append_refuses_a_corrupt_empty_commit_marker(tmp_path: Pat
 
     with pytest.raises(ValueError, match="holds no rows"):
         append_same_outcome()
+
+
+def test_a_catalog_whose_path_is_also_a_glob_reads_only_its_own_files(tmp_path: Path) -> None:
+    """DuckDB expands ``session[1]`` in a file path, and it names ``session1``."""
+    canonical = write_fake_canonical(tmp_path)
+    neighbour = Catalog(tmp_path / "session1" / "catalog")
+    catalog = Catalog(tmp_path / "session[1]" / "catalog")
+
+    def append_outcome(
+        target: Catalog, *, value: float = 1.0, quarantine_tags: Sequence[str] = ()
+    ) -> AppendResult:
+        return target.append_episode(
+            canonical_path=canonical,
+            stamps=FAKE_STAMPS,
+            episode_metadata={},
+            check_rows=[example_check_row(value=value)],
+            quarantine_tags=quarantine_tags,
+        )
+
+    append_outcome(neighbour)
+    first = append_outcome(catalog)
+    # Crash debris: this dependent still carries the earlier recorded_at.
+    tags_file = f"tags/{first.episode_id}-{first.run_fingerprint}.parquet"
+    (tmp_path / "session[1]" / "catalog" / tags_file).write_bytes(
+        (tmp_path / "session1" / "catalog" / tags_file).read_bytes()
+    )
+    hflow.catalog._reconciled_append_stems.clear()  # a replay is a fresh process
+    append_outcome(catalog)
+    append_outcome(neighbour, value=2.0, quarantine_tags=["quarantined:blur"])
+
+    assert not append_outcome(catalog).written
+    assert latest_quarantine_tags(catalog.location, first.episode_id) is None
+    with open_catalog_connection(catalog.location) as connection:
+        assert connection.execute("SELECT example_metric, status FROM episodes").fetchall() == [
+            (1.0, "ok")
+        ]
+        assert connection.execute(
+            "SELECT count(*) FROM tags JOIN episodes_raw USING (run_fingerprint, recorded_at)"
+        ).fetchone() == (1,)
 
 
 @pytest.mark.parametrize("recurring", [False, True])

@@ -25,7 +25,7 @@ from uuid import uuid4
 import duckdb
 
 from hflow._file_digest import sha256_hex_of_file
-from hflow._sql_quoting import quote_sql_string
+from hflow._sql_quoting import exact_path_pattern, quote_sql_string
 from hflow.app import ARTIFACT_MEASUREMENT_KEY_PREFIX, MEDIA_CONTACT_SHEET_STEP_NAME
 from hflow.catalog import episode_status_case_sql
 from hflow.curation import open_catalog_connection
@@ -335,7 +335,7 @@ def _register_selected_episode_ids(
                 "CREATE TEMP TABLE snapshot_selected_episode_ids AS "
                 "SELECT DISTINCT CAST(episode_id AS VARCHAR) AS episode_id "
                 "FROM read_parquet(?)",
-                [str(local_manifest)],
+                [exact_path_pattern(local_manifest)],
             )
         except duckdb.BinderException as error:
             raise ValueError(
