@@ -46,6 +46,7 @@ import duckdb
 import numpy as np
 
 from hflow._file_digest import sha256_hex_of_file
+from hflow._sql_quoting import exact_path_pattern, quote_sql_string
 from hflow.format import CATALOG_FORMAT_VERSION
 from hflow.reader import EpisodeTimeBounds
 from hflow.steps import CheckResult, CheckStatus, Interval, MeasurementValue, Observation
@@ -293,7 +294,7 @@ class QuarantineHistory:
     def _read_quarantined_episodes(self) -> dict[str, list[str]]:
         if not self._episodes_dir.is_dir() or not any(self._episodes_dir.glob("*.parquet")):
             return {}
-        glob_pattern = str(self._episodes_dir / "*.parquet").replace("'", "''")
+        glob_pattern = quote_sql_string(f"{exact_path_pattern(self._episodes_dir)}/*.parquet")
         connection = duckdb.connect()
         try:
             # QUALIFY picks each episode's newest row first; the outer WHERE
@@ -304,7 +305,7 @@ class QuarantineHistory:
                 f"""
                 SELECT episode_id, quarantine_tags_json FROM (
                     SELECT episode_id, quarantined, quarantine_tags_json
-                    FROM read_parquet('{glob_pattern}', union_by_name=true)
+                    FROM read_parquet({glob_pattern}, union_by_name=true)
                     QUALIFY ROW_NUMBER() OVER (
                         PARTITION BY episode_id
                         ORDER BY recorded_at DESC, run_fingerprint DESC
@@ -1069,7 +1070,11 @@ class Catalog:
                     "SELECT episode_id, run_fingerprint FROM read_parquet(?, union_by_name=true) "
                     "WHERE episode_id = ? OR (source_uri IS NOT NULL AND source_uri = ?) "
                     "ORDER BY recorded_at DESC, run_fingerprint DESC LIMIT 1",
-                    [str(self.table_dir("episodes") / "*.parquet"), episode_id, source_uri],
+                    [
+                        f"{exact_path_pattern(self.table_dir('episodes'))}/*.parquet",
+                        episode_id,
+                        source_uri,
+                    ],
                 ).fetchone()
             finally:
                 connection.close()
@@ -1128,10 +1133,10 @@ class Catalog:
             # The committed timestamp stays inside DuckDB throughout:
             # materializing a TIMESTAMPTZ into Python would require pytz,
             # which is not a dependency.
-            episodes_pattern = str(episodes_file).replace("'", "''")
+            episodes_pattern = quote_sql_string(exact_path_pattern(episodes_file))
             connection.execute(
                 "CREATE TABLE committed_timestamp AS "
-                f"SELECT recorded_at FROM read_parquet('{episodes_pattern}') LIMIT 1"
+                f"SELECT recorded_at FROM read_parquet({episodes_pattern}) LIMIT 1"
             )
             (committed_count,) = connection.execute(
                 "SELECT count(*) FROM committed_timestamp"
@@ -1159,9 +1164,9 @@ class Catalog:
                     # correct healing move either way.
                     stale_table_names.append(table_name)
                     continue
-                dependent_pattern = str(dependent_file).replace("'", "''")
+                dependent_pattern = quote_sql_string(exact_path_pattern(dependent_file))
                 (mismatched_row_count,) = connection.execute(
-                    f"SELECT count(*) FROM read_parquet('{dependent_pattern}') "
+                    f"SELECT count(*) FROM read_parquet({dependent_pattern}) "
                     "WHERE recorded_at IS DISTINCT FROM "
                     "(SELECT recorded_at FROM committed_timestamp)"
                 ).fetchone() or (0,)

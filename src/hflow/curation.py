@@ -59,7 +59,7 @@ from pathlib import Path
 
 import duckdb
 
-from hflow._sql_quoting import quote_sql_string
+from hflow._sql_quoting import exact_path_pattern, quote_sql_string
 from hflow.catalog import (
     EPISODES_VIEW_STATUS_COLUMN,
     TABLE_COLUMN_DDL,
@@ -330,7 +330,7 @@ def _register_catalog_relations(
         directory_name = _TABLE_DIRECTORIES[view_name]
         table_directory = root / directory_name
         if any(table_directory.glob("*.parquet")):
-            pattern = quote_sql_string(str(table_directory / "*.parquet"))
+            pattern = quote_sql_string(f"{exact_path_pattern(table_directory)}/*.parquet")
             if constrained:
                 # A real table, not a view: reads happen here, once, while
                 # file access is still allowed; tenant SQL later queries the

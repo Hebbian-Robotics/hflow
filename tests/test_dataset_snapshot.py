@@ -303,6 +303,31 @@ def test_cli_snapshot_copy_mode_materializes_media_and_refuses_implicit_overwrit
     assert not copied_media.exists()
 
 
+def test_dataset_snapshot_reads_the_named_manifest_when_its_name_is_also_a_glob(
+    tmp_path: Path,
+) -> None:
+    """DuckDB expands ``train[1].parquet``, and it names ``train1.parquet``."""
+    catalog = Catalog(tmp_path / "catalog")
+    for manifest_name in ("train1.parquet", "train[1].parquet"):
+        episode_id, _preview_file = append_snapshot_episode(
+            catalog, tmp_path, name=manifest_name, score=0.5, with_media=False
+        )
+        hflow.curate(
+            catalog.location,
+            f"SELECT episode_id FROM episodes WHERE episode_id = '{episode_id}'",
+            output=tmp_path / manifest_name,
+        )
+
+    hflow.export_dataset_snapshot(
+        catalog.location, tmp_path / "snapshot", manifest=tmp_path / "train[1].parquet"
+    )
+
+    samples = tmp_path / "snapshot" / "samples.parquet"
+    assert duckdb.execute("SELECT task FROM read_parquet(?)", [str(samples)]).fetchall() == [
+        ("train[1].parquet",)
+    ]
+
+
 def test_dataset_snapshot_rejects_manifest_episode_ids_absent_from_catalog(tmp_path: Path) -> None:
     catalog = Catalog(tmp_path / "catalog")
     manifest = tmp_path / "manifest.parquet"
