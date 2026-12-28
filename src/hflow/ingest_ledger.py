@@ -32,6 +32,7 @@ from pathlib import Path
 
 import duckdb
 
+from hflow._sql_quoting import quote_sql_string
 from hflow.catalog import Catalog
 from hflow.storage import StorageRoot
 
@@ -204,7 +205,8 @@ def record_ingest_failure(
         with tempfile.TemporaryDirectory(prefix="hflow-ingest-failure-") as staging_directory:
             staged_file = Path(staging_directory) / "failure.parquet"
             connection.execute(
-                f"COPY failures TO '{staged_file}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                f"COPY failures TO {quote_sql_string(str(staged_file))} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
             )
             # Create-if-absent: the same attempt recorded twice is one row,
             # exactly as replaying an episode append is one row.
