@@ -19,6 +19,7 @@ from catalog_test_helpers import (
 from episode_test_helpers import synthesize_canonical_episode
 
 import hflow
+from hflow._sql_quoting import exact_path_pattern, quote_sql_string
 from hflow.catalog import (
     _EPISODES_VIEW_RESERVED_COLUMNS,
     TABLE_COLUMN_DDL,
@@ -2651,6 +2652,36 @@ def test_a_catalog_whose_path_is_also_a_glob_reads_only_its_own_files(tmp_path: 
         assert connection.execute(
             "SELECT count(*) FROM tags JOIN episodes_raw USING (run_fingerprint, recorded_at)"
         ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_a_catalog_under_a_hive_partition_directory_keeps_its_stored_task(
+    tmp_path: Path,
+    constrained: bool,
+) -> None:
+    """Directories named ``task=stack`` must not override or add catalog columns."""
+    catalog_root = tmp_path / "task=stack" / "catalog"
+    Catalog(catalog_root).append_episode(
+        canonical_path=write_fake_canonical(tmp_path),
+        stamps=FAKE_STAMPS,
+        episode_metadata={"task": "pour"},
+        check_rows=[example_check_row()],
+    )
+
+    with open_catalog_connection(catalog_root, constrained=constrained) as connection:
+        assert connection.execute("SELECT task FROM episodes_raw").fetchall() == [("pour",)]
+        assert connection.execute("SELECT task FROM episodes").fetchall() == [("pour",)]
+        check_run_columns = {row[0] for row in connection.execute("DESCRIBE check_runs").fetchall()}
+        assert "task" not in check_run_columns
+        if not constrained:
+            # Keep hive_partitioning=false local to HFlow's catalog reads so
+            # user-written SQL keeps DuckDB's default behavior.
+            episodes_pattern = quote_sql_string(
+                f"{exact_path_pattern(catalog_root / 'episodes')}/*.parquet"
+            )
+            assert connection.execute(
+                f"SELECT task FROM read_parquet({episodes_pattern}, union_by_name=true)"
+            ).fetchall() == [("stack",)]
 
 
 @pytest.mark.parametrize("recurring", [False, True])

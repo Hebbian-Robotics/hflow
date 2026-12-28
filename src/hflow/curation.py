@@ -331,19 +331,16 @@ def _register_catalog_relations(
         table_directory = root / directory_name
         if any(table_directory.glob("*.parquet")):
             pattern = quote_sql_string(f"{exact_path_pattern(table_directory)}/*.parquet")
+            # Directories like task=stack must not override stored columns or
+            # add synthetic ones via DuckDB's Hive partition inference.
+            source = f"read_parquet({pattern}, union_by_name=true, hive_partitioning=false)"
             if constrained:
                 # A real table, not a view: reads happen here, once, while
                 # file access is still allowed; tenant SQL later queries the
                 # in-memory copy and never touches the catalog's files.
-                connection.execute(
-                    f"CREATE TABLE {view_name} AS "
-                    f"SELECT * FROM read_parquet({pattern}, union_by_name=true)"
-                )
+                connection.execute(f"CREATE TABLE {view_name} AS SELECT * FROM {source}")
             else:
-                connection.execute(
-                    f"CREATE VIEW {view_name} AS "
-                    f"SELECT * FROM read_parquet({pattern}, union_by_name=true)"
-                )
+                connection.execute(f"CREATE VIEW {view_name} AS SELECT * FROM {source}")
         else:
             # An empty catalog table: an empty relation with the real schema
             # keeps every downstream view and query definable.
