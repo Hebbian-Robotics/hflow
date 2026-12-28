@@ -15,6 +15,7 @@ Guarantees:
 
 import inspect
 import logging
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,8 @@ from mcap.reader import McapReader, make_reader
 from mcap.records import Attachment, Metadata
 from mcap.stream_reader import CRCValidationError
 from zstandard import ZstdError
+
+from hflow._joint_state import JointStates
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +152,7 @@ class EpisodeReader(Protocol):
 
 
 class PythonMcapEpisodeReader:
-    """Pure-Python :class:`EpisodeReader` backend over the stock ``mcap`` package."""
+    """Read batches with ``mcap`` and standard JointState snapshots with ``hebbian-mcap``."""
 
     def __init__(self, path: Path | str, *, validate_crcs: bool = False) -> None:
         self.path = Path(path)
@@ -162,6 +165,38 @@ class PythonMcapEpisodeReader:
             self._stream.close()
             raise
         self._channels: dict[int, TopicInfo] | None = None
+
+    def joint_states(self, info: TopicInfo) -> JointStates | None:
+        """Read an ordered native snapshot when this channel supports one."""
+        if (
+            info.message_encoding != "cdr"
+            or info.schema_encoding != "ros2msg"
+            or info.schema_name not in {"sensor_msgs/msg/JointState", "sensor_msgs/JointState"}
+        ):
+            return None
+
+        from hebbian_mcap import read_joint_state_channel
+
+        # The native reader opens its own handle. If the recording was
+        # replaced, keep using the file that supplied this episode's summary.
+        def same_recording() -> bool:
+            try:
+                return os.path.samestat(os.fstat(self._stream.fileno()), self.path.stat())
+            except FileNotFoundError:
+                return False
+
+        if not same_recording():
+            return None
+        try:
+            snapshot = read_joint_state_channel(self.path, info.channel_id)
+        except BufferError:
+            # The bounded native ordering buffer can reject large valid chunks.
+            return None
+        except (OSError, ValueError):
+            if same_recording():
+                raise
+            return None
+        return JointStates(snapshot) if snapshot is not None and same_recording() else None
 
     def channels(self) -> dict[int, TopicInfo]:
         if self._channels is not None:
@@ -316,8 +351,7 @@ class PythonMcapEpisodeReader:
                 topics=selected_topics, start_time=start_ns, end_time=end_ns, log_time_order=True
             )
         for _schema, channel, message in messages:
-            # The stock reader filters by topic only; the channel-id filter is
-            # applied here in Python (fine for the pure-Python backend).
+            # The stock reader filters by topic only. Channels can share a topic.
             if wanted_channel_ids is not None and channel.id not in wanted_channel_ids:
                 continue
             channel_id = channel.id
@@ -351,7 +385,7 @@ class PythonMcapEpisodeReader:
 
 
 def open_reader(path: Path | str, *, validate_crcs: bool = False) -> EpisodeReader:
-    """Open an episode file with the default (pure-Python) reader backend.
+    """Open an episode file with the default reader backend.
 
     ``validate_crcs`` checks each chunk's CRC as it is decoded, catching
     payload damage that magic-byte and summary checks alone cannot see. It
