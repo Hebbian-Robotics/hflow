@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from hflow._sql_quoting import quote_sql_string
 from hflow.catalog import EPISODE_STATUS_OK, EPISODES_VIEW_STATUS_COLUMN
 from hflow.curation import CheckCoverage, CurationReport, curate
 from hflow.format import EPISODE_FORMAT_VERSION
@@ -164,10 +165,6 @@ def write_dataset_manifest(
     )
 
 
-def _quote_sql_string(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def default_dataset_sql(application: "App") -> str:
     """The SQL for "every episode this pipeline currently stands behind".
 
@@ -207,11 +204,11 @@ def default_dataset_sql(application: "App") -> str:
       pipelines most likely to want it. See :data:`hflow.steps.SETTLED_STATUSES`
       for why that is safe here and where the two differ.
     """
-    settled_statuses = ", ".join(_quote_sql_string(status.value) for status in SETTLED_STATUSES)
+    settled_statuses = ", ".join(quote_sql_string(status.value) for status in SETTLED_STATUSES)
     predicates = [
         f"{EPISODES_VIEW_STATUS_COLUMN} = '{EPISODE_STATUS_OK}'",
-        f"pipeline_version = {_quote_sql_string(application.pipeline_version)}",
-        f"schema_version = {_quote_sql_string(EPISODE_FORMAT_VERSION)}",
+        f"pipeline_version = {quote_sql_string(application.pipeline_version)}",
+        f"schema_version = {quote_sql_string(EPISODE_FORMAT_VERSION)}",
     ]
     required_steps = sorted(
         {(registered.name, registered.version) for registered in application.checks}
@@ -219,8 +216,8 @@ def default_dataset_sql(application: "App") -> str:
     )
     if required_steps:
         identity_clauses = " OR ".join(
-            f"(check_name = {_quote_sql_string(name)} "
-            f"AND check_version = {_quote_sql_string(version)})"
+            f"(check_name = {quote_sql_string(name)} "
+            f"AND check_version = {quote_sql_string(version)})"
             for name, version in required_steps
         )
         predicates.append(
