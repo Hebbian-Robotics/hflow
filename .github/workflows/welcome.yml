@@ -1,64 +1,35 @@
 name: welcome
 
-# Comments once on a contributor's first interaction — their first issue or
-# pull request, whichever comes first, never both. Hand-rolled instead of
-# actions/first-interaction, whose isFirstPullRequest() does not filter by
-# creator and therefore greets repeat contributors.
-# pull_request_target is safe here: the job never checks out PR code.
-
 on:
-  pull_request_target:
-    types: [opened]
   issues:
     types: [opened]
 
 permissions:
   issues: write
-  pull-requests: write
 
 jobs:
   welcome:
     runs-on: ubuntu-24.04
-    if: (github.event.pull_request.user.type || github.event.issue.user.type) != 'Bot'
+    if: github.event.issue.user.type != 'Bot'
     steps:
       - name: Welcome first-time contributors
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const openedItem = context.payload.pull_request ?? context.payload.issue
-            const isPullRequest = Boolean(context.payload.pull_request)
-            const author = openedItem.user.login
+            const issue = context.payload.issue
+            const author = issue.user.login
 
-            // Issues and pull requests share one numbering; listForRepo returns
-            // both, marking pull requests with a `pull_request` key.
-            const authoredItems = await github.paginate(github.rest.issues.listForRepo, {
+            // This endpoint includes PRs. A second item means the author has contributed before.
+            const { data: authoredItems } = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
               creator: author,
               state: 'all',
-              per_page: 100,
+              per_page: 2,
             })
-            // The just-opened item is included in the listing, so 1 means this
-            // is the author's first interaction of any kind (issue or PR).
-            if (authoredItems.length > 1) {
-              core.info(`@${author} has ${authoredItems.length} issues/PRs; not their first interaction.`)
+            if (authoredItems.length !== 1 || authoredItems[0].number !== issue.number) {
               return
             }
-
-            const pullRequestMessage = [
-              `👋 Hi @${author} — thank you so much for your first contribution to HFlow!`,
-              '',
-              'A maintainer will review your pull request as soon as possible. In the meantime:',
-              '',
-              '- ⭐ Star the repo: https://github.com/Hebbian-Robotics/hflow',
-              '- 💬 Join our Discord: https://discord.gg/26w9uAkyM',
-              '- 📖 Check [CONTRIBUTING.md](https://github.com/Hebbian-Robotics/hflow/blob/main/CONTRIBUTING.md) for the validation commands CI will run',
-              '- 📣 Share the project with your network',
-              '',
-              '💡 Tip: one open pull request per contributor at a time. Before starting an issue, check its sidebar for an assignee or a linked pull request. Either one means somebody is already on it; everything else is fair game.',
-              '',
-              'We are excited to have you here and appreciate your help making the project better! 🙌',
-            ].join('\n')
 
             const issueMessage = [
               `👋 Hi @${author} — thank you for opening your first issue on HFlow!`,
@@ -78,6 +49,6 @@ jobs:
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              issue_number: openedItem.number,
-              body: isPullRequest ? pullRequestMessage : issueMessage,
+              issue_number: issue.number,
+              body: issueMessage,
             })
