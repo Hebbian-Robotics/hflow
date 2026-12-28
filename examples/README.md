@@ -233,21 +233,10 @@ Code: [`stress/synthetic.py`](./stress/synthetic.py)
 (Parquet + av1 MP4) into canonical MCAP episodes with H.264 video, ready for
 `hflow doctor` and `App.process`.
 
-The importer is metadata-driven: the repository's feature schema, frames per
-second, episode boundaries, and video paths are read from `meta/info.json`
-and the episode index, so no dataset-specific constants live in the adapter.
-
-**Supported v3 subset:** video camera features (`dtype: video`) and
-fixed-width float32 state and action vectors. Image-only features, language
-tensors, depth maps, and arbitrary nested features are out of scope and fail
-loud before any output is published.
-
-**Prerequisites:** network access to Hugging Face and enough local disk for the
-selected Parquet and video files. HFlow uses its managed FFmpeg build; no
-LeRobot or PyTorch installation is required. The Hugging Face Hub SDK ships
-with HFlow.
-
-PushT (single camera, 2-dimensional vectors):
+**Prerequisites:** the normal development environment, network access to
+Hugging Face, and enough local disk for the selected Parquet and video files.
+On Linux, HFlow downloads its managed FFmpeg build on first use; on macOS,
+install FFmpeg on `PATH`. No LeRobot or PyTorch installation is required.
 
 ```bash
 uv run hflow import lerobot \
@@ -257,28 +246,14 @@ uv run hflow import lerobot \
   --episode-index 0
 ```
 
-Multi-camera real dataset (two 640x480 cameras, six-dimensional state and
-action, 30 fps, about 86 MB):
+The command downloads every source file that holds part of the selected episode
+and keeps those files in `./data/lerobot_pusht/_lerobot_cache/` for later
+imports. It writes the canonical episode to
+`./data/lerobot_pusht/landing/lerobot_episode_0001.mcap` and an import summary
+to `./data/lerobot_pusht/prepared-manifest.json`.
 
-```bash
-uv run hflow import lerobot \
-  --repo lerobot/svla_so101_pickplace \
-  --revision f641879e22172be7e8161d5e6c1503c2d2feb657 \
-  --output-dir ./data/lerobot_svla \
-  --camera observation.images.up \
-  --camera observation.images.side \
-  --episode-index 0
-```
-
-Repeat `--camera` for each selected camera; each becomes its own
-`foxglove.CompressedVideo` channel. A comma-separated `--camera-key` remains
-accepted by the compatibility wrapper. Omit `--episode-index` to import every
-episode, or repeat it to import several.
-
-Output: one canonical MCAP per episode at
-`./data/<corpus>/landing/lerobot_episode_0001.mcap`, a
-`prepared-manifest.json`, and a `_lerobot_cache/` holding downloaded sources
-(re-run without redownloading). Every converted episode passes `hflow doctor`.
+See the guide for [importing multiple cameras](../docs/how-to/import-lerobot-v3.md#import-multiple-cameras)
+and the [supported Dataset v3 features](../docs/how-to/import-lerobot-v3.md#supported-dataset-v3-subset).
 
 - Guide: [Import a LeRobot Dataset v3 repository](../docs/how-to/import-lerobot-v3.md)
 - Public API: [`hflow.importers.lerobot`](../src/hflow/importers/lerobot.py)
