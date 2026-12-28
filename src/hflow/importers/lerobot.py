@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from httpx2 import HTTPError
 from huggingface_hub import HfApi, RepoFile, hf_hub_download
@@ -65,7 +65,10 @@ DEFAULT_CAMERA_KEY = "observation.image"
 # (accurate input seek, encoder frame cap, presentation timestamps rebased
 # to the window start) instead of a stream-copied slice, so windowed
 # outputs have different canonical bytes and must not share a v8 identity.
-CONVERTER_VERSION = "lerobot-converter-v9"
+# "v10": a first-frame task_index that is not a whole number is refused. v9
+# truncated it, so a v9 file can carry the label of a task its source frame
+# never named, and resume would otherwise accept it as completed work.
+CONVERTER_VERSION = "lerobot-converter-v10"
 # Canonical transform knobs that affect published bytes for this importer.
 IMPORT_GOP_SECONDS = 1.0
 # The v3 per-episode aggregate of the collector's frame-level next.success
@@ -1197,6 +1200,25 @@ def import_lerobot_dataset(
     return [episode["uri"] for episode in published_episodes]
 
 
+def _parse_frame_task_index(frame_task_index: Any, episode_index: int) -> int:
+    """Read a frame's ``task_index`` as an integer ID, refusing a value that is not one.
+
+    ``int()`` alone would truncate 1.5 to 1 and label the episode with another task.
+    """
+    try:
+        task_index = int(frame_task_index)
+    except (TypeError, ValueError, OverflowError):
+        task_index = None
+    if task_index is None or (
+        not isinstance(frame_task_index, str) and task_index != frame_task_index
+    ):
+        raise ValueError(
+            f"episode {episode_index}: the first frame's task_index must be a whole number, "
+            f"got {frame_task_index!r}"
+        )
+    return task_index
+
+
 def _convert_single_episode(
     source_archive: _SourceArchive,
     dataset_source: DatasetSource,
@@ -1281,7 +1303,9 @@ def _convert_single_episode(
         if "task_index" in column_names:
             first_task_index = episode_data_rows[0][column_names.index("task_index")]
             if first_task_index is not None:
-                episode_task = source_archive.task_registry.task(int(first_task_index))
+                episode_task = source_archive.task_registry.task(
+                    _parse_frame_task_index(first_task_index, episode_index)
+                )
 
     # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:

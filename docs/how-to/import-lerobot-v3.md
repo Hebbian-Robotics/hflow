@@ -57,6 +57,12 @@ every selected episode is present. Partial, unreadable, or identity-mismatched
 landing files are never treated as completed work. `episodes_converted` counts
 episodes converted on that run; reused episodes still appear under `episodes`.
 
+An HFlow release that changes the converter version reconverts every selected
+episode on the first import after the upgrade, including valid ones. Later
+imports reuse the new files. Version `lerobot-converter-v10` does this because
+v9 could label an episode with the wrong task when the first frame's
+`task_index` was fractional.
+
 Run `uv run hflow doctor ./data/lerobot_pusht/landing/*.mcap` to print the
 canonical-format report.
 
@@ -150,7 +156,9 @@ without B-frames so every source frame survives HFlow's Annex B-to-MP4 access
 path. The task is the first entry of the episode's `tasks` in `meta/episodes`.
 When no `meta/episodes` shard has a `tasks` column, as in `lerobot/libero`, the
 episode's first frame carries a `task_index`, and the task is that entry of
-`meta/tasks.parquet`. Without either, the task is empty.
+`meta/tasks.parquet`. That `task_index` must be a whole number: `1.0` reads as
+`1`, while `1.5` fails the import with an error naming the episode and the value.
+Without either column, or when the table lacks that ID, the task is empty.
 
 ## Call the Python API
 

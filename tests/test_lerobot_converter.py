@@ -1899,6 +1899,7 @@ def _build_success_label_corpus(
     outcome_mode: str,
     frames_per_second: int | float = 30,
     task_source: str = "episodes-column",
+    frame_task_index: int | float = 1,
 ) -> dict:
     """One two-frame episode.
 
@@ -1996,7 +1997,10 @@ def _build_success_label_corpus(
         data_rows = [data_row + ")" for data_row in data_rows]
     if task_source in ("tasks-table", "tasks-table-named-column", "task-index-without-table"):
         data_cols += ", task_index"
-        data_rows = [data_row[:-1] + ", 1)" for data_row in data_rows]
+        task_index_type = "DOUBLE" if isinstance(frame_task_index, float) else "BIGINT"
+        data_rows = [
+            data_row[:-1] + f", {frame_task_index}::{task_index_type})" for data_row in data_rows
+        ]
     if task_source in ("tasks-table", "tasks-table-named-column"):
         # LeRobot v3 saves meta/tasks.parquet from a pandas frame indexed by the
         # task text, so the text column is usually the saved index.
@@ -2024,9 +2028,12 @@ def _import_success_label_corpus(
     frames_per_second: int | float = 30,
     transcode_calls: list[float] | None = None,
     task_source: str = "episodes-column",
+    frame_task_index: int | float = 1,
 ) -> Path:
     root = tmp_path / "corpus"
-    corpus = _build_success_label_corpus(root, outcome_mode, frames_per_second, task_source)
+    corpus = _build_success_label_corpus(
+        root, outcome_mode, frames_per_second, task_source, frame_task_index
+    )
     output_dir = tmp_path / "out"
 
     stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
@@ -2248,16 +2255,80 @@ def test_episodes_without_a_tasks_column_label_each_episode_by_its_task_id(
     assert published_tasks == expected_tasks
 
 
+def _write_v9_landing_episode(data_root: Path) -> Path:
+    """Seed the episode v9 published for the success-label corpus: same selection, older stamp."""
+    landing = data_root / "landing" / "lerobot_episode_0001.mcap"
+    _write_identity_matching_landing_mcap(
+        landing,
+        dataset_source=prep.DatasetSource("fake/repo", "abc1234", "unknown"),
+        episode_index=0,
+        camera_keys=("observation.images.up",),
+        marker="v9",
+        episode_record_overrides={
+            "converter_version": "lerobot-converter-v9",
+            "task": "stack the cups",
+        },
+        source_provenance_overrides={"converter_version": "lerobot-converter-v9"},
+    )
+    return landing
+
+
+@pytest.mark.parametrize(
+    "has_v9_episode",
+    [pytest.param(False, id="fresh-import"), pytest.param(True, id="resume-from-v9")],
+)
+def test_import_refuses_a_fractional_frame_task_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_v9_episode: bool
+) -> None:
+    """ID 1.5 names no task, so the label of ID 1 must not be published or kept as finished work."""
+    data_root = tmp_path / "out"
+    v9_bytes = _write_v9_landing_episode(data_root).read_bytes() if has_v9_episode else None
+
+    with pytest.raises(ValueError, match=r"episode 0: .*task_index.* 1\.5"):
+        _import_success_label_corpus(
+            tmp_path, monkeypatch, "none", task_source="tasks-table", frame_task_index=1.5
+        )
+
+    landing_bytes = [path.read_bytes() for path in (data_root / "landing").glob("*.mcap")]
+    assert landing_bytes == ([] if v9_bytes is None else [v9_bytes])
+    assert not (data_root / "prepared-manifest.json").exists()
+
+
+def test_import_replaces_a_v9_episode_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hflow.episode import Episode
+
+    landing = _write_v9_landing_episode(tmp_path / "out")
+
+    def import_and_count_conversions() -> int:
+        output_dir = _import_success_label_corpus(
+            tmp_path, monkeypatch, "none", task_source="tasks-table", frame_task_index=1.0
+        )
+        manifest = json.loads((output_dir / "prepared-manifest.json").read_text())
+        return manifest["episodes_converted"]
+
+    assert import_and_count_conversions() == 1
+    with Episode(landing) as episode:
+        assert episode.metadata_records["episode/v1"]["task"] == "stack the cups"
+        for record_name in ("episode/v1", "source-provenance/v1"):
+            record = episode.metadata_records[record_name]
+            assert record["converter_version"] == "lerobot-converter-v10"
+    converted_bytes = landing.read_bytes()
+
+    assert import_and_count_conversions() == 0
+    assert landing.read_bytes() == converted_bytes
+
+
 def test_converter_version_bumped_with_the_label_support() -> None:
     """The converter version moves with any change to the published bytes.
 
     The label changed episode/v1, which content_episode_id hashes. Reading a
     fractional fps as declared moves every message log time. The frame-exact
     window extraction also changes canonical bytes for windowed corpora.
+    Refusing a fractional frame task_index retires labels v9 truncated.
     Reuse keys on this stamp, so a version that lags a byte change makes
     stale output look like completed work.
     """
-    assert prep.CONVERTER_VERSION == "lerobot-converter-v9"
+    assert prep.CONVERTER_VERSION == "lerobot-converter-v10"
 
 
 def test_reuse_refuses_a_landing_episode_with_damaged_payload(
