@@ -328,6 +328,31 @@ def test_dataset_snapshot_reads_the_named_manifest_when_its_name_is_also_a_glob(
     ]
 
 
+def test_dataset_snapshot_keeps_stored_episode_id_when_manifest_sits_in_hive_directory(
+    tmp_path: Path,
+) -> None:
+    """DuckDB reads ``episode_id=<id>/`` as a Hive partition, so the stored ID must win."""
+    catalog = Catalog(tmp_path / "catalog")
+    pour_id, stack_id = [
+        append_snapshot_episode(catalog, tmp_path, name=task, score=0.5, with_media=False)[0]
+        for task in ("pour", "stack")
+    ]
+    manifest = tmp_path / f"episode_id={stack_id}" / "selection.parquet"
+    manifest.parent.mkdir()
+    hflow.curate(
+        catalog.location,
+        f"SELECT episode_id FROM episodes WHERE episode_id = '{pour_id}'",
+        output=manifest,
+    )
+
+    hflow.export_dataset_snapshot(catalog.location, tmp_path / "snapshot", manifest=manifest)
+
+    samples = tmp_path / "snapshot" / "samples.parquet"
+    assert duckdb.execute("SELECT task FROM read_parquet(?)", [str(samples)]).fetchall() == [
+        ("pour",)
+    ]
+
+
 def test_dataset_snapshot_rejects_manifest_episode_ids_absent_from_catalog(tmp_path: Path) -> None:
     catalog = Catalog(tmp_path / "catalog")
     manifest = tmp_path / "manifest.parquet"
