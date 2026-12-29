@@ -109,11 +109,6 @@ def test_sanitize_topic_is_injective_across_the_colliding_classes() -> None:
     assert _sanitize_topic(RED) == front
 
 
-def _video_bytes(canonical: Path, topic: str, workdir: Path) -> bytes:
-    with Episode(canonical, workdir=workdir) as episode:
-        return episode.video(topic).read_bytes()
-
-
 def test_colliding_caches_serve_each_camera_its_own_pixels(tmp_path: Path) -> None:
     """The red-vs-blue proof: each topic's cache file and extracted frames are
     byte-exactly ITS OWN recording, matching the single-camera reference."""
@@ -121,7 +116,7 @@ def test_colliding_caches_serve_each_camera_its_own_pixels(tmp_path: Path) -> No
         tmp_path / "red.mcap", {RED: _solid_color_jpegs("red", tmp_path / "red_jpegs")}
     )
     blue_only = _write_source_episode(
-        tmp_path / "blue.mcap", {BLUE: _solid_color_jpegs("blue", tmp_path / "blue_jpegs")}
+        tmp_path / "blue.mcap", {RED: _solid_color_jpegs("blue", tmp_path / "blue_jpegs")}
     )
     pair = _write_source_episode(
         tmp_path / "pair.mcap",
@@ -140,16 +135,27 @@ def test_colliding_caches_serve_each_camera_its_own_pixels(tmp_path: Path) -> No
         red_sha = _sha256(red_mp4.read_bytes())
         blue_sha = _sha256(blue_mp4.read_bytes())
         assert red_sha != blue_sha
-        # Attribution: the shared workdir's per-camera mux equals that camera's
-        # own single-camera reference byte for byte.
-        assert red_sha == _sha256(_video_bytes(red_only, RED, tmp_path / "red-wd"))
-        assert blue_sha == _sha256(_video_bytes(blue_only, BLUE, tmp_path / "blue-wd"))
 
         red_frames = episode.frames(RED, fps=1.0)
         blue_frames = episode.frames(BLUE, fps=1.0)
         red_frame_sha = _sha256(b"".join(frame.path.read_bytes() for frame in red_frames))
         blue_frame_sha = _sha256(b"".join(frame.path.read_bytes() for frame in blue_frames))
         assert red_frame_sha != blue_frame_sha
+
+    # The single-camera recordings share a topic and a workdir. Each must
+    # still match its own camera in the two-camera recording.
+    for recording, expected_video, expected_frames in (
+        (red_only, red_sha, red_frame_sha),
+        (blue_only, blue_sha, blue_frame_sha),
+    ):
+        with Episode(recording, workdir=tmp_path / "shared") as reference:
+            assert _sha256(reference.video(RED).read_bytes()) == expected_video
+            sampled = reference.frames(RED, fps=1.0)
+            assert (
+                _sha256(b"".join(frame.path.read_bytes() for frame in sampled)) == expected_frames
+            )
+            indexed = reference.frames_at_indices(RED, frame_indices=[0])
+            assert indexed[0].path.read_bytes() == sampled[0].path.read_bytes()
 
 
 def test_three_cameras_produce_three_distinct_contact_sheets(tmp_path: Path) -> None:

@@ -70,6 +70,9 @@ class JointStates:
         return columns
 
 
+type _TelemetryProjection = tuple[dict[str, tuple[int, bytes]], tuple[bytes, bytes] | None]
+
+
 class Telemetry:
     """Decode a standard ROS 2 numeric body only when a field is requested."""
 
@@ -77,6 +80,7 @@ class Telemetry:
         self._schema_name = schema_name
         self._schema_data = schema_data
         self._payloads = payloads
+        self._cached: tuple[_TelemetryProjection, bool] | None = None
 
     def __len__(self) -> int:
         return len(self._payloads)
@@ -84,28 +88,74 @@ class Telemetry:
     def raw(self) -> list[bytes]:
         return self._payloads
 
-    @cached_property
-    def _columns(self) -> dict[str, tuple[int, bytes]] | None:
+    def _project(self, fields: list[str] | None) -> _TelemetryProjection | None:
+        """Cache a vector or array first, then all columns on an unrelated read."""
         from hebbian_mcap import decode_telemetry
 
-        return decode_telemetry(self._schema_name, self._schema_data, self._payloads)
+        if self._cached is not None:
+            projection, all_numeric = self._cached
+            numeric, _ = projection
+            if all_numeric or (fields is not None and all(name in numeric for name in fields)):
+                return projection
+            if numeric:
+                fields = None
+
+        if fields:
+            parent, _, axis = fields[0].rpartition(".")
+            if parent and axis in {"x", "y", "z", "w"}:
+                # The decoder ignores w for three-axis vectors.
+                fields = [f"{parent}.{component}" for component in "xyzw"]
+        result = decode_telemetry(
+            self._schema_name,
+            self._schema_data,
+            self._payloads,
+            include_child_frame_id=True,
+            numeric_fields=fields,
+        )
+        if result is not None:
+            self._cached = result, fields is None
+        return result
 
     def numeric_array(self, topic: str, field: str | None) -> np.ndarray | None:
-        if field is None or self._columns is None or field not in self._columns:
+        if field is None or (projection := self._project([field])) is None:
             return None
-        width, buffer = self._columns[field]
+        columns, _ = projection
+        if field not in columns:
+            return None
+        width, buffer = columns[field]
         values = np.frombuffer(buffer, dtype=np.float64)
         return values.copy() if width == 1 else values.reshape(len(self), width).copy()
 
     def arrow_columns(self) -> dict[str, "pyarrow.Array"] | None:
-        # Arrow exposes only top-level fields. Odometry also needs the
-        # child_frame_id string, which stays with the object decoder.
-        if not self._schema_name.endswith("/Imu") or self._columns is None:
-            return None
         import pyarrow
 
+        is_odometry = self._schema_name.endswith("/Odometry")
+        try:
+            # Odometry exposes only child_frame_id. IMU needs its covariance arrays.
+            projection = self._project([] if is_odometry else None)
+        except ValueError:
+            # Use the object decoder for Odometry to preserve its
+            # handling of malformed CDR and invalid UTF-8.
+            if is_odometry:
+                return None
+            raise
+        if projection is None:
+            return None
+        numeric, child_frame_ids = projection
+        # Arrow exposes only top-level fields. Odometry has no top-level numbers.
+        if child_frame_ids is not None:
+            offsets, values = child_frame_ids
+            return {
+                "child_frame_id": pyarrow.Array.from_buffers(
+                    pyarrow.string(),
+                    len(self),
+                    [None, pyarrow.py_buffer(offsets), pyarrow.py_buffer(values)],
+                )
+            }
+        if not self._schema_name.endswith("/Imu"):
+            return None
         columns = {}
-        for name, (width, buffer) in self._columns.items():
+        for name, (width, buffer) in numeric.items():
             if "." not in name:
                 offsets = np.arange(len(self) + 1, dtype=np.int32) * width
                 values = np.frombuffer(buffer, dtype=np.float64)

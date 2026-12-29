@@ -1,18 +1,13 @@
 """The built-in transform: one or more MCAP recordings into a canonical episode.
 
-Not any MCAP. v1 transcodes JPEG/PNG camera images and losslessly inserts a
-missing access-unit delimiter into already-encoded H.264 video. Other video
-violations are refused rather than transcoded into shape, and raw image
-channels are refused outright. Both fail loudly and name what is wrong. Run
-``hflow doctor`` on a source file to see what the transform may need to bridge.
-
-v1 behavior:
+Run ``hflow doctor`` on a source file to inspect its video and container.
 
 - Camera image channels (``sensor_msgs/msg/CompressedImage`` /
   ``foxglove.CompressedImage``, JPEG or PNG payloads) are transcoded to
-  in-band H.264 ``foxglove.CompressedVideo`` (protobuf) on the same topic,
+  in-band H.264 ``foxglove.CompressedVideo`` (protobuf), with
   GOP length from the preset and the stream's measured frame rate.
-- Channels already carrying ``foxglove.CompressedVideo`` pass through after
+- H.264 channels carrying ``foxglove.CompressedVideo`` (protobuf) or
+  ``foxglove_msgs/msg/CompressedVideo`` (ROS 2 CDR) pass through after
   every message is validated against the canonical video constraints
   (``format="h264"``, one AUD-delimited access unit per message, SPS+PPS on
   keyframes, each channel starts on a keyframe). A missing AUD is prepended
@@ -21,14 +16,10 @@ v1 behavior:
   loudly because the provenance stamp asserts conformance.
   Raw ``sensor_msgs/msg/Image``/``foxglove.RawImage`` is not supported in v1
   (explicit error).
-- Every other channel passes through byte-for-byte with its original schema.
-  A topic may name only one source channel. MCAP allows several channels to
-  share a topic, but topic-keyed reads cannot represent that, and the default
-  checks use those reads. The transform refuses the file with
-  ``SourceNotConforming`` instead of publishing both channels (#597). The
-  reader can still open an already-written file by channel id. Per-message
-  ``sequence`` numbers and per-channel metadata maps are not carried through
-  the batch reader seam and are dropped; both are rare and advisory.
+- Other channels retain their payloads, message encoding and schema.
+  A topic must identify one channel per source. Multiple sources may
+  contribute compatible signals at disjoint times. The transform drops
+  message sequence numbers and channel metadata maps.
 - Topic-group chunking: camera-schema topics to the ``cameras`` group, bulk
   non-camera channels (mean payload over ``BULK_MESSAGE_BYTES`` -- point
   clouds, occupancy grids) to ``bulk``, everything else to ``state``, with
@@ -37,39 +28,40 @@ v1 behavior:
   into ``provenance/v1``, because the assignment is partly data-derived and
   group names appear nowhere in the MCAP itself.
 - Derived signals (``derived=``): each :class:`~hflow.resample.DerivedSeries`
-  becomes a NEW channel in the state group -- message encoding ``json``, one
+  becomes a new channel in the state group by default -- message encoding ``json``, one
   message per grid point, schema ``derived/v1`` (jsonschema). Each derived
   channel's version and the resample policy version are stamped into
   ``provenance/v1``, and the derived topics+versions fold into
   ``pipeline_version`` so a changed derivation changes the content hash.
 - ``ffmpeg_version`` is stamped only when video work actually happened (a
-  transcode ran); otherwise the literal ``FFMPEG_VERSION_NOT_USED`` is
+  transcode ran); otherwise the literal ``not-used`` is
   written, so camera-less episodes never trigger the pinned-ffmpeg download.
-- Source Metadata records and Attachments are copied through -- except a
-  stale ``provenance/v1``, which is replaced by this transform's own stamps
-  (schema_version, pipeline_version, ffmpeg_version, gop_preset, gop_seconds,
-  source_uri).
+- Source metadata common to all inputs is retained, except for
+  ``provenance/v1``, which the transform writes. Selected attachments
+  receive the same clock offsets as the messages.
 - Messages are written in global log-time order; the writer distributes them
   to per-group chunk streams.
 """
 
 import hashlib
 import json
+import os
+import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 from hebbian_mcap import (
     COMPRESSED_VIDEO_SCHEMA,
     NO_SCHEMA_ID,
     ChannelId,
-    CompressedVideo,
     CompressedVideoCodec,
     GroupedMcapWriter,
+    H264Picture,
     SchemaId,
     encode_compressed_video,
 )
@@ -265,13 +257,72 @@ def _input_codec_for_image_format(image_format: str, topic: str) -> Literal["mjp
     )
 
 
+# The group targets require a full pass over the final payload sizes. Keep
+# small episodes in memory and spill only the excess beside the destination.
+_PAYLOAD_MEMORY_LIMIT_BYTES = 96 * 1024 * 1024
+_TRANSFORM_BATCH_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _PayloadRange:
+    offset: int
+    size: int
+
+    def __len__(self) -> int:
+        return self.size
+
+
+class _PayloadStore:
+    def __init__(self, directory: Path, stack: ExitStack) -> None:
+        self.directory = directory
+        self._stack = stack
+        self._remaining = _PAYLOAD_MEMORY_LIMIT_BYTES
+        self._file: IO[bytes] | None = None
+        self._staged_size = 0
+        self._flushed_size = 0
+
+    def store(self, payload: bytes) -> bytes | _PayloadRange:
+        # Reserve space for small telemetry to avoid a disk read per sample.
+        reserve = _PAYLOAD_MEMORY_LIMIT_BYTES // 3 if len(payload) > 1024 else 0
+        if len(payload) + reserve <= self._remaining:
+            self._remaining -= len(payload)
+            return payload
+        if self._file is None:
+            self._file = self._stack.enter_context(
+                tempfile.TemporaryFile(  # noqa: SIM115 -- owned by ExitStack
+                    mode="w+b", dir=self.directory, buffering=1024 * 1024
+                )
+            )
+        offset = self._staged_size
+        self._staged_size += self._file.write(payload)
+        return _PayloadRange(offset, len(payload))
+
+    def read(self, payload: bytes | _PayloadRange) -> bytes:
+        if isinstance(payload, bytes):
+            return payload
+        assert self._file is not None
+        # Transcoding can append new payloads while reading staged images.
+        # Only flush when a positional read reaches the newly buffered bytes.
+        if payload.offset + payload.size > self._flushed_size:
+            self._file.flush()
+            self._flushed_size = self._staged_size
+        descriptor = self._file.fileno()
+        data = os.pread(descriptor, payload.size, payload.offset)
+        # A single kernel read may be shorter than a large MCAP message.
+        while len(data) < payload.size:
+            more = os.pread(descriptor, payload.size - len(data), payload.offset + len(data))
+            if not more:
+                raise OSError("incomplete read of staged MCAP payload")
+            data += more
+        return data
+
+
 @dataclass(slots=True)
-class _OutgoingMessage:
+class _StagedMessage:
     log_time: int
     publish_time: int
-    # Source and derived topics are unique by the time messages are buffered.
     topic: str
-    data: bytes
+    data: bytes | _PayloadRange
 
 
 @dataclass(slots=True)
@@ -282,7 +333,7 @@ class _TopicStatistics:
     message_count: int
 
 
-def _topic_statistics(outgoing: Sequence[_OutgoingMessage]) -> dict[str, _TopicStatistics]:
+def _topic_statistics(outgoing: Sequence[_StagedMessage]) -> dict[str, _TopicStatistics]:
     """Measure the payloads once, after transcoding and window selection."""
     statistics: dict[str, _TopicStatistics] = {}
     for message in outgoing:
@@ -370,88 +421,33 @@ def _resolve_passthrough_video_codec(topic: str, info: TopicInfo) -> CompressedV
         ) from error
 
 
-@dataclass(frozen=True)
-class _PassthroughVideoMessage:
-    """The H.264 payload parsed at the codec boundary, independent of its encoding."""
-
-    format: Literal["h264"]
-    data: bytes
-
-
-def _parse_passthrough_video_message(
-    topic: str, decoded_message: CompressedVideo
-) -> _PassthroughVideoMessage:
-    if decoded_message.format != "h264":
-        raise SourceNotConforming(
-            f"pass-through video topic {topic!r} carries format "
-            f"{decoded_message.format!r}; the canonical convention requires 'h264' "
-            "(re-encode upstream -- v1 does not transcode CompressedVideo)"
-        )
-    return _PassthroughVideoMessage(format="h264", data=decoded_message.data)
-
-
-def _insert_missing_passthrough_video_aud(
-    topic: str, message: _PassthroughVideoMessage
-) -> _PassthroughVideoMessage:
-    """Repair the one canonical constraint that is lossless to bridge."""
+def _canonical_picture(
+    topic: str, codec: CompressedVideoCodec, message: bytes, *, is_first_message: bool
+) -> H264Picture:
+    """Apply the canonical GOP and parameter-set rules to a single picture."""
     try:
-        canonical_data = video_module.ensure_access_unit_delimiter(message.data)
+        picture = codec.inspect_h264(message)
     except ValueError as error:
         raise SourceNotConforming(
             f"pass-through video topic {topic!r} violates the canonical convention: {error}"
         ) from error
-    return _PassthroughVideoMessage(format=message.format, data=canonical_data)
-
-
-def _validate_passthrough_video_payload(
-    topic: str, message: _PassthroughVideoMessage, *, is_first_message: bool
-) -> "video_module.AccessUnit":
-    """Parse a pass-through message into its single access unit, refusing any
-    that violates the canonical video constraints.
-
-    The provenance stamp asserts the whole file conforms (FORMAT.md), so a
-    pre-encoded video channel from another recorder must be proven
-    conforming, not trusted.
-
-    Returns what it parsed rather than a validity flag: the caller needs
-    ``is_keyframe`` to measure the channel's cadence, and re-splitting the
-    stream to recover it would parse every message twice. A bool return would
-    be the second job, because "was it valid" is already carried by whether
-    this raised.
-    """
-    try:
-        access_units = video_module.split_annex_b_stream(message.data)
-    except ValueError as error:
-        raise SourceNotConforming(
-            f"pass-through video topic {topic!r} violates the canonical convention: "
-            f"{error} (re-encode upstream -- v1 does not transcode CompressedVideo)"
-        ) from error
-    if len(access_units) != 1:
-        raise SourceNotConforming(
-            f"pass-through video topic {topic!r} has a message containing "
-            f"{len(access_units)} access units; the canonical convention requires "
-            "exactly one decodable frame per message"
-        )
-    access_unit = access_units[0]
-    if access_unit.is_keyframe and not access_unit.has_parameter_sets:
+    if picture.is_keyframe and not picture.has_parameter_sets:
         raise SourceNotConforming(
             f"pass-through video topic {topic!r} has a keyframe without SPS/PPS; "
             "the canonical convention requires parameter sets on every keyframe"
         )
-    if is_first_message and not access_unit.is_keyframe:
+    if is_first_message and not picture.is_keyframe:
         raise SourceNotConforming(
             f"pass-through video topic {topic!r} starts mid-GOP: its first message "
             "is not a keyframe, so the stream is not decodable from the start"
         )
-    coding_types = video_module.scan_picture_coding_types(message.data)
-    if coding_types.b_picture_count:
+    if picture.reorder_depth:
         raise SourceNotConforming(
             f"pass-through video topic {topic!r} carries B-frames (reorder depth "
-            f"{coding_types.reorder_depth}); the canonical convention requires "
-            "bframes=0 because a -c:v copy MP4 remux drops the reorder tail "
-            "(measured 301 of 303 in #250) -- re-encode upstream with bframes=0"
+            f"{picture.reorder_depth}); the canonical convention requires "
+            "bframes=0 because a stream-copy MP4 remux can drop the reorder tail"
         )
-    return access_unit
+    return picture
 
 
 def _observed_keyframe_interval_seconds(keyframe_log_times: list[int]) -> float | None:
@@ -473,27 +469,53 @@ def _observed_keyframe_interval_seconds(keyframe_log_times: list[int]) -> float 
     return median(intervals) / NANOSECONDS_PER_SECOND
 
 
-def _decode_compressed_images(
-    topic: str, info: TopicInfo, raw_payloads: list[bytes]
-) -> tuple[list[bytes], list[str], str]:
-    """Decode CompressedImage payloads to (image bytes, frame ids, ffmpeg codec)."""
+def _transcode_camera(
+    info: TopicInfo,
+    frames: list[_StagedMessage],
+    *,
+    offset_ns: int,
+    gop_seconds: float,
+    crf: int,
+    payload_store: _PayloadStore,
+) -> Iterator[_StagedMessage]:
+    """Decode after source validation and feed one camera at a time to FFmpeg."""
+    topic = info.topic
     decoder = _resolve_decoder(topic, info)
-
-    images: list[bytes] = []
-    frame_ids: list[str] = []
     formats: set[str] = set()
-    for payload in raw_payloads:
-        decoded = decoder(payload)
-        images.append(bytes(decoded.data))
-        formats.add(str(decoded.format))
-        # sensor_msgs/msg/CompressedImage nests the frame in its header;
-        # foxglove.CompressedImage has no header and carries it at top level.
-        header = getattr(decoded, "header", None)
-        frame_id = header.frame_id if header is not None else getattr(decoded, "frame_id", "")
-        frame_ids.append(str(frame_id))
-    if len(formats) != 1:
-        raise SourceNotConforming(f"camera topic {topic!r} mixes image formats {sorted(formats)}")
-    return images, frame_ids, _input_codec_for_image_format(formats.pop(), topic)
+    frame_ids: list[str] = []
+    with tempfile.TemporaryFile(dir=payload_store.directory) as images:
+        for frame in frames:
+            decoded = decoder(payload_store.read(frame.data))
+            formats.add(str(decoded.format))
+            # ROS nests the frame ID in the header. Foxglove stores it directly.
+            header = getattr(decoded, "header", None)
+            frame_id = header.frame_id if header is not None else getattr(decoded, "frame_id", "")
+            frame_ids.append(str(frame_id) or topic.strip("/"))
+            images.write(bytes(decoded.data))
+        if len(formats) != 1:
+            raise SourceNotConforming(
+                f"camera topic {topic!r} mixes image formats {sorted(formats)}"
+            )
+        input_codec = _input_codec_for_image_format(formats.pop(), topic)
+        fps = (
+            video_module.estimate_fps_from_log_times(
+                [frame.log_time for frame in frames], topic=topic
+            )
+            if len(frames) >= 2
+            else 1.0
+        )
+        access_units = video_module.encode_images_to_h264(
+            video_module.ImageSequenceFile(images, len(frames)),
+            fps=fps,
+            gop_frames=max(1, round(gop_seconds * fps)),
+            crf=crf,
+            input_codec=input_codec,
+        )
+
+    for frame, frame_id, unit in zip(frames, frame_ids, access_units, strict=True):
+        # Only container times move. Preserve the original source clock in the video.
+        payload = encode_compressed_video(frame.log_time - offset_ns, frame_id, unit.data, "h264")
+        yield replace(frame, data=payload_store.store(payload))
 
 
 def _video_decode_start(
@@ -508,11 +530,7 @@ def _video_decode_start(
     codec = _resolve_passthrough_video_codec(info.topic, info)
 
     def keyframe(payload: bytes) -> bool:
-        message = _parse_passthrough_video_message(info.topic, codec.decode(payload))
-        repaired = _insert_missing_passthrough_video_aud(info.topic, message)
-        return _validate_passthrough_video_payload(
-            info.topic, repaired, is_first_message=False
-        ).is_keyframe
+        return _canonical_picture(info.topic, codec, payload, is_first_message=False).is_keyframe
 
     if keyframe(first.data[0]):
         return start_ns
@@ -544,7 +562,7 @@ def _select_channels(
     """Plan channel names and disjoint encoder intervals before canonicalization."""
     sources = reader.channels()
     if topics is None and start_ns is None and end_ns is None and not camera_restarts:
-        return sources, reader.iter_batches()
+        return sources, reader.iter_batches(batch_max_bytes=_TRANSFORM_BATCH_BYTES)
     if isinstance(topics, str) or (topics is not None and not topics):
         raise ValueError("topics must be a nonempty sequence or mapping of topic names")
     names = {info.topic for info in sources.values()}
@@ -590,12 +608,19 @@ def _select_channels(
 
     def batches() -> Iterator[MessageBatch]:
         if ordinary:
-            yield from reader.iter_batches(start_ns=start_ns, end_ns=end_ns, channel_ids=ordinary)
+            yield from reader.iter_batches(
+                start_ns=start_ns,
+                end_ns=end_ns,
+                channel_ids=ordinary,
+                batch_max_bytes=_TRANSFORM_BATCH_BYTES,
+            )
         for destination, source, floor, stop in windows:
             begin = max(start_ns or 0, floor)
             if source.schema_name in PASSTHROUGH_VIDEO_SCHEMA_NAMES:
                 begin = _video_decode_start(reader, source, begin, stop, floor)
-            for batch in reader.iter_batches([source.topic], begin, stop):
+            for batch in reader.iter_batches(
+                [source.topic], begin, stop, batch_max_bytes=_TRANSFORM_BATCH_BYTES
+            ):
                 yield replace(batch, channel_id=destination, topic=infos[destination].topic)
 
     return infos, batches()
@@ -693,7 +718,7 @@ def _combine_inputs(
             groups.setdefault(info.topic, []).append((index, info))
 
     destinations: dict[tuple[int, int], int] = {}
-    camera_offsets: dict[int, int] = {}
+    image_channel_offsets: dict[int, int] = {}
     channels: dict[int, TopicInfo] = {}
     for topic, members in groups.items():
         first = members[0][1]
@@ -712,7 +737,7 @@ def _combine_inputs(
             channels[identifier] = replace(info, channel_id=identifier, topic=name)
             destinations[index, info.channel_id] = identifier
             if info.schema_name in _TRANSCODABLE_IMAGE_SCHEMAS:
-                camera_offsets[identifier] = inputs[index].source.offset_ns
+                image_channel_offsets[identifier] = inputs[index].source.offset_ns
 
     # Segment suffixes can collide with a literal source topic.
     _check_unique_topics(channels)
@@ -750,7 +775,7 @@ def _combine_inputs(
                         f"overlapping sources for topic {topic!r}, rename one source"
                     )
 
-    return channels, batches(), camera_offsets
+    return channels, batches(), image_channel_offsets
 
 
 def _source_description(item: _Input) -> dict[str, object]:
@@ -915,10 +940,16 @@ def write_canonical_episodes(
         recordings = [
             _open_recording(stack, source, transform_config, gop_seconds) for source in sources
         ]
-        return [
-            _write_selection(recordings, selection, transform_config, gop_seconds, source_uri)
-            for selection in selections
-        ]
+        stamps: list[EpisodeStamps] = []
+        for selection in selections:
+            with ExitStack() as selection_stack:
+                payloads = _PayloadStore(Path(selection.output).parent, selection_stack)
+                stamps.append(
+                    _write_selection(
+                        recordings, selection, transform_config, gop_seconds, source_uri, payloads
+                    )
+                )
+        return stamps
 
 
 def _write_selection(
@@ -927,6 +958,7 @@ def _write_selection(
     transform_config: TransformConfig,
     gop_seconds: float,
     source_uri: str | None,
+    payload_store: _PayloadStore,
 ) -> EpisodeStamps:
     inputs = [_select_input(recording, selection) for recording in recordings]
     single = inputs[0].source if len(inputs) == 1 and inputs[0].source.offset_ns == 0 else None
@@ -939,7 +971,7 @@ def _write_selection(
         transform_config,
         {derived_topic: version for derived_topic, _series, version in derived_channels},
     )
-    infos, batches, camera_offsets = _combine_inputs(inputs)
+    infos, batches, image_channel_offsets = _combine_inputs(inputs)
     for info in infos.values():
         if info.schema_name in _RAW_IMAGE_SCHEMAS:
             raise SourceNotConforming(
@@ -956,74 +988,43 @@ def _write_selection(
                 "channel topic; pick a topic not present in the source"
             )
 
-    transcode_channel_ids = sorted(
-        channel_id
-        for channel_id, info in infos.items()
-        if info.schema_name in _TRANSCODABLE_IMAGE_SCHEMAS
-    )
-
-    # Buffering the episode in memory is intentional at the supported recording scale.
-    outgoing: list[_OutgoingMessage] = []
-    camera_log_times: dict[int, list[int]] = {cid: [] for cid in transcode_channel_ids}
-    camera_publish_times: dict[int, list[int]] = {cid: [] for cid in transcode_channel_ids}
-    camera_payloads: dict[int, list[bytes]] = {cid: [] for cid in transcode_channel_ids}
-    passthrough_video_channel_ids = {
-        channel_id
-        for channel_id, info in infos.items()
-        if info.schema_name in PASSTHROUGH_VIDEO_SCHEMA_NAMES
-    }
+    outgoing: list[_StagedMessage] = []
+    camera_frames: dict[int, list[_StagedMessage]] = {}
     passthrough_video_codecs: dict[int, CompressedVideoCodec] = {}
-    passthrough_video_channels_with_messages: set[int] = set()
-    # Log time of every keyframe on each pass-through channel, so the
-    # cadence stamped into provenance is measured off the bytes being
-    # copied rather than read off a config the copy never applied.
+    # Measure cadence from the accepted pictures. The encoder's GOP setting
+    # has no effect on a camera that already supplied H.264.
     passthrough_keyframe_log_times: dict[int, list[int]] = {}
     for batch in batches:
-        if batch.channel_id in camera_payloads:
-            camera_log_times[batch.channel_id].extend(int(t) for t in batch.log_times)
-            camera_publish_times[batch.channel_id].extend(int(t) for t in batch.publish_times)
-            camera_payloads[batch.channel_id].extend(batch.data)
-        else:
-            if batch.channel_id in passthrough_video_channel_ids:
-                if batch.channel_id not in passthrough_video_codecs:
-                    passthrough_video_codecs[batch.channel_id] = _resolve_passthrough_video_codec(
-                        batch.topic, infos[batch.channel_id]
-                    )
-                codec = passthrough_video_codecs[batch.channel_id]
-                canonical_payloads: list[bytes] = []
-                for message_index, payload in enumerate(batch.data):
-                    is_first_message = (
-                        batch.channel_id not in passthrough_video_channels_with_messages
-                    )
-                    video_message = _parse_passthrough_video_message(
-                        batch.topic, codec.decode(payload)
-                    )
-                    repaired_video_message = _insert_missing_passthrough_video_aud(
-                        batch.topic, video_message
-                    )
-                    access_unit = _validate_passthrough_video_payload(
-                        batch.topic,
-                        repaired_video_message,
-                        is_first_message=is_first_message,
-                    )
-                    if access_unit.is_keyframe:
-                        passthrough_keyframe_log_times.setdefault(batch.channel_id, []).append(
-                            int(batch.log_times[message_index])
-                        )
-                    if repaired_video_message.data != video_message.data:
-                        payload = codec.replace_data(payload, repaired_video_message.data)
-                    canonical_payloads.append(payload)
-                    passthrough_video_channels_with_messages.add(batch.channel_id)
-            else:
-                canonical_payloads = batch.data
-            outgoing.extend(
-                _OutgoingMessage(
-                    log_time=int(batch.log_times[index]),
-                    publish_time=int(batch.publish_times[index]),
-                    topic=batch.topic,
-                    data=payload,
+        channel_id = batch.channel_id
+        info = infos[channel_id]
+        codec = passthrough_video_codecs.get(channel_id)
+        if codec is None and info.schema_name in PASSTHROUGH_VIDEO_SCHEMA_NAMES:
+            codec = _resolve_passthrough_video_codec(batch.topic, info)
+            passthrough_video_codecs[channel_id] = codec
+
+        destination = (
+            camera_frames.setdefault(channel_id, [])
+            if channel_id in image_channel_offsets
+            else outgoing
+        )
+        # Convert each bounded timestamp column once. Stage repaired pictures
+        # immediately so the batch never holds a second set of video payloads.
+        for log_time, publish_time, payload in zip(
+            batch.log_times.tolist(), batch.publish_times.tolist(), batch.data, strict=True
+        ):
+            if codec is not None:
+                picture = _canonical_picture(
+                    batch.topic,
+                    codec,
+                    payload,
+                    is_first_message=channel_id not in passthrough_keyframe_log_times,
                 )
-                for index, payload in enumerate(canonical_payloads)
+                if picture.is_keyframe:
+                    passthrough_keyframe_log_times.setdefault(channel_id, []).append(log_time)
+                if picture.repaired_message is not None:
+                    payload = picture.repaired_message
+            destination.append(
+                _StagedMessage(log_time, publish_time, batch.topic, payload_store.store(payload))
             )
 
     if single is None or start_ns is not None or end_ns is not None or single.camera_restarts:
@@ -1031,52 +1032,25 @@ def _write_selection(
         infos = {
             channel_id: info
             for channel_id, info in infos.items()
-            if info.topic in active_topics or camera_payloads.get(channel_id)
+            if info.topic in active_topics or channel_id in camera_frames
         }
         if not infos:
             raise SourceNotConforming("no source messages in the selected interval")
 
-    for channel_id in transcode_channel_ids:
-        payloads = camera_payloads[channel_id]
-        if not payloads:
-            # Nothing to encode. The declared channel is still written
-            # below with no messages, like any other empty channel (#528).
-            continue
-        topic = infos[channel_id].topic
-        images, frame_ids, input_codec = _decode_compressed_images(
-            topic, infos[channel_id], payloads
-        )
-        log_times = camera_log_times[channel_id]
-        if len(log_times) >= 2:
-            fps = video_module.estimate_fps_from_log_times(log_times, topic=topic)
-        else:
-            fps = 1.0  # degenerate single-frame stream; GOP collapses to 1
-        gop_frames = max(1, round(gop_seconds * fps))
-        access_units = video_module.encode_images_to_h264(
-            images,
-            fps=fps,
-            gop_frames=gop_frames,
-            crf=transform_config.crf,
-            input_codec=input_codec,
-        )
-        for index, access_unit in enumerate(access_units):
-            outgoing.append(
-                _OutgoingMessage(
-                    log_time=log_times[index],
-                    publish_time=camera_publish_times[channel_id][index],
-                    topic=topic,
-                    data=encode_compressed_video(
-                        # Preserve the same source-clock timestamp an unaligned
-                        # transcode would emit. Only the container times move.
-                        log_times[index] - camera_offsets[channel_id],
-                        frame_ids[index] or topic.strip("/"),
-                        access_unit.data,
-                        "h264",
-                    ),
-                )
+    # Fully consume the source before image decoding so CRC failures and
+    # invalid source overlaps take precedence over camera content errors.
+    video_transcode_ran = bool(camera_frames)
+    for channel_id in sorted(camera_frames):
+        outgoing.extend(
+            _transcode_camera(
+                infos[channel_id],
+                camera_frames.pop(channel_id),
+                offset_ns=image_channel_offsets[channel_id],
+                gop_seconds=gop_seconds,
+                crf=transform_config.crf,
+                payload_store=payload_store,
             )
-
-    video_transcode_ran = any(payloads for payloads in camera_payloads.values())
+        )
 
     for derived_topic, series, _version in derived_channels:
         column_values = {
@@ -1092,11 +1066,11 @@ def _write_selection(
                 column_name: values[point_index] for column_name, values in column_values.items()
             }
             outgoing.append(
-                _OutgoingMessage(
+                _StagedMessage(
                     log_time=timestamp_ns,
                     publish_time=timestamp_ns,
                     topic=derived_topic,
-                    data=json.dumps(payload_object, sort_keys=True).encode(),
+                    data=payload_store.store(json.dumps(payload_object, sort_keys=True).encode()),
                 )
             )
 
@@ -1154,7 +1128,7 @@ def _write_selection(
         output_channel_ids: dict[str, ChannelId] = {}
         for source_channel_id in sorted(infos, key=lambda cid: (infos[cid].topic, cid)):
             info = infos[source_channel_id]
-            if source_channel_id in camera_payloads:
+            if source_channel_id in image_channel_offsets:
                 if video_schema_id is None:
                     video_schema_id = writer.register_schema(
                         name=CANONICAL_VIDEO_SCHEMA_NAME,
@@ -1204,18 +1178,16 @@ def _write_selection(
                 group=resolved_topic_groups[derived_topic],
             )
 
-        # Ordering affects the episode ID. The writer breaks timestamp ties by
-        # output topic and preserves input order for ties within one topic.
-        writer.write_merged(
-            (
+        # write_merged collects the entire iterable. Sort only headers with
+        # the same stable tie-break and hand the writer one payload at a time.
+        outgoing.sort(key=lambda message: (message.log_time, message.topic))
+        for message in outgoing:
+            writer.write_message(
                 output_channel_ids[message.topic],
                 message.log_time,
-                message.data,
+                payload_store.read(message.data),
                 message.publish_time,
-                0,
             )
-            for message in outgoing
-        )
 
         for record_name, record_data in source_metadata.items():
             if record_name in (METADATA_RECORD_EPISODE, METADATA_RECORD_PROVENANCE):

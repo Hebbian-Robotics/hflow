@@ -37,9 +37,11 @@ import hashlib
 import json
 import math
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 
 import duckdb
@@ -106,9 +108,8 @@ TABLE_COLUMN_DDL: dict[str, str] = {
 
 _TABLE_NAMES = tuple(TABLE_COLUMN_DDL)
 
-# Every table except episodes: written before it, force-aligned to its
-# recorded_at afterwards (see append_episode's repair passes). Derived so a
-# table added to TABLE_COLUMN_DDL automatically joins every dependent pass.
+# Commit episodes last. The winner repairs any pre-existing dependents
+# whose recorded_at may have come from another writer.
 _DEPENDENT_TABLE_NAMES = tuple(name for name in TABLE_COLUMN_DDL if name != "episodes")
 
 # Appends this process already verified (or repaired) as recorded_at-aligned,
@@ -877,6 +878,35 @@ class Catalog:
         append that did nothing. ``None`` (the local dev loop, any caller
         outside the runtime) records NULL.
         """
+        return self._append_episode(
+            canonical_path=canonical_path,
+            known_episode_id=None,
+            stamps=stamps,
+            episode_metadata=episode_metadata,
+            check_rows=check_rows,
+            quarantine_tags=quarantine_tags,
+            source_uri=source_uri,
+            uri=uri,
+            orchestrator_run_id=orchestrator_run_id,
+            execution_id=execution_id,
+            time_bounds=time_bounds,
+        )
+
+    def _append_episode(
+        self,
+        *,
+        canonical_path: Path,
+        known_episode_id: str | None,
+        stamps: EpisodeStamps,
+        episode_metadata: dict[str, str],
+        check_rows: Sequence[CheckRunRow],
+        quarantine_tags: Sequence[str],
+        source_uri: str | None,
+        uri: str | None,
+        orchestrator_run_id: str | None,
+        execution_id: str | None,
+        time_bounds: EpisodeTimeBounds | None,
+    ) -> AppendResult:
         # One stored representation of "no orchestrator". A blank arrives
         # easily from an adapter reading its own environment
         # (``os.environ.get("RUN_ID", "")``), and storing it verbatim would
@@ -888,7 +918,7 @@ class Catalog:
             orchestrator_run_id = None
         if execution_id is not None and not execution_id.strip():
             raise ValueError("execution_id must be non-empty when supplied")
-        episode_id = content_episode_id(canonical_path)
+        episode_id = known_episode_id or content_episode_id(canonical_path)
         # One normalized shape feeds every consumer below -- the run
         # fingerprint, the replay repair pass, and the dependent-table
         # inserts. Normalizing any later would let np.float32(0.4) and
@@ -912,41 +942,53 @@ class Catalog:
             check_rows,
             quarantine_tags,
         )
-        run_fingerprint = self._append_fingerprint(
-            episode_id=episode_id,
-            outcome_fingerprint=outcome_fingerprint,
-            source_uri=source_uri,
-            execution_id=execution_id,
-        )
-        file_stem = f"{episode_id}-{run_fingerprint}"
+        # A replay with an explicit execution ID may need no SQL at all.
+        # Otherwise share one private connection across lookup, repair and commit.
+        with ExitStack() as stack:
 
-        # Create-if-absent: the episodes file is written last (manifest-last,
-        # in miniature), so its existence proves the whole append completed.
-        # A replay is also the retry lane for #51's residual crash window (a
-        # winner that died between creating episodes and force-aligning the
-        # dependents), so it reconciles dependent recorded_at before
-        # returning instead of trusting the previous attempt blindly.
-        if self.location.exists(f"episodes/{file_stem}.parquet"):
-            self._reconcile_replayed_append(
-                file_stem=file_stem,
+            @cache
+            def append_connection() -> duckdb.DuckDBPyConnection:
+                database = stack.enter_context(duckdb.connect())
+                # Tiny per-episode files leave little work for more workers.
+                database.execute("SET threads = least(current_setting('threads'), 4)")
+                return database
+
+            run_fingerprint = self._append_fingerprint(
+                append_connection,
                 episode_id=episode_id,
-                run_fingerprint=run_fingerprint,
-                check_rows=check_rows,
+                outcome_fingerprint=outcome_fingerprint,
+                source_uri=source_uri,
+                execution_id=execution_id,
             )
-            return AppendResult(
-                episode_id=episode_id, run_fingerprint=run_fingerprint, written=False
-            )
+            file_stem = f"{episode_id}-{run_fingerprint}"
 
-        recorded_at = datetime.now(UTC)
-        promoted = {key: episode_metadata.get(key) for key in _PROMOTED_EPISODE_KEYS}
-        extra_metadata = {
-            key: value
-            for key, value in episode_metadata.items()
-            if key not in _PROMOTED_EPISODE_KEYS
-        }
+            # Create-if-absent: the episodes file is written last (manifest-last,
+            # in miniature), so its existence proves the whole append completed.
+            # A replay is also the retry lane for #51's residual crash window (a
+            # winner that died between creating episodes and force-aligning the
+            # dependents), so it reconciles dependent recorded_at before
+            # returning instead of trusting the previous attempt blindly.
+            if self.location.exists(f"episodes/{file_stem}.parquet"):
+                self._reconcile_replayed_append(
+                    append_connection,
+                    file_stem=file_stem,
+                    episode_id=episode_id,
+                    run_fingerprint=run_fingerprint,
+                    check_rows=check_rows,
+                )
+                return AppendResult(
+                    episode_id=episode_id, run_fingerprint=run_fingerprint, written=False
+                )
 
-        connection = duckdb.connect()
-        try:
+            recorded_at = datetime.now(UTC)
+            promoted = {key: episode_metadata.get(key) for key in _PROMOTED_EPISODE_KEYS}
+            extra_metadata = {
+                key: value
+                for key, value in episode_metadata.items()
+                if key not in _PROMOTED_EPISODE_KEYS
+            }
+
+            connection = append_connection()
             for table_name, column_ddl in TABLE_COLUMN_DDL.items():
                 connection.execute(f"CREATE TABLE {table_name} ({column_ddl})")
             connection.execute(
@@ -1001,42 +1043,25 @@ class Catalog:
                     staged_file = staging_dir / f"{table_name}.parquet"
                     escaped = str(staged_file).replace("'", "''")
                     connection.execute(f"COPY {table_name} TO '{escaped}' (FORMAT PARQUET)")
+                existing_dependents: list[str] = []
                 for table_name in _DEPENDENT_TABLE_NAMES:
                     staged_file = staging_dir / f"{table_name}.parquet"
                     dependent_key = f"{table_name}/{file_stem}.parquet"
-                    self.location.store_file_if_absent(staged_file, dependent_key)
+                    if not self.location.store_file_if_absent(staged_file, dependent_key):
+                        existing_dependents.append(table_name)
                 episodes_created = self.location.store_file_if_absent(
                     staging_dir / "episodes.parquet", f"episodes/{file_stem}.parquet"
                 )
                 if episodes_created:
-                    # store_file_if_absent on episodes is atomic, so at most
-                    # one caller ever observes True: we are now the unique,
-                    # durable owner of this file_stem, whether this is a
-                    # solo append, the winner of a race against a concurrent
-                    # duplicate, or a retry repairing a crashed earlier
-                    # attempt. Force every dependent to carry OUR
-                    # recorded_at -- unconditionally, since a losing
-                    # dependent write above (crash debris or a concurrent
-                    # racer that did not go on to win episodes) may hold a
-                    # different one. Every file of ONE append must carry one
-                    # recorded_at: the per-key "latest" views (curation.py)
-                    # each independently rank rows by (recorded_at,
-                    # run_fingerprint) per table, so a mismatch could let
-                    # them pick two different runs as "latest" for the same
-                    # episode and stitch together rows that never belonged
-                    # to the same outcome. ``publish`` is an unconditional
-                    # atomic replace (rename-into-place locally, a plain put
-                    # on a bucket) -- safe here because we already hold the
-                    # unique win on episodes.
-                    for table_name in _DEPENDENT_TABLE_NAMES:
+                    # Only the episodes winner may replace files. Our successful
+                    # creates already carry its recorded_at. Existing files may
+                    # belong to a crashed attempt or a different concurrent writer.
+                    for table_name in existing_dependents:
                         staged_file = staging_dir / f"{table_name}.parquet"
                         dependent_key = f"{table_name}/{file_stem}.parquet"
                         self.location.publish(staged_file, dependent_key)
-                    # The winner just aligned everything itself; later replays
-                    # in this process can skip the verification pass.
+                    # Memoize only after all repairs succeed.
                     _reconciled_append_stems.add((str(self.location), file_stem))
-        finally:
-            connection.close()
 
         return AppendResult(
             episode_id=episode_id, run_fingerprint=run_fingerprint, written=episodes_created
@@ -1044,6 +1069,7 @@ class Catalog:
 
     def _append_fingerprint(
         self,
+        append_connection: Callable[[], duckdb.DuckDBPyConnection],
         *,
         episode_id: str,
         outcome_fingerprint: str,
@@ -1064,9 +1090,9 @@ class Catalog:
             self.sync_for_read(("episodes",))
             if not any(self.table_dir("episodes").glob("*.parquet")):
                 return outcome_fingerprint
-            connection = duckdb.connect()
-            try:
-                latest = connection.execute(
+            latest = (
+                append_connection()
+                .execute(
                     "SELECT episode_id, run_fingerprint FROM read_parquet(?, union_by_name=true) "
                     "WHERE episode_id = ? OR (source_uri IS NOT NULL AND source_uri = ?) "
                     "ORDER BY recorded_at DESC, run_fingerprint DESC LIMIT 1",
@@ -1075,9 +1101,9 @@ class Catalog:
                         episode_id,
                         source_uri,
                     ],
-                ).fetchone()
-            finally:
-                connection.close()
+                )
+                .fetchone()
+            )
             if latest is None:
                 # Let replay reconciliation diagnose an empty commit marker.
                 return outcome_fingerprint
@@ -1098,6 +1124,7 @@ class Catalog:
 
     def _reconcile_replayed_append(
         self,
+        append_connection: Callable[[], duckdb.DuckDBPyConnection],
         *,
         file_stem: str,
         episode_id: str,
@@ -1128,75 +1155,72 @@ class Catalog:
         if memo_key in _reconciled_append_stems:
             return
         episodes_file = self.location.fetch(f"episodes/{file_stem}.parquet")
-        connection = duckdb.connect()
-        try:
-            # The committed timestamp stays inside DuckDB throughout:
-            # materializing a TIMESTAMPTZ into Python would require pytz,
-            # which is not a dependency.
-            episodes_pattern = quote_sql_string(exact_path_pattern(episodes_file))
-            connection.execute(
-                "CREATE TABLE committed_timestamp AS "
-                f"SELECT recorded_at FROM read_parquet({episodes_pattern}) LIMIT 1"
+        connection = append_connection()
+        # The committed timestamp stays inside DuckDB throughout:
+        # materializing a TIMESTAMPTZ into Python would require pytz,
+        # which is not a dependency.
+        episodes_pattern = quote_sql_string(exact_path_pattern(episodes_file))
+        connection.execute(
+            "CREATE TABLE committed_timestamp AS "
+            f"SELECT recorded_at FROM read_parquet({episodes_pattern}) LIMIT 1"
+        )
+        (committed_count,) = connection.execute(
+            "SELECT count(*) FROM committed_timestamp"
+        ).fetchone() or (0,)
+        if committed_count == 0:
+            # append_episode always inserts exactly one episodes row and
+            # publishes atomically, so a zero-row episodes file is not a
+            # state this system produces -- refuse loudly rather than
+            # silently skipping reconciliation against a corrupt marker.
+            raise ValueError(
+                f"catalog file episodes/{file_stem}.parquet exists but holds no rows -- "
+                "the append commit marker is corrupt, so dependent tables cannot be "
+                "reconciled; delete the empty file to let the next append rebuild "
+                "this episode's tables"
             )
-            (committed_count,) = connection.execute(
-                "SELECT count(*) FROM committed_timestamp"
+
+        stale_table_names: list[str] = []
+        for table_name in _DEPENDENT_TABLE_NAMES:
+            dependent_key = f"{table_name}/{file_stem}.parquet"
+            try:
+                dependent_file = self.location.fetch(dependent_key)
+            except FileNotFoundError:
+                # Dependents are stored before episodes, so this should
+                # not happen; if it somehow did, rebuilding it is the
+                # correct healing move either way.
+                stale_table_names.append(table_name)
+                continue
+            dependent_pattern = quote_sql_string(exact_path_pattern(dependent_file))
+            (mismatched_row_count,) = connection.execute(
+                f"SELECT count(*) FROM read_parquet({dependent_pattern}) "
+                "WHERE recorded_at IS DISTINCT FROM "
+                "(SELECT recorded_at FROM committed_timestamp)"
             ).fetchone() or (0,)
-            if committed_count == 0:
-                # append_episode always inserts exactly one episodes row and
-                # publishes atomically, so a zero-row episodes file is not a
-                # state this system produces -- refuse loudly rather than
-                # silently skipping reconciliation against a corrupt marker.
-                raise ValueError(
-                    f"catalog file episodes/{file_stem}.parquet exists but holds no rows -- "
-                    "the append commit marker is corrupt, so dependent tables cannot be "
-                    "reconciled; delete the empty file to let the next append rebuild "
-                    "this episode's tables"
-                )
-
-            stale_table_names: list[str] = []
-            for table_name in _DEPENDENT_TABLE_NAMES:
-                dependent_key = f"{table_name}/{file_stem}.parquet"
-                try:
-                    dependent_file = self.location.fetch(dependent_key)
-                except FileNotFoundError:
-                    # Dependents are stored before episodes, so this should
-                    # not happen; if it somehow did, rebuilding it is the
-                    # correct healing move either way.
-                    stale_table_names.append(table_name)
-                    continue
-                dependent_pattern = quote_sql_string(exact_path_pattern(dependent_file))
-                (mismatched_row_count,) = connection.execute(
-                    f"SELECT count(*) FROM read_parquet({dependent_pattern}) "
-                    "WHERE recorded_at IS DISTINCT FROM "
-                    "(SELECT recorded_at FROM committed_timestamp)"
-                ).fetchone() or (0,)
-                if mismatched_row_count:
-                    stale_table_names.append(table_name)
-            if not stale_table_names:
-                _reconciled_append_stems.add(memo_key)
-                return
-
-            for table_name in _DEPENDENT_TABLE_NAMES:
-                connection.execute(f"CREATE TABLE {table_name} ({TABLE_COLUMN_DDL[table_name]})")
-            _insert_dependent_rows(
-                connection,
-                episode_id=episode_id,
-                run_fingerprint=run_fingerprint,
-                check_rows=check_rows,
-                # A placeholder only: the COPY below REPLACEs recorded_at
-                # with the committed timestamp, entirely inside DuckDB.
-                recorded_at=datetime.now(UTC),
-            )
-            with tempfile.TemporaryDirectory(prefix="hflow-catalog-repair-") as staging_name:
-                staging_dir = Path(staging_name)
-                for table_name in stale_table_names:
-                    staged_file = staging_dir / f"{table_name}.parquet"
-                    escaped = str(staged_file).replace("'", "''")
-                    connection.execute(
-                        f"COPY (SELECT * REPLACE ((SELECT recorded_at FROM committed_timestamp) "
-                        f"AS recorded_at) FROM {table_name}) TO '{escaped}' (FORMAT PARQUET)"
-                    )
-                    self.location.publish(staged_file, f"{table_name}/{file_stem}.parquet")
+            if mismatched_row_count:
+                stale_table_names.append(table_name)
+        if not stale_table_names:
             _reconciled_append_stems.add(memo_key)
-        finally:
-            connection.close()
+            return
+
+        for table_name in _DEPENDENT_TABLE_NAMES:
+            connection.execute(f"CREATE TABLE {table_name} ({TABLE_COLUMN_DDL[table_name]})")
+        _insert_dependent_rows(
+            connection,
+            episode_id=episode_id,
+            run_fingerprint=run_fingerprint,
+            check_rows=check_rows,
+            # A placeholder only: the COPY below REPLACEs recorded_at
+            # with the committed timestamp, entirely inside DuckDB.
+            recorded_at=datetime.now(UTC),
+        )
+        with tempfile.TemporaryDirectory(prefix="hflow-catalog-repair-") as staging_name:
+            staging_dir = Path(staging_name)
+            for table_name in stale_table_names:
+                staged_file = staging_dir / f"{table_name}.parquet"
+                escaped = str(staged_file).replace("'", "''")
+                connection.execute(
+                    f"COPY (SELECT * REPLACE ((SELECT recorded_at FROM committed_timestamp) "
+                    f"AS recorded_at) FROM {table_name}) TO '{escaped}' (FORMAT PARQUET)"
+                )
+                self.location.publish(staged_file, f"{table_name}/{file_stem}.parquet")
+        _reconciled_append_stems.add(memo_key)

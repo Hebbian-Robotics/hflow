@@ -97,12 +97,9 @@ is absolute, contains `..`, or carries a Windows drive letter is refused
 as unreadable input (exit `2`) before any file is read — the same family
 storage keys refuse — so a tampered marker cannot hash bytes outside the
 delivery. Exit `0` clean, `1` damaged, `3` unverifiable, `2` unreadable
-input. A pre-#401 `format.json` with no `integrity` key is reported as
-`no-receipt`, unverifiable, not corrupt; an `integrity` key that is present
-but not an object is a malformed receipt and exits `2`. Older HFlow overwrite checks
-only `format` and `format_version`, and readers that only consume the
-string `tables` map keep working; the `integrity` key is purely additive
-under format version `1`.
+input. A `format.json` without an `integrity` key produces `no-receipt`
+and exit `3`. If the key is present, its value must be an object.
+A malformed receipt exits `2`.
 
 The receipt travels unsigned inside the `format.json` it describes, so it
 catches corruption and accidental loss, not tampering: anyone who can edit a

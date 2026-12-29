@@ -648,8 +648,8 @@ def _write_pattern_jpeg(jpeg_path: Path, source_frame: int) -> None:
 
     with av.open(str(jpeg_path), mode="w", format="image2") as container:
         stream = container.add_stream("mjpeg", rate=1)
-        stream.width, stream.height = _PATTERN_WIDTH, _PATTERN_HEIGHT
-        stream.pix_fmt = "yuvj420p"
+        stream.cctx.width, stream.cctx.height = _PATTERN_WIDTH, _PATTERN_HEIGHT
+        stream.cctx.pix_fmt = "yuvj420p"
         for packet in stream.encode(
             av.VideoFrame.from_ndarray(_index_pattern_picture(source_frame), format="rgb24")
         ):
@@ -744,7 +744,7 @@ def test_canonical_episode_sparse_selection_past_argument_limit_uses_filter_file
         camera_topic = next(topic for topic in episode.cameras if "overhead_cam" in topic)
 
         monkeypatch.setattr(
-            episode, "_channel_log_times", lambda channel_id: np.arange(40000, dtype=np.int64)
+            episode, "_recorded_log_times", lambda topic: np.arange(40000, dtype=np.int64)
         )
 
         executed_command: list[str] = []

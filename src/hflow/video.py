@@ -23,7 +23,9 @@ import subprocess
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 from hebbian_mcap.h264 import (
@@ -70,7 +72,7 @@ def canonical_x264_parameters(gop_frames: int) -> str:
     )
 
 
-def estimate_fps_from_log_times(log_times_ns: Sequence[int], *, topic: str) -> float:
+def estimate_fps_from_log_times(log_times_ns: Sequence[int] | np.ndarray, *, topic: str) -> float:
     """The frame rate implied by message log times: 1e9 / median delta.
 
     Raises ``ValueError`` on fewer than two timestamps or a non-positive
@@ -84,8 +86,21 @@ def estimate_fps_from_log_times(log_times_ns: Sequence[int], *, topic: str) -> f
             f"camera topic {topic!r} has {len(log_times_ns)} timestamps; "
             "at least 2 are needed to infer a frame rate"
         )
-    deltas_ns = [later - earlier for earlier, later in itertools.pairwise(log_times_ns)]
-    median_delta_ns = statistics.median(deltas_ns)
+    if (
+        isinstance(log_times_ns, np.ndarray)
+        and log_times_ns.dtype == np.int64
+        and log_times_ns.min() >= 0
+    ):
+        intervals = np.diff(log_times_ns)
+        left, right = (len(intervals) - 1) // 2, len(intervals) // 2
+        intervals.partition((left, right))
+        # Convert only the middle values to Python integers so the sum of
+        # two large intervals cannot overflow before taking the mean.
+        median_delta_ns = statistics.median(intervals[left : right + 1].tolist())
+    else:
+        median_delta_ns = statistics.median(
+            int(later) - int(earlier) for earlier, later in itertools.pairwise(log_times_ns)
+        )
     if median_delta_ns <= 0:
         raise ValueError(
             f"camera topic {topic!r} has a non-positive median inter-frame interval "
@@ -172,8 +187,16 @@ def source_log_times_for_sampled_frames(
     return log_times_ns
 
 
+@dataclass(frozen=True)
+class ImageSequenceFile:
+    """Consecutive, same-codec compressed images for FFmpeg's image2pipe demuxer."""
+
+    stream: BinaryIO
+    frame_count: int
+
+
 def encode_images_to_h264(
-    images: Sequence[bytes],
+    images: Sequence[bytes] | ImageSequenceFile,
     *,
     fps: float,
     gop_frames: int,
@@ -188,13 +211,12 @@ def encode_images_to_h264(
     splits the stream with :func:`split_annex_b_stream`.
 
     Guarantees (enforced, raising ``VideoEncodeError`` otherwise):
-    - ``len(result) == len(images)`` -- one access unit per input frame, in
-      input order (no B-frames means decode order == presentation order).
+    - One access unit per input frame, in input order (no B-frames means decode order == presentation order).
     - ``result[i].is_keyframe`` is True exactly when ``i % gop_frames == 0``.
     - Every keyframe access unit has ``has_parameter_sets == True``.
     - No access unit contains a B picture (checked from the slice headers).
     """
-    concatenated_image_bytes = b"".join(images)
+    frame_count = images.frame_count if isinstance(images, ImageSequenceFile) else len(images)
     x264_params = canonical_x264_parameters(gop_frames)
 
     def run_encode(extra_output_flags: list[str]) -> bytes:
@@ -226,9 +248,12 @@ def encode_images_to_h264(
             "h264",
             "-",
         ]
-        # input= (not manual pipes) so stdin write and stdout drain interleave
-        # without deadlocking on full pipe buffers.
-        completed = subprocess.run(command, input=concatenated_image_bytes, capture_output=True)
+        if isinstance(images, ImageSequenceFile):
+            # The same file is replayed if the encoder requires passthrough.
+            images.stream.seek(0)
+            completed = subprocess.run(command, stdin=images.stream, capture_output=True)
+        else:
+            completed = subprocess.run(command, input=b"".join(images), capture_output=True)
         if completed.returncode != 0:
             raise VideoEncodeError(
                 f"ffmpeg encode failed (exit {completed.returncode}): "
@@ -238,9 +263,10 @@ def encode_images_to_h264(
 
     try:
         access_units = split_annex_b_stream(run_encode([]))
-        if len(access_units) != len(images):
+        if len(access_units) != frame_count:
             # Some frame-rate conversions duplicate or drop frames to hit CFR;
             # passthrough forces one output frame per input frame.
+            del access_units
             access_units = split_annex_b_stream(run_encode(["-fps_mode", "passthrough"]))
     except ValueError as split_error:
         raise VideoEncodeError(
@@ -248,7 +274,7 @@ def encode_images_to_h264(
         ) from split_error
 
     _enforce_encode_guarantees(
-        access_units, expected_frame_count=len(images), gop_frames=gop_frames
+        access_units, expected_frame_count=frame_count, gop_frames=gop_frames
     )
     return access_units
 
@@ -384,17 +410,13 @@ def _enforce_encode_guarantees(
             raise VideoEncodeError(
                 f"keyframe access unit {unit_index} is missing SPS/PPS despite repeat-headers=1"
             )
-    coding_scan = scan_picture_coding_types(b"".join(unit.data for unit in access_units))
-    if coding_scan.b_picture_count > 0:
-        # The joined scan proves the stream carries a B picture; the per-unit
-        # rescan on this error path names the first offending access unit.
-        for unit_index, access_unit in enumerate(access_units):
-            unit_scan = scan_picture_coding_types(access_unit.data)
-            if unit_scan.b_picture_count > 0:
-                raise VideoEncodeError(
-                    f"access unit {unit_index}: {unit_scan.b_picture_count} B picture(s), "
-                    "canonical video requires no B-frames"
-                )
+    for unit_index, access_unit in enumerate(access_units):
+        coding = scan_picture_coding_types(access_unit.data)
+        if coding.b_picture_count:
+            raise VideoEncodeError(
+                f"access unit {unit_index}: {coding.b_picture_count} B picture(s), "
+                "canonical video requires no B-frames"
+            )
 
 
 def _stderr_tail(stderr: bytes) -> str:

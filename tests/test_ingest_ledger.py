@@ -6,12 +6,14 @@ import pytest
 from mcap.exceptions import InvalidMagic
 from mcap.records import Chunk
 from mcap.stream_reader import CRCValidationError
+from mcap.writer import CompressionType
 from mcap.writer import Writer as StockWriter
 
 from hflow import transform
 from hflow.app import SourceNotFound
 from hflow.format import METADATA_RECORD_EPISODE
 from hflow.ingest_ledger import IngestFailureKind, classify_ingest_failure
+from hflow.reader import DEFAULT_BATCH_MAX_MESSAGES
 from hflow.transform import SourceNotConforming, write_canonical_episode
 
 
@@ -63,15 +65,28 @@ def test_classify_ingest_failure_maps_each_error_to_its_kind(
     assert classify_ingest_failure(error) == expected_kind
 
 
-def test_ingest_refuses_a_source_with_a_damaged_chunk_payload(tmp_path: Path) -> None:
-    """A structurally valid MCAP whose chunk payload does not match its
-    recorded CRC must not transcode quietly into a canonical episode with a
-    fresh receipt over corrupt bytes (#431). ``open_reader`` only checks CRCs
-    when told to; ingest's read now asks for it."""
+@pytest.mark.parametrize("unsupported_camera", [False, True], ids=["single-chunk", "camera-prefix"])
+def test_ingest_refuses_a_source_with_a_damaged_chunk_payload(
+    tmp_path: Path, unsupported_camera: bool
+) -> None:
+    """A corrupt source is unreadable even if an earlier image cannot be decoded."""
     from reuse_test_helpers import write_payload_damaged_mcap
 
     source = tmp_path / "payload-damaged.mcap"
-    write_payload_damaged_mcap(source)
+    if unsupported_camera:
+        with source.open("wb") as stream:
+            writer = StockWriter(stream, compression=CompressionType.NONE, chunk_size=1)
+            writer.start()
+            schema = writer.register_schema("foxglove.CompressedImage", "protobuf", b"")
+            camera = writer.register_channel("/camera", "unsupported", schema)
+            # Deliver a complete batch before the reader encounters the bad CRC.
+            for timestamp in range(DEFAULT_BATCH_MAX_MESSAGES):
+                writer.add_message(camera, timestamp, b"image", timestamp)
+            writer.add_message(camera, DEFAULT_BATCH_MAX_MESSAGES, b"good-tail", 0)
+            writer.finish()
+        source.write_bytes(source.read_bytes().replace(b"good-tail", b"bad!-tail"))
+    else:
+        write_payload_damaged_mcap(source)
 
     output = tmp_path / "out.mcap"
     with pytest.raises(CRCValidationError):

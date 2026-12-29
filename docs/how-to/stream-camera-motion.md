@@ -14,8 +14,7 @@ Install the `motion` extra, or use the repository development environment:
 uv add 'hflow[motion]'
 ```
 
-These APIs are implemented in the current source checkout; a previously
-published HFlow version may not include them. From the repository root, use
+From the repository root, use
 `uv sync --locked` and run the [example](../../examples/camera_motion.py):
 
 ```bash
@@ -115,18 +114,15 @@ default for camera shake. The current choices are:
 | Parameter | Current value | Basis |
 | --- | --- | --- |
 | Tracking window and maximum pyramid index | 21 × 21 pixels; index 3 (levels 0–3) | Matches [OpenCV tracking defaults](https://docs.opencv.org/4.13.0/dc/d6b/group__video__track.html). |
-| Tracking termination and minimum eigenvalue | 30 iterations or 0.01-pixel convergence; `1e-4` | Matches OpenCV tracking defaults, now passed explicitly; not calibrated on our footage. |
+| Tracking termination and minimum eigenvalue | 30 iterations or 0.01-pixel convergence; `1e-4` | Matches OpenCV tracking defaults. These values have no footage-specific calibration. |
 | Forward/backward tracking tolerance | Euclidean distance ≤ 1 pixel | Engineering choice with precedent in the [OpenCV tracking example](https://raw.githubusercontent.com/opencv/opencv/4.13.0/samples/python/lk_track.py). That example uses maximum coordinate error < 1, so its rule is similar, not identical. |
 | RANSAC reprojection tolerance | 3 pixels | Matches [OpenCV's fitting default](https://docs.opencv.org/3.4.20/d9/d0c/group__calib3d.html). This tolerance defines which tracks support a model; it does not classify camera stability. |
-| RANSAC iteration limit, confidence, refinement | 2000; 0.99; 10 iterations | Matches OpenCV fitting defaults, now passed explicitly. Confidence is a solver setting, not confidence that the camera estimate is correct. |
+| RANSAC iteration limit, confidence, refinement | 2000; 0.99; 10 iterations | Matches OpenCV fitting defaults. Confidence is a solver setting, not confidence that the camera estimate is correct. |
 | Minimum correspondences | 2 | [OpenCV's similarity solver sample size](https://raw.githubusercontent.com/opencv/opencv/4.13.0/modules/calib3d/src/ptsetreg.cpp). A solvable fit can still be unreliable. |
 | Grid spacing | `max(8, min(height, width) // 20)` pixels | Our sampling/computation heuristic; no task-specific calibration. |
 | Shake smoothing | 31 pairs, centered | Our explicit time-scale choice; no universal research-backed boundary between intentional movement and shake. |
 | Horizontal field of view | 90 degrees | Assumption for approximate angular conversion; replace with camera information when available. |
 
-The previous 25% retention and 50% inlier acceptance gates were uncalibrated
-policy choices and are absent from this raw API. The legacy aggregate's
-12-track minimum is also a policy choice and remains only in that adapter.
 Numerical tracking tolerances remain part of how the continuous estimate is
 computed. Deterministic does not mean parameter-free: compare measurements
 using the same definition, settings, and dependency versions, and record those
@@ -284,8 +280,8 @@ residuals, lookahead, long-stream memory retention, and early decoder closure.
 They do not establish accuracy on arbitrary real footage, dominant moving
 subjects, perspective changes, rolling shutter, or severe motion blur.
 
-The existing `hflow.checks.camera_stability` aggregate retains its v1 policy.
-This stream preserves finite estimates and uses a 31-pair gap-aware filter.
-The check keeps its legacy 12-track policy, 30-pair filter at 30 fps, and
-zero-filled gaps. The stream's numerical values are not interchangeable with the legacy
-aggregate. No default quality gate or scheduled task is enabled by using this API.
+The stream preserves finite estimates and uses a 31-pair gap-aware
+filter by default. The `hflow.checks.camera_stability` aggregate requires
+12 tracks, uses a 30-pair filter at 30 fps and fills gaps with zeros.
+Compare measurements only within the same API and settings.
+No default quality gate or scheduled task is enabled by using this API.

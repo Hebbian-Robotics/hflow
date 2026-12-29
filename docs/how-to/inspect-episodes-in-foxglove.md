@@ -1,10 +1,7 @@
 # Inspect episodes in Foxglove
 
-Every file the pipeline writes is deliberately standard MCAP with in-band
-H.264 video, so episode inspection is an existing tool, not an HFlow UI.
-This page gets you from "the pipeline processed something" to scrubbing
-through that episode's camera and data streams in
-[Foxglove](https://foxglove.dev/).
+Open a canonical MCAP in [Foxglove](https://foxglove.dev/) to inspect
+camera and data streams together on the episode's timeline.
 
 This is one of the system's three inspection surfaces. The other two have
 their own pages: watching **runs** happens in
@@ -39,10 +36,10 @@ uv run hflow doctor path/to/episode.canonical.mcap
 ## 2. Open it
 
 Use the Foxglove desktop app or [app.foxglove.dev](https://app.foxglove.dev)
-in a browser, and open the `.mcap` as a local file. No conversion, plugin, or
-upload step: camera streams are [`foxglove.CompressedVideo`](https://docs.foxglove.dev/docs/sdk/schemas/compressed-video)
-messages, which Foxglove plays natively, and every other channel appears
-under its recorded topic name.
+in a browser, and open the `.mcap` as a local file. Look for the output
+topic names if ingest mapped any topics. [Camera streams](../FORMAT.md#in-band-video)
+carry H.264 in protobuf `foxglove.CompressedVideo` or ROS 2
+`foxglove_msgs/msg/CompressedVideo` messages.
 
 Useful panels:
 

@@ -199,8 +199,9 @@ def test_step_selection_validates_names_and_enabled_stages_before_episode_io(
 
 
 def test_partial_metadata_run_preserves_unselected_quarantine_and_rechecked_gate_replaces_it(
-    source_episode: Path, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
+    source_episode = synthesize_episode(tmp_path / "camera_episode.mcap", CAMERA_SPEC)
     data_root = tmp_path / "data"
     original_application = hflow.App("selected-quarantine", data_root=data_root, default_checks=())
 
@@ -208,27 +209,31 @@ def test_partial_metadata_run_preserves_unselected_quarantine_and_rechecked_gate
     async def rejecting_safety_gate(ep: hflow.Episode) -> hflow.CheckResult:
         return hflow.CheckResult(verdict=False)
 
-    @original_application.check(version="1")
-    async def refreshed_evidence(ep: hflow.Episode) -> hflow.CheckResult:
-        return hflow.CheckResult(measurements={"refreshed": 1.0})
-
     assert asyncio.run(original_application.process(source_episode)).quarantined
 
-    partial_report = asyncio.run(
-        original_application.process(
-            source_episode,
-            stages={hflow.Stage.META},
-            step_names={"refreshed_evidence"},
-        )
+    revised_application = hflow.App(
+        "selected-quarantine",
+        data_root=data_root,
+        default_checks=(hflow.checks.camera_frame_stats,),
     )
-    assert partial_report.quarantined
-    assert partial_report.quarantine_tags == ["quarantined:safety_gate"]
-
-    revised_application = hflow.App("selected-quarantine", data_root=data_root, default_checks=())
 
     @revised_application.check(version="2", name="safety_gate", critical=True)
     async def accepting_safety_gate(ep: hflow.Episode) -> hflow.CheckResult:
         return hflow.CheckResult(verdict=True)
+
+    partial_report = asyncio.run(
+        revised_application.process(
+            source_episode,
+            stages={hflow.Stage.META, hflow.Stage.MEDIA},
+            step_names={"camera_frame_stats", "media/contact_sheet"},
+        )
+    )
+    assert partial_report.quarantined
+    assert partial_report.quarantine_tags == ["quarantined:safety_gate"]
+    assert partial_report.check("camera_frame_stats").result is not None
+    (media,) = partial_report.enrichments
+    assert isinstance(media.not_run, hflow.SkippedByQuarantine)
+    assert not list(data_root.rglob("*.jpg"))
 
     revised_report = asyncio.run(
         revised_application.process(

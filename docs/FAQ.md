@@ -3,8 +3,8 @@
 Direct answers about HFlow's purpose, supported formats, infrastructure,
 outputs, scale, and current release status.
 
-**Project status:** pre-v1. These answers reflect the repository on
-September 6, 2026.
+HFlow is pre-v1. See the [architecture overview](./ARCHITECTURE.md)
+for supported workflows and limits.
 
 ## What is HFlow?
 
@@ -21,21 +21,18 @@ adapt code they already use. Quality control is a common starting point, while t
 same pipeline also supports transformation, enrichment, orchestration, storage,
 versioning, and curation.
 
-For the complete system design, see the
-[architecture](./ARCHITECTURE.md). For a component-by-component view, see
+For a component-by-component view, see
 [how HFlow fits the robotics data stack](./INTEGRATIONS.md).
 
 ## What data can HFlow process?
 
-HFlow v1 accepts one multimodal episode per standard
-[MCAP](https://mcap.dev/) file. Cameras, teleoperated robots, autonomous policy
-rollouts, and other collection systems can all feed the pipeline once their
-data is represented as MCAP.
-
-The built-in transform writes one [canonical MCAP episode](./FORMAT.md): camera
-streams become in-band video, non-camera channels retain their original topic,
-schema, encoding, payload bytes, and timestamps, and provenance travels with
-the file.
+HFlow ingests [MCAP](https://mcap.dev/) recordings from cameras, robots,
+wearable sensors and other collection systems. The transform can
+[select a time window or combine recordings](./how-to/write-a-converter.md#select-an-episode-from-a-recording-session)
+to produce a [canonical MCAP episode](./FORMAT.md). Camera streams use
+in-band H.264. Other channels preserve their schema, encoding and payload
+bytes. Topic names and timestamps stay unchanged unless you map topics or
+align clocks.
 
 Recordings that are not MCAP get there in two ways: `hflow import lerobot`
 [imports a LeRobot Dataset v3 repository](./how-to/import-lerobot-v3.md), and
@@ -166,9 +163,7 @@ See [storage and durability](./ARCHITECTURE.md#storage-and-durability) and
 
 ## Is HFlow published on PyPI?
 
-Yes. Install the SDK with `uv add hflow`. The Hebbian Robotics project starts
-at version 0.2.0; earlier 0.1.x releases under the same PyPI name belonged to
-an unrelated, inactive project before the name was transferred. Follow the
+Yes. Install the SDK with `uv add hflow`. Follow the
 [five-minute quickstart](../examples/README.md#five-minute-quickstart) for the
 repository example and its expected result.
 

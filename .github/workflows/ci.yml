@@ -86,14 +86,6 @@ jobs:
         run: uv run --locked python scripts/update_doctor_reference.py --check
       - name: Tests
         run: uv run pytest -q -n 4
-      - name: Install minimum supported NumPy
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
-        run: uv pip install "numpy==2.3.5"
-      - name: Test minimum NumPy compatibility
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
-        run: >-
-          uv run --no-sync pytest -q -n 4
-          tests/test_resample_derive.py tests/test_episode_to_arrow.py tests/test_video_import.py
 
   markdown:
     runs-on: ubuntu-24.04

@@ -195,14 +195,15 @@ def _which_with_pinning_warning(binary_name: str, override_env_var: str) -> Path
     path_binary = shutil.which(binary_name)
     if path_binary is None:
         return None
+    executable = Path(path_binary).absolute()
     logger.warning(
         "using %s from PATH (%s); measurements are only comparable across "
         "runs using the same build -- pin one via %s",
         binary_name,
-        path_binary,
+        executable,
         override_env_var,
     )
-    return Path(path_binary)
+    return executable
 
 
 @lru_cache(maxsize=1)
@@ -211,7 +212,9 @@ def ffmpeg_path() -> Path:
     # (1) Explicit override always wins.
     override = os.environ.get(FFMPEG_ENV_VAR)
     if override:
-        override_path = Path(override)
+        # Preserve the selected directory across subprocess working directories.
+        # A bare "ffmpeg" would also cause a second lookup on PATH.
+        override_path = Path(override).absolute()
         if not override_path.is_file():
             raise FfmpegNotFoundError(f"{FFMPEG_ENV_VAR}={override} does not exist")
         return override_path
@@ -234,16 +237,15 @@ def ffprobe_path() -> Path:
     # (1) Explicit override always wins.
     override = os.environ.get(FFPROBE_ENV_VAR)
     if override:
-        override_path = Path(override)
+        override_path = Path(override).absolute()
         if not override_path.is_file():
             raise FfprobeNotFoundError(f"{FFPROBE_ENV_VAR}={override} does not exist")
         return override_path
     # (2) When the user pinned their own ffmpeg, the pinned-cache ffprobe would
     # be a mismatched instrument: prefer the sibling ffprobe shipped next to
     # their ffmpeg, falling back to PATH with the loud warning.
-    ffmpeg_override = os.environ.get(FFMPEG_ENV_VAR)
-    if ffmpeg_override:
-        sibling_ffprobe = Path(ffmpeg_override).parent / "ffprobe"
+    if os.environ.get(FFMPEG_ENV_VAR):
+        sibling_ffprobe = ffmpeg_path().with_name("ffprobe")
         if sibling_ffprobe.is_file():
             return sibling_ffprobe
         path_binary = _which_with_pinning_warning("ffprobe", FFPROBE_ENV_VAR)

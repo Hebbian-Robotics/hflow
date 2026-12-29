@@ -5,6 +5,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from episode_test_helpers import synthesize_canonical_episode
 from media_test_helpers import decoded_frame_count
 
 import hflow
@@ -39,6 +40,9 @@ def test_camera_video_publishes_a_playable_mp4_per_camera_with_its_clock(
         first_frame_stamps = {
             topic: int(canonical_episode.channel(topic).timestamps[0]) for topic in camera_topics
         }
+        # A user's in-memory timing edits must not retime the published video.
+        canonical_episode.channel(camera_topics[0]).timestamps[:] = 0
+        assert camera_video(canonical_episode).labels == video_run.result.labels
     for topic in camera_topics:
         published_mp4 = Path(video_run.artifact_uris[video_artifact_name(topic)])
         # Published under durable, content-addressed storage, not scratch.
@@ -65,6 +69,22 @@ def test_camera_video_publishes_a_playable_mp4_per_camera_with_its_clock(
     assert cataloged_artifacts == [
         (f"artifact/{video_artifact_name(topic)}",) for topic in camera_topics
     ]
+
+
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
+def test_video_frames_keep_recorded_timestamps_after_channel_edits(tmp_path: Path) -> None:
+    path = synthesize_canonical_episode(
+        tmp_path, SyntheticEpisodeSpec(duration_s=1.0, cameras=("wrist",), image_hz=5.0)
+    )
+    with hflow.Episode(path) as episode:
+        (topic,) = episode.cameras
+        timestamps = episode.channel(topic).timestamps
+        recorded = timestamps.tolist()
+        timestamps[:] = 0
+        indexed = episode.frames_at_indices(topic, frame_indices=[0, 3])
+        assert [frame.log_time_ns for frame in indexed] == [recorded[0], recorded[3]]
+        sampled = episode.frames(topic, fps=5.0)
+        assert [frame.log_time_ns for frame in sampled] == recorded
 
 
 def test_camera_video_on_a_camera_less_episode_records_nothing(tmp_path: Path) -> None:

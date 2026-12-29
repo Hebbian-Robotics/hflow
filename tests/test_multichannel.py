@@ -9,11 +9,16 @@ use, cannot.
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from mcap.data_stream import RecordBuilder
+from mcap.reader import make_reader
+from mcap.records import Chunk
 from mcap.stream_reader import CRCValidationError
+from mcap.writer import CompressionType, IndexType
 from mcap.writer import Writer as StockWriter
 from reuse_test_helpers import corrupt_first_chunk_crc, corrupt_zstd_chunk_payload
 from zstandard import ZstdError
@@ -114,6 +119,12 @@ def test_episode_addresses_channels_by_id(dual_channel_source: Path) -> None:
 
         with pytest.raises(ValueError, match=r"has 2 channels \(ids"):
             episode.channel(SHARED_TOPIC)
+        with pytest.raises(ValueError, match=r"has 2 channels \(ids"):
+            episode.timestamps(SHARED_TOPIC)
+        for info in by_encoding.values():
+            times = episode.timestamps(info.channel_id)
+            assert not times.flags.writeable
+            assert times.tolist() == episode.channel(info.channel_id).timestamps.tolist()
 
         json_channel = episode.channel(by_encoding["json"].channel_id)
         assert json_channel.channel_id == by_encoding["json"].channel_id
@@ -152,12 +163,37 @@ def _write_two_topic_mcap(
     return target, camera
 
 
+def test_strict_topic_read_recovers_from_contradictory_channel_indexes(tmp_path: Path) -> None:
+    path = tmp_path / "wrong-topic.mcap"
+    target_id, camera_id = _write_two_topic_mcap(path)
+    with path.open("rb") as stream:
+        summary = make_reader(stream).get_summary()
+        assert summary is not None
+        camera_chunk = summary.chunk_indexes[0]
+    # Every chunk claims /target despite one /camera message in the summary.
+    original = RecordBuilder()
+    camera_chunk.write(original)
+    camera_chunk.message_index_offsets[target_id] = camera_chunk.message_index_offsets.pop(
+        camera_id
+    )
+    damaged = RecordBuilder()
+    camera_chunk.write(damaged)
+    path.write_bytes(path.read_bytes().replace(original.end(), damaged.end(), 1))
+    with closing(open_reader(path, validate_crcs=True)) as reader:
+        batches = reader.iter_batches(topics=["/camera"])
+        assert [(batch.topic, batch.data) for batch in batches] == [("/camera", [b"42"])]
+        assert [batch.data for batch in reader.iter_batches(channel_ids=[camera_id])] == [[b"42"]]
+
+
 def test_channel_selection_skips_an_unrelated_damaged_chunk(tmp_path: Path) -> None:
     path = tmp_path / "damaged-camera.mcap"
     target_id, camera_id = _write_two_topic_mcap(path)
     corrupt_zstd_chunk_payload(path)
 
     with Episode(path) as episode:
+        # The message indexes remain readable even when a payload is damaged.
+        assert episode.timestamps(camera_id).tolist() == [1]
+        assert episode.timestamps("/target").tolist() == [10, 11, 11]
         target = episode.channel("/target")
         assert target.raw == [b"0", b"1", b"2"]
         assert target.timestamps.tolist() == [10, 11, 11]
@@ -167,6 +203,38 @@ def test_channel_selection_skips_an_unrelated_damaged_chunk(tmp_path: Path) -> N
         assert [message for batch in batches for message in batch.messages] == [0, 1, 2]
         with pytest.raises((ValueError, ZstdError), match=r"(?i)zstd|frame|decompress"):
             episode.channel(camera_id)
+
+
+def test_timing_queries_stay_on_the_open_file_after_replacement(tmp_path: Path) -> None:
+    path = tmp_path / "recording.mcap"
+    _, camera_id = _write_two_topic_mcap(path)
+    corrupt_zstd_chunk_payload(path)
+    with Episode(path) as episode:
+        assert episode.channels[camera_id].topic == "/camera"
+        path.rename(tmp_path / "original.mcap")
+        path.write_bytes(b"unrelated replacement")
+        # The open file has a readable index but an unreadable first chunk.
+        assert episode.timestamps(camera_id).tolist() == [1]
+
+
+def test_bad_message_index_cannot_supply_partial_or_impossible_timestamps(tmp_path: Path) -> None:
+    path = tmp_path / "bad-index.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream)
+        writer.start()
+        target_id = writer.register_channel("/target", "raw", 0)
+        for timestamp in (10, 20, 30):
+            writer.add_message(target_id, timestamp, b"value", timestamp)
+        writer.finish()
+    with path.open("r+b") as stream:
+        summary = make_reader(stream).get_summary()
+        assert summary is not None
+        last_chunk = summary.chunk_indexes[-1]
+        # The replacement time is in range but disagrees with the chunk start.
+        stream.seek(last_chunk.message_index_offsets[target_id] + 9 + 2 + 4)
+        stream.write((15).to_bytes(8, "little"))
+    with Episode(path) as episode:
+        assert episode.timestamps("/target").tolist() == [10, 20, 30]
 
 
 def test_empty_or_disjoint_filters_leave_damaged_chunks_unread(tmp_path: Path) -> None:
@@ -213,6 +281,135 @@ def test_chunk_crc_validation_is_opt_in(tmp_path: Path) -> None:
         list(reader.iter_batches(channel_ids=[camera_id]))
 
 
+def test_strict_read_rejects_invalid_channel_even_with_a_valid_summary(tmp_path: Path) -> None:
+    path = tmp_path / "invalid-channel.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, compression=CompressionType.NONE, enable_crcs=False)
+        writer.start()
+        target = writer.register_channel("/target", "raw", 0)
+        writer.add_message(target, 1, b"valid", 1)
+        writer.finish()
+    # Break only the in-chunk definition. The summary remains valid.
+    path.write_bytes(path.read_bytes().replace(b"/target", b"/targe\xff", 1))
+    with closing(open_reader(path, validate_crcs=True)) as reader:
+        assert reader.channels()[target].topic == "/target"
+        with pytest.raises(UnicodeDecodeError):
+            list(reader.iter_batches())
+
+
+@pytest.mark.parametrize("filtered", [True, False])
+def test_strict_read_reports_only_the_selected_corruption_after_a_valid_batch(
+    tmp_path: Path,
+    filtered: bool,
+) -> None:
+    path = tmp_path / "late-corruption.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, compression=CompressionType.NONE, chunk_size=1)
+        writer.start()
+        target = writer.register_channel("/target", "raw", 0)
+        camera = writer.register_channel("/camera", "raw", 0)
+        if filtered:
+            writer.add_message(target, 1, b"damaged-before-window", 1)
+            writer.add_message(camera, 2, b"damaged-other-topic", 2)
+        writer.add_message(target, 3, b"healthy", 3)
+        writer.add_message(target, 4, b"damaged-target", 4)
+        writer.finish()
+    path.write_bytes(path.read_bytes().replace(b"damaged", b"changed"))
+
+    with closing(open_reader(path, validate_crcs=True)) as reader:
+        batches = reader.iter_batches(
+            channel_ids=[target] if filtered else None,
+            start_ns=2 if filtered else None,
+            batch_max_messages=1,
+        )
+        assert next(batches).data == [b"healthy"]
+        # Diagnostics must refer to the original file even after replacement.
+        path.rename(tmp_path / "original.mcap")
+        _write_two_topic_mcap(path)
+        with pytest.raises(CRCValidationError) as error:
+            next(batches)
+        assert isinstance(error.value.record, Chunk)
+        assert error.value.record.message_start_time == 4
+        assert next(batches, None) is None
+        earlier = reader.iter_batches(channel_ids=[target], start_ns=2, end_ns=4)
+        assert [batch.data for batch in earlier] == [[b"healthy"]]
+
+
+def test_strict_read_finishes_once_per_channel_with_a_stale_chunk_size(tmp_path: Path) -> None:
+    path = tmp_path / "stale-size.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(
+            stream, compression=CompressionType.NONE, chunk_size=1, enable_crcs=False
+        )
+        writer.start()
+        first = writer.register_channel("/first", "raw", 0)
+        second = writer.register_channel("/second", "raw", 0)
+        writer.add_message(first, 1, b"one", 1)
+        writer.add_message(second, 2, b"two", 2)
+        writer.add_message(first, 3, b"three", 3)
+        writer.finish()
+    with path.open("rb") as stream:
+        summary = make_reader(stream).get_summary()
+        assert summary is not None
+        last = summary.chunk_indexes[-1]
+    # Only the summary's size hint is wrong. The chunk remains readable.
+    original = RecordBuilder()
+    last.write(original)
+    stale = RecordBuilder()
+    replace(last, uncompressed_size=last.uncompressed_size + 1).write(stale)
+    path.write_bytes(path.read_bytes().replace(original.end(), stale.end(), 1))
+
+    with closing(open_reader(path, validate_crcs=True)) as reader:
+        batches = list(reader.iter_batches(batch_max_messages=1))
+    assert [batch.data for batch in batches if batch.channel_id == first] == [[b"one"], [b"three"]]
+    assert [batch.data for batch in batches if batch.channel_id == second] == [[b"two"]]
+
+
+def test_strict_read_preserves_decompressor_errors(tmp_path: Path) -> None:
+    path = tmp_path / "broken-zstd.mcap"
+    _write_two_topic_mcap(path)
+    corrupt_zstd_chunk_payload(path)
+    with closing(open_reader(path, validate_crcs=True)) as reader, pytest.raises(ZstdError):
+        list(reader.iter_batches())
+
+
+def test_strict_empty_queries_still_validate_overlapping_chunks_without_message_indexes(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "missing-message-index.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, index_types=IndexType.CHUNK)
+        writer.start()
+        target = writer.register_channel("/target", "raw", 0)
+        writer.add_message(target, 1, b"first", 1)
+        writer.add_message(target, 3, b"last", 3)
+        writer.finish()
+    corrupt_first_chunk_crc(path)
+
+    with closing(open_reader(path, validate_crcs=True)) as reader:
+        assert list(reader.iter_batches(start_ns=4)) == []
+        with pytest.raises(CRCValidationError):
+            list(reader.iter_batches(start_ns=2, end_ns=2))
+        with pytest.raises(CRCValidationError):
+            list(reader.iter_batches(topics=["/absent"]))
+
+
+def test_strict_read_validates_the_data_section_without_chunks(tmp_path: Path) -> None:
+    path = tmp_path / "unchunked.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, use_chunking=False, enable_data_crcs=True)
+        writer.start()
+        target = writer.register_channel("/target", "raw", 0)
+        writer.add_message(target, 1, b"healthy", 1)
+        writer.finish()
+    path.write_bytes(path.read_bytes().replace(b"healthy", b"damaged"))
+    with (
+        closing(open_reader(path, validate_crcs=True)) as reader,
+        pytest.raises(CRCValidationError),
+    ):
+        list(reader.iter_batches(channel_ids=[target]))
+
+
 def test_batch_windows_include_start_and_exclude_end(tmp_path: Path) -> None:
     path = tmp_path / "bounds.mcap"
     _write_two_topic_mcap(path)
@@ -256,6 +453,12 @@ def test_timestamps_outside_signed_nanoseconds_never_wrap(
         writer.finish()
     with closing(open_reader(path)) as reader, pytest.raises(OverflowError):
         list(reader.iter_batches())
+    with Episode(path) as episode:
+        if log_time >= 2**63:
+            with pytest.raises(OverflowError):
+                episode.timestamps(channel_id)
+        else:
+            assert episode.timestamps(channel_id).tolist() == [log_time]
 
 
 def test_episode_streams_several_decoded_channels_in_bounded_batches(

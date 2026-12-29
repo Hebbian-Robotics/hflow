@@ -1,37 +1,16 @@
-"""Benchmark (issue #27): chunk layout vs read cost, three layouts, two patterns.
+"""Measure local reads of identical messages in three MCAP layouts.
 
-Measures the chunk-layout effect at honest small scale. Default MCAP writing
-gives each topic its own chunks, so one training sample costs a
-read per topic; grouping topics by read pattern (cameras time-major in one
-chunk stream, proprioception+actions in another) makes samples cost one
-read per *group*.
+The per-topic layout uses one chunk stream per topic. The stock Python writer
+interleaves all topics in one stream. The grouped layout uses HFlow's
+transform, which separates cameras, bulk data and smaller signals by default.
 
-Layouts compared (identical message content):
+Each layout serves seeded one-second windows of all cameras plus one state
+topic, then full scans of that state topic. The index gives the number of
+distinct chunks selected and their compressed bytes. Local wall time uses
+the stock Python reader. For HFlow batch timings use ``reader_benchmark.py``.
 
-- **per-topic**: every topic has its own chunk stream.
-- **interleaved**: the stock Python writer's single chunk builder (all
-  topics share every chunk) -- included because it is what most tooling
-  writes today.
-- **topic-group** (ours): cameras in one chunk stream, state in another.
-
-Access patterns measured for each layout:
-
-- **training sample**: a random 1-second window reading ALL cameras plus
-  ``/joint_states`` (a multi-view sample).
-- **state-only scan**: the whole ``/joint_states`` stream and nothing else
-  (a curation/QC pass).
-
-Metrics: fetches (distinct chunks touched -- on object storage each is a
-round trip), compressed bytes fetched (what those chunks cost to pull), and
-local wall-clock read time with the same stock reader. Local disk turns a
-"fetch" into a decompression instead of a network round trip, so wall-clock
-here understates the benefit that matters on S3; the fetch and byte counts
-are layout facts and transfer directly.
-
-Run: ``uv run python benchmarks/read_benchmark.py`` (``--quick`` for fewer
-samples on a shorter fixture), or ``--input <recording.mcap>`` to measure a
-real recording (see ``benchmarks/_real_input.py`` for the reference nuScenes
-sample). Sampling is seeded; timings are wall-clock.
+Run ``uv run python benchmarks/read_benchmark.py``. Use ``--quick`` for a
+short synthetic run or ``--input recording.mcap`` for a local recording.
 """
 
 import argparse
@@ -171,7 +150,7 @@ def _chunk_cost(
     fetched_chunks = [
         chunk_index
         for chunk_index in summary.chunk_indexes
-        if chunk_index.message_start_time <= end_ns
+        if chunk_index.message_start_time < end_ns
         and chunk_index.message_end_time >= start_ns
         and any(
             channel_id in chunk_index.message_index_offsets for channel_id in needed_channel_ids
@@ -188,7 +167,7 @@ def _timed_reads(path: Path, reads: Sequence[tuple[Sequence[str], int, int]]) ->
         started = time.perf_counter()
         for topics, start_ns, end_ns in reads:
             for _schema, _channel, message in reader.iter_messages(
-                topics=list(topics), start_time=start_ns, end_time=end_ns
+                topics=list(topics), starting_at=start_ns, ending_before=end_ns
             ):
                 message_bytes += len(message.data)
         elapsed = time.perf_counter() - started
@@ -367,7 +346,6 @@ def _measure_source(
 
     state_stats = [_measure_pattern(path, label, state_scan_reads) for label, path in layouts]
     _print_pattern_table(f"state-only scan (full {topics.state_topic} stream, x10):", state_stats)
-    print("\nDyna's at-scale numbers for comparison: ~3.4x fewer fetches, ~2.9x faster reads.")
 
 
 def run_read_benchmark(duration_s: float, sample_count: int) -> None:
@@ -435,9 +413,8 @@ def main() -> None:
         default="read-pattern",
         help=(
             "with --input: group assignment for the topic-group layout. "
-            "schema-default = cameras vs everything-else (the config default, "
-            "wrong for sensor-heavy recordings); read-pattern = bulk modalities "
-            "in their own group via topic_groups overrides"
+            "schema-default uses the transform's automatic groups. "
+            "read-pattern explicitly assigns non-camera groups by mean source payload size."
         ),
     )
     parser.add_argument(
@@ -446,11 +423,8 @@ def main() -> None:
         default=DEFAULT_CHUNK_SIZE_BYTES,
         help=(
             "uncompressed chunk-size target: an integer pins one flat target on "
-            "every group, `derived` runs the SHIPPED DEFAULT, which sizes each "
-            "group from its own byte rate. A flat number equal to the derived "
-            "camera target is not the same layout -- it also moves every state "
-            "group off the floor -- so a published `derived` row has to be "
-            "measured this way"
+            "every group. Use 'derived' to size each group from its byte rate "
+            "and read window, as in the default transform."
         ),
     )
     arguments = parser.parse_args()

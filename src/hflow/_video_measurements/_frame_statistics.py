@@ -1,11 +1,13 @@
 """Strict, single-pass frame statistics for one video file."""
 
+import hashlib
 import math
+import os
 import re
 import statistics
 import subprocess
 import tempfile
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -19,6 +21,7 @@ from hflow._field_guards import require_float, require_int
 from ._toolchain import VideoMeasurementToolchain
 
 FRAME_STATISTICS_DEFINITION_VERSION = "video-frame-statistics/v1"
+_MAXIMUM_DIAGNOSTIC_BYTES = 65536
 
 
 class _TextWriter(Protocol):
@@ -125,9 +128,7 @@ class FrameStatisticsProvenance:
 
 
 @dataclass(frozen=True)
-class VideoFrameStatistics:
-    """Format-independent measurements aggregated over decoded video frames."""
-
+class _CameraMeasurements:
     decoded_frame_count: int
     duration_seconds: float
     black_frame_count: int
@@ -142,38 +143,17 @@ class VideoFrameStatistics:
     average_luma_maximum: float
     black_pixel_share_mean: float
     black_pixel_share_maximum: float
-    minimum_luma: float
-    maximum_luma: float
-    luma_range_evidence: LumaRangeEvidence
-    tenth_percentile_luma_mean: float
-    ninetieth_percentile_luma_mean: float
-    clipped_highlight_frame_percent: float
-    crushed_shadow_frame_percent: float
-    frame_difference_mean: float
-    frame_difference_maximum: float
-    temporal_outlier_mean: float
-    temporal_outlier_maximum: float
-    out_of_legal_range_mean: float
-    out_of_legal_range_maximum: float
+
+
+@dataclass(frozen=True)
+class CameraFrameSummary(_CameraMeasurements):
+    """Camera-check results without the optional signal-quality measurements."""
+
     provenance: FrameStatisticsProvenance
 
 
 @dataclass(frozen=True)
-class _AggregatedFrameStatistics:
-    decoded_frame_count: int
-    duration_seconds: float
-    black_frame_count: int
-    black_frame_percent: float
-    black_intervals: tuple[VideoTimeInterval, ...]
-    overexposed_frame_count: int
-    overexposed_frame_percent: float
-    freeze_intervals: tuple[VideoTimeInterval, ...]
-    freeze_total_seconds: float
-    average_luma_mean: float
-    average_luma_minimum: float
-    average_luma_maximum: float
-    black_pixel_share_mean: float
-    black_pixel_share_maximum: float
+class _AggregatedFrameStatistics(_CameraMeasurements):
     minimum_luma: float
     maximum_luma: float
     luma_range_evidence: LumaRangeEvidence
@@ -187,6 +167,13 @@ class _AggregatedFrameStatistics:
     temporal_outlier_maximum: float
     out_of_legal_range_mean: float
     out_of_legal_range_maximum: float
+
+
+@dataclass(frozen=True)
+class VideoFrameStatistics(_AggregatedFrameStatistics):
+    """Format-independent measurements aggregated over decoded video frames."""
+
+    provenance: FrameStatisticsProvenance
 
 
 LIMITED_RANGE_LUMA_FLOOR = 16
@@ -248,7 +235,7 @@ class _RunningSummary:
 
 
 @dataclass
-class _FrameStatisticsAccumulator:
+class _CameraFrameAccumulator:
     settings: FrameStatisticsSettings
     decoded_frame_count: int = 0
     previous_presentation_time_seconds: float | None = None
@@ -258,68 +245,29 @@ class _FrameStatisticsAccumulator:
     open_black_start_seconds: float | None = None
     black_intervals: list[VideoTimeInterval] = field(default_factory=list)
     overexposed_frame_count: int = 0
-    limited_range_clipped_highlight_count: int = 0
-    extended_range_clipped_highlight_count: int = 0
-    limited_range_crushed_shadow_count: int = 0
-    extended_range_crushed_shadow_count: int = 0
     open_freeze_start_seconds: float | None = None
     freeze_intervals: list[VideoTimeInterval] = field(default_factory=list)
     average_luma: _RunningSummary = field(default_factory=_RunningSummary)
     black_pixel_share: _RunningSummary = field(default_factory=_RunningSummary)
-    minimum_luma: _RunningSummary = field(default_factory=_RunningSummary)
-    maximum_luma: _RunningSummary = field(default_factory=_RunningSummary)
-    tenth_percentile_luma: _RunningSummary = field(default_factory=_RunningSummary)
-    ninetieth_percentile_luma: _RunningSummary = field(default_factory=_RunningSummary)
-    frame_difference: _RunningSummary = field(default_factory=_RunningSummary)
-    temporal_outlier: _RunningSummary = field(default_factory=_RunningSummary)
-    out_of_legal_range: _RunningSummary = field(default_factory=_RunningSummary)
 
     def add_frame(self, frame: _ParsedFrame) -> None:
         frame_index = self.decoded_frame_count
         average_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YAVG_KEY)
         black_pixel_share = _required_finite_value(frame, frame_index, _BLACKFRAME_PBLACK_KEY)
-        minimum_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YMIN_KEY)
-        tenth_percentile_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YLOW_KEY)
-        ninetieth_percentile_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YHIGH_KEY)
-        maximum_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YMAX_KEY)
-        frame_difference = _required_luma_value(frame, frame_index, _SIGNALSTATS_YDIF_KEY)
-        temporal_outlier = _required_finite_value(frame, frame_index, _SIGNALSTATS_TOUT_KEY)
-        out_of_legal_range = _required_finite_value(frame, frame_index, _SIGNALSTATS_BRNG_KEY)
-
         if self.previous_presentation_time_seconds is not None:
             self.frame_intervals_seconds.append(
                 frame.presentation_time_seconds - self.previous_presentation_time_seconds
             )
-            self.frame_difference.add(frame_difference)
         self.previous_presentation_time_seconds = frame.presentation_time_seconds
         self.last_presentation_time_seconds = frame.presentation_time_seconds
 
         self.average_luma.add(average_luma)
         self.black_pixel_share.add(black_pixel_share)
-        self.minimum_luma.add(minimum_luma)
-        self.maximum_luma.add(maximum_luma)
-        self.tenth_percentile_luma.add(tenth_percentile_luma)
-        self.ninetieth_percentile_luma.add(ninetieth_percentile_luma)
-        self.temporal_outlier.add(temporal_outlier)
-        self.out_of_legal_range.add(out_of_legal_range)
-
         frame_is_black = black_pixel_share >= self.settings.black_frame_minimum_pixel_share_percent
         self.black_frame_count += int(frame_is_black)
         self._add_black_run_boundary(frame, frame_index, frame_is_black=frame_is_black)
         self.overexposed_frame_count += int(
             average_luma >= self.settings.overexposed_average_luma_threshold
-        )
-        self.limited_range_clipped_highlight_count += int(
-            ninetieth_percentile_luma > _LIMITED_RANGE_CLIPPED_HIGHLIGHT_GATE
-        )
-        self.extended_range_clipped_highlight_count += int(
-            ninetieth_percentile_luma > _EXTENDED_RANGE_CLIPPED_HIGHLIGHT_GATE
-        )
-        self.limited_range_crushed_shadow_count += int(
-            tenth_percentile_luma < _LIMITED_RANGE_CRUSHED_SHADOW_GATE
-        )
-        self.extended_range_crushed_shadow_count += int(
-            tenth_percentile_luma < _EXTENDED_RANGE_CRUSHED_SHADOW_GATE
         )
         self._add_freeze_metadata(frame, frame_index)
         self.decoded_frame_count += 1
@@ -375,7 +323,7 @@ class _FrameStatisticsAccumulator:
             )
             self.open_freeze_start_seconds = None
 
-    def finish(self) -> _AggregatedFrameStatistics:
+    def finish(self) -> _CameraMeasurements:
         if self.decoded_frame_count == 0:
             raise _NoInstrumentFramesError("instrument produced no frames")
         median_frame_interval_seconds = (
@@ -400,27 +348,8 @@ class _FrameStatisticsAccumulator:
                 )
             )
 
-        extends_beyond_limited_range = (
-            self.minimum_luma.minimum() < LIMITED_RANGE_LUMA_FLOOR
-            or self.maximum_luma.maximum() > LIMITED_RANGE_LUMA_CEILING
-        )
-        luma_range_evidence = (
-            LumaRangeEvidence.EXTENDS_BEYOND_NOMINAL_LIMITED_RANGE
-            if extends_beyond_limited_range
-            else LumaRangeEvidence.NOMINAL_LIMITED_RANGE_COMPATIBLE
-        )
-        clipped_highlight_count = (
-            self.extended_range_clipped_highlight_count
-            if extends_beyond_limited_range
-            else self.limited_range_clipped_highlight_count
-        )
-        crushed_shadow_count = (
-            self.extended_range_crushed_shadow_count
-            if extends_beyond_limited_range
-            else self.limited_range_crushed_shadow_count
-        )
         frame_count = self.decoded_frame_count
-        return _AggregatedFrameStatistics(
+        return _CameraMeasurements(
             decoded_frame_count=frame_count,
             duration_seconds=duration_seconds,
             black_frame_count=self.black_frame_count,
@@ -441,6 +370,81 @@ class _FrameStatisticsAccumulator:
             average_luma_maximum=self.average_luma.maximum(),
             black_pixel_share_mean=self.black_pixel_share.mean(),
             black_pixel_share_maximum=self.black_pixel_share.maximum(),
+        )
+
+
+@dataclass
+class _FrameStatisticsAccumulator(_CameraFrameAccumulator):
+    limited_range_clipped_highlight_count: int = 0
+    extended_range_clipped_highlight_count: int = 0
+    limited_range_crushed_shadow_count: int = 0
+    extended_range_crushed_shadow_count: int = 0
+    minimum_luma: _RunningSummary = field(default_factory=_RunningSummary)
+    maximum_luma: _RunningSummary = field(default_factory=_RunningSummary)
+    tenth_percentile_luma: _RunningSummary = field(default_factory=_RunningSummary)
+    ninetieth_percentile_luma: _RunningSummary = field(default_factory=_RunningSummary)
+    frame_difference: _RunningSummary = field(default_factory=_RunningSummary)
+    temporal_outlier: _RunningSummary = field(default_factory=_RunningSummary)
+    out_of_legal_range: _RunningSummary = field(default_factory=_RunningSummary)
+
+    def add_frame(self, frame: _ParsedFrame) -> None:
+        frame_index = self.decoded_frame_count
+        super().add_frame(frame)
+        minimum_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YMIN_KEY)
+        tenth_percentile_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YLOW_KEY)
+        ninetieth_percentile_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YHIGH_KEY)
+        maximum_luma = _required_luma_value(frame, frame_index, _SIGNALSTATS_YMAX_KEY)
+        frame_difference = _required_luma_value(frame, frame_index, _SIGNALSTATS_YDIF_KEY)
+        temporal_outlier = _required_finite_value(frame, frame_index, _SIGNALSTATS_TOUT_KEY)
+        out_of_legal_range = _required_finite_value(frame, frame_index, _SIGNALSTATS_BRNG_KEY)
+
+        # The first frame has no predecessor for a difference measurement.
+        if frame_index:
+            self.frame_difference.add(frame_difference)
+        self.minimum_luma.add(minimum_luma)
+        self.maximum_luma.add(maximum_luma)
+        self.tenth_percentile_luma.add(tenth_percentile_luma)
+        self.ninetieth_percentile_luma.add(ninetieth_percentile_luma)
+        self.temporal_outlier.add(temporal_outlier)
+        self.out_of_legal_range.add(out_of_legal_range)
+
+        self.limited_range_clipped_highlight_count += int(
+            ninetieth_percentile_luma > _LIMITED_RANGE_CLIPPED_HIGHLIGHT_GATE
+        )
+        self.extended_range_clipped_highlight_count += int(
+            ninetieth_percentile_luma > _EXTENDED_RANGE_CLIPPED_HIGHLIGHT_GATE
+        )
+        self.limited_range_crushed_shadow_count += int(
+            tenth_percentile_luma < _LIMITED_RANGE_CRUSHED_SHADOW_GATE
+        )
+        self.extended_range_crushed_shadow_count += int(
+            tenth_percentile_luma < _EXTENDED_RANGE_CRUSHED_SHADOW_GATE
+        )
+
+    def finish(self) -> _AggregatedFrameStatistics:
+        camera = super().finish()
+        frame_count = camera.decoded_frame_count
+        extends_beyond_limited_range = (
+            self.minimum_luma.minimum() < LIMITED_RANGE_LUMA_FLOOR
+            or self.maximum_luma.maximum() > LIMITED_RANGE_LUMA_CEILING
+        )
+        luma_range_evidence = (
+            LumaRangeEvidence.EXTENDS_BEYOND_NOMINAL_LIMITED_RANGE
+            if extends_beyond_limited_range
+            else LumaRangeEvidence.NOMINAL_LIMITED_RANGE_COMPATIBLE
+        )
+        clipped_highlight_count = (
+            self.extended_range_clipped_highlight_count
+            if extends_beyond_limited_range
+            else self.limited_range_clipped_highlight_count
+        )
+        crushed_shadow_count = (
+            self.extended_range_crushed_shadow_count
+            if extends_beyond_limited_range
+            else self.limited_range_crushed_shadow_count
+        )
+        return _AggregatedFrameStatistics(
+            **vars(camera),
             minimum_luma=self.minimum_luma.minimum(),
             maximum_luma=self.maximum_luma.maximum(),
             luma_range_evidence=luma_range_evidence,
@@ -540,6 +544,15 @@ def _parse_metadata_print_frames(output_lines: Iterable[str]) -> Iterator[_Parse
         yield current_frame
 
 
+def _aggregate_camera_frames(
+    lines: Iterable[str], settings: FrameStatisticsSettings
+) -> _CameraMeasurements:
+    accumulator = _CameraFrameAccumulator(settings)
+    for frame in _parse_metadata_print_frames(lines):
+        accumulator.add_frame(frame)
+    return accumulator.finish()
+
+
 def _aggregate_frame_statistics_lines(
     output_lines: Iterable[str], settings: FrameStatisticsSettings
 ) -> _AggregatedFrameStatistics:
@@ -560,17 +573,42 @@ def _aggregate_frame_statistics_output(
     )
 
 
-def _aggregate_cached_frame_statistics(
-    cache_path: Path, settings: FrameStatisticsSettings
-) -> _AggregatedFrameStatistics | None:
-    """Read a valid cached instrument stream or remove a corrupt cache."""
+def frame_statistics_instrument_id(ffmpeg_version: str, filter_graph: str) -> str:
+    """Only decode settings affect the captured per-frame metadata."""
+    identity = "\0".join((FRAME_STATISTICS_DEFINITION_VERSION, ffmpeg_version, filter_graph))
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def instrument_header(video: Path, provenance: FrameStatisticsProvenance) -> str:
+    # Bind the output to this local file without rereading the video on cache hits.
+    source = video.stat()
+    instrument = frame_statistics_instrument_id(provenance.ffmpeg_version, provenance.filter_graph)
+    return (
+        f"# {instrument} {source.st_dev} {source.st_ino} {source.st_size} "
+        f"{source.st_mtime_ns} {source.st_ctime_ns}"
+    )
+
+
+def _sized_cache_header(header: str, size_bytes: int) -> str:
+    # A complete frame prefix parses successfully even after truncation.
+    # Reserve a fixed-width length so finishing the header never moves the data.
+    return f"{header} {size_bytes:020d}\n"
+
+
+def aggregate_cached_frame_statistics[Result](
+    cache_path: Path,
+    settings: FrameStatisticsSettings,
+    expected_header: str,
+    aggregate: Callable[[Iterable[str], FrameStatisticsSettings], Result],
+) -> Result | None:
+    """Keep the existing file until its replacement has decoded successfully."""
     try:
         with cache_path.open(encoding="utf-8") as cached_output:
-            return _aggregate_frame_statistics_lines(cached_output, settings)
-    except FileNotFoundError:
-        return None
-    except (UnicodeDecodeError, FrameStatisticsParseError):
-        cache_path.unlink(missing_ok=True)
+            header = _sized_cache_header(expected_header, os.fstat(cached_output.fileno()).st_size)
+            if cached_output.readline(len(header) + 1) != header:
+                return None
+            return aggregate(cached_output, settings)
+    except (FileNotFoundError, UnicodeDecodeError, FrameStatisticsParseError):
         return None
 
 
@@ -584,23 +622,34 @@ def _copy_instrument_output_lines(
 
 
 @contextmanager
-def _temporary_instrument_cache_output(
-    cache_path: Path | None,
-) -> Generator[tuple[_TextWriter | None, Path | None], None, None]:
-    """Open a unique cache candidate and close it before atomic publication."""
+def instrument_cache_output(
+    cache_path: Path | None, header: str
+) -> Generator[_TextWriter | None, None, None]:
+    """Publish a cache only after both the decode and the aggregation succeed."""
     if cache_path is None:
-        yield None, None
+        yield None
         return
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=cache_path.parent,
-        prefix=f".{cache_path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as cache_output:
-        yield cache_output, Path(cache_output.name)
+    candidate: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cache_path.parent,
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            candidate = Path(output.name)
+            output.write(_sized_cache_header(header, 0))
+            yield output
+            output.seek(0)
+            output.write(_sized_cache_header(header, os.fstat(output.fileno()).st_size))
+        candidate.replace(cache_path)
+    except BaseException:
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
+        raise
 
 
 def frame_statistics_filter_graph(settings: FrameStatisticsSettings) -> str:
@@ -616,16 +665,25 @@ def frame_statistics_filter_chain(
     Provenance always records the ``-`` (standard output) form; a shared decode
     prints to a private file so one FFmpeg process can emit several measurements.
     """
+    return (
+        frame_statistics_prefix(settings)
+        + f"signalstats=stat=tout+brng,metadata=mode=print:file={metadata_destination}"
+    )
+
+
+def frame_statistics_prefix(settings: FrameStatisticsSettings) -> str:
+    """Use identical pixel normalization, blackout and freeze detection on both paths."""
     normalization = (
         "scale=in_range=auto:out_range=full," if settings.luma_range is LumaRangePolicy.FULL else ""
     )
+    # The graph is the cache key. Equivalent thresholds such as 2 and 2.0
+    # must reuse the same decoded measurements.
     return normalization + (
         "format=pix_fmts=yuv420p,"
         f"blackframe=amount=0:threshold={settings.black_pixel_luma_threshold},"
         "freezedetect="
-        f"n={settings.freeze_noise_tolerance_decibels}dB:"
-        f"d={settings.freeze_minimum_duration_seconds},"
-        f"signalstats=stat=tout+brng,metadata=mode=print:file={metadata_destination}"
+        f"n={float(settings.freeze_noise_tolerance_decibels)}dB:"
+        f"d={float(settings.freeze_minimum_duration_seconds)},"
     )
 
 
@@ -667,36 +725,53 @@ def _attach_provenance(
     aggregate: _AggregatedFrameStatistics,
     provenance: FrameStatisticsProvenance,
 ) -> VideoFrameStatistics:
-    return VideoFrameStatistics(
-        decoded_frame_count=aggregate.decoded_frame_count,
-        duration_seconds=aggregate.duration_seconds,
-        black_frame_count=aggregate.black_frame_count,
-        black_frame_percent=aggregate.black_frame_percent,
-        black_intervals=aggregate.black_intervals,
-        overexposed_frame_count=aggregate.overexposed_frame_count,
-        overexposed_frame_percent=aggregate.overexposed_frame_percent,
-        freeze_intervals=aggregate.freeze_intervals,
-        freeze_total_seconds=aggregate.freeze_total_seconds,
-        average_luma_mean=aggregate.average_luma_mean,
-        average_luma_minimum=aggregate.average_luma_minimum,
-        average_luma_maximum=aggregate.average_luma_maximum,
-        black_pixel_share_mean=aggregate.black_pixel_share_mean,
-        black_pixel_share_maximum=aggregate.black_pixel_share_maximum,
-        minimum_luma=aggregate.minimum_luma,
-        maximum_luma=aggregate.maximum_luma,
-        luma_range_evidence=aggregate.luma_range_evidence,
-        tenth_percentile_luma_mean=aggregate.tenth_percentile_luma_mean,
-        ninetieth_percentile_luma_mean=aggregate.ninetieth_percentile_luma_mean,
-        clipped_highlight_frame_percent=aggregate.clipped_highlight_frame_percent,
-        crushed_shadow_frame_percent=aggregate.crushed_shadow_frame_percent,
-        frame_difference_mean=aggregate.frame_difference_mean,
-        frame_difference_maximum=aggregate.frame_difference_maximum,
-        temporal_outlier_mean=aggregate.temporal_outlier_mean,
-        temporal_outlier_maximum=aggregate.temporal_outlier_maximum,
-        out_of_legal_range_mean=aggregate.out_of_legal_range_mean,
-        out_of_legal_range_maximum=aggregate.out_of_legal_range_maximum,
-        provenance=provenance,
+    return VideoFrameStatistics(**vars(aggregate), provenance=provenance)
+
+
+def frame_statistics_input(video: Path, toolchain: VideoMeasurementToolchain) -> list[str]:
+    """Keep decoder settings identical, including recovery of damaged pictures."""
+    return [
+        str(toolchain.ffmpeg_executable.absolute()),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-i",
+        str(video.absolute()),
+    ]
+
+
+def _full_statistics_provenance(
+    settings: FrameStatisticsSettings, toolchain: VideoMeasurementToolchain
+) -> FrameStatisticsProvenance:
+    return FrameStatisticsProvenance(
+        measurement_definition_version=FRAME_STATISTICS_DEFINITION_VERSION,
+        ffmpeg_version=toolchain.ffmpeg_version,
+        filter_graph=frame_statistics_filter_graph(settings),
+        settings=settings,
     )
+
+
+def read_cached_video_frame_statistics(
+    video: Path,
+    *,
+    toolchain: VideoMeasurementToolchain,
+    settings: FrameStatisticsSettings,
+    cache_path: Path | None,
+) -> VideoFrameStatistics | None:
+    """Read complete matching evidence without starting a decode on a cache miss."""
+    if cache_path is None or not cache_path.exists():
+        return None
+    if cache_path.samefile(video):
+        raise ValueError("The frame statistics cache must be separate from the video")
+    provenance = _full_statistics_provenance(settings, toolchain)
+    aggregate = aggregate_cached_frame_statistics(
+        cache_path,
+        settings,
+        instrument_header(video, provenance),
+        _aggregate_frame_statistics_lines,
+    )
+    return _attach_provenance(aggregate, provenance) if aggregate is not None else None
 
 
 def measure_video_frame_statistics(
@@ -708,80 +783,68 @@ def measure_video_frame_statistics(
 ) -> VideoFrameStatistics:
     """Decode ``video`` once and aggregate strict per-frame measurements."""
     effective_settings = settings or FrameStatisticsSettings()
-    filter_graph = frame_statistics_filter_graph(effective_settings)
-    provenance = FrameStatisticsProvenance(
-        measurement_definition_version=FRAME_STATISTICS_DEFINITION_VERSION,
-        ffmpeg_version=toolchain.ffmpeg_version,
-        filter_graph=filter_graph,
+    cached = read_cached_video_frame_statistics(
+        video,
+        toolchain=toolchain,
         settings=effective_settings,
+        cache_path=instrument_output_cache_path,
     )
-    if instrument_output_cache_path is not None:
-        cached_aggregate = _aggregate_cached_frame_statistics(
-            instrument_output_cache_path, effective_settings
-        )
-        if cached_aggregate is not None:
-            return _attach_provenance(cached_aggregate, provenance)
+    if cached is not None:
+        return cached
 
     _validate_frame_statistics_filters(toolchain)
+    provenance = _full_statistics_provenance(effective_settings, toolchain)
+    cache_header = instrument_header(video, provenance) if instrument_output_cache_path else ""
     command = [
-        str(toolchain.ffmpeg_executable),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostats",
-        "-i",
-        str(video),
+        *frame_statistics_input(video, toolchain),
         "-vf",
-        filter_graph,
+        provenance.filter_graph,
         "-f",
         "null",
         "-",
     ]
-    temporary_cache_path: Path | None = None
-    try:
-        with _temporary_instrument_cache_output(instrument_output_cache_path) as (
-            cache_output,
-            candidate_cache_path,
-        ):
-            temporary_cache_path = candidate_cache_path
-            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as standard_error_file:
-                instrument_process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=standard_error_file,
-                    text=True,
-                )
-                assert instrument_process.stdout is not None
-                aggregation_error: FrameStatisticsParseError | None = None
-                aggregate: _AggregatedFrameStatistics | None = None
-                terminated_for_parse_error = False
-                instrument_output_lines: Iterable[str] = instrument_process.stdout
-                if cache_output is not None:
-                    instrument_output_lines = _copy_instrument_output_lines(
-                        instrument_output_lines, cache_output
-                    )
-                try:
-                    aggregate = _aggregate_frame_statistics_lines(
-                        instrument_output_lines, effective_settings
-                    )
-                except FrameStatisticsParseError as error:
-                    aggregation_error = error
-                    if (
-                        not isinstance(error, _NoInstrumentFramesError)
-                        and instrument_process.poll() is None
-                    ):
-                        terminated_for_parse_error = True
-                        instrument_process.terminate()
-                finally:
-                    instrument_process.stdout.close()
-                return_code = instrument_process.wait()
-                standard_error_file.seek(0)
-                standard_error = standard_error_file.read()
+    with (
+        instrument_cache_output(instrument_output_cache_path, cache_header) as cache_output,
+        tempfile.TemporaryFile() as standard_error_file,
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=standard_error_file,
+            text=True,
+        ) as instrument_process,
+    ):
+        assert instrument_process.stdout is not None
+        instrument_output_lines: Iterable[str] = instrument_process.stdout
+        if cache_output is not None:
+            instrument_output_lines = _copy_instrument_output_lines(
+                instrument_output_lines, cache_output
+            )
+        aggregation_error: FrameStatisticsParseError | None = None
+        aggregate: _AggregatedFrameStatistics | None = None
+        try:
+            aggregate = _aggregate_frame_statistics_lines(
+                instrument_output_lines, effective_settings
+            )
+        except FrameStatisticsParseError as error:
+            # At EOF a failed decoder's diagnostics take precedence over an empty stream.
+            if (
+                not isinstance(error, _NoInstrumentFramesError)
+                and instrument_process.poll() is None
+            ):
+                instrument_process.kill()
+                raise
+            aggregation_error = error
+        except BaseException:
+            instrument_process.kill()
+            raise
 
-        if aggregation_error is not None and terminated_for_parse_error:
-            raise aggregation_error
-        if return_code != 0:
+        if instrument_process.wait() != 0:
+            size = standard_error_file.seek(0, 2)
+            standard_error_file.seek(max(0, size - _MAXIMUM_DIAGNOSTIC_BYTES))
+            standard_error = standard_error_file.read(_MAXIMUM_DIAGNOSTIC_BYTES).decode(
+                "utf-8", errors="replace"
+            )
             standard_error_tail = "\n".join(standard_error.strip().splitlines()[-5:])
             raise FrameStatisticsExecutionError(
                 f"ffmpeg frame-statistics pass failed for {video}: {standard_error_tail}"
@@ -790,10 +853,4 @@ def measure_video_frame_statistics(
             raise aggregation_error
         assert aggregate is not None
 
-        if temporary_cache_path is not None and instrument_output_cache_path is not None:
-            temporary_cache_path.replace(instrument_output_cache_path)
-            temporary_cache_path = None
         return _attach_provenance(aggregate, provenance)
-    finally:
-        if temporary_cache_path is not None:
-            temporary_cache_path.unlink(missing_ok=True)

@@ -49,6 +49,9 @@ def measure_video_frame_statistics(
 ) -> VideoFrameStatistics:
     """Measure without persistent output unless a cache path is explicitly supplied.
 
+    Use a separate disposable local file for the cache. A successful decode
+    replaces stale output when the video file, instrument definition, FFmpeg
+    version or filter graph changes. Aggregation settings can reuse the output.
     Toolchain resolution follows HFlow's binary policy and may download binaries.
     The result records effective settings, filter graph and binary version.
     """

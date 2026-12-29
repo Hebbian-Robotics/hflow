@@ -19,7 +19,6 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import numpy as np
 import pytest
@@ -242,16 +241,8 @@ class TestMissingSampleTiming:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A skipped sample keeps detector times and splits absence intervals."""
-        topic = "/wrist_cam/compressed"
-        source_timestamps_ns = np.arange(91, dtype=np.int64) * 33_333_333
-        episode = cast(
-            Episode,
-            SimpleNamespace(
-                cameras=[topic],
-                channel=lambda _topic: SimpleNamespace(timestamps=source_timestamps_ns),
-                video=lambda _topic: tmp_path / "synthetic.mp4",
-            ),
-        )
+        spec = SyntheticEpisodeSpec(duration_s=4.0, image_hz=5.0, cameras=("wrist_cam",))
+        canonical = synthesize_canonical_episode(tmp_path, spec)
         detector_timestamps_ms: list[int] = []
 
         class FakeLandmarker:
@@ -289,7 +280,7 @@ class TestMissingSampleTiming:
         pixels = np.zeros((2, 2, 3), dtype=np.uint8)
         sampled_frames = [
             SampledRGBFrame(sample_index=sample, source_frame_index=source, pixels=pixels)
-            for sample, source in ((0, 0), (2, 60), (3, 90))
+            for sample, source in ((0, 0), (2, 10), (3, 15))
         ]
 
         @contextmanager
@@ -306,13 +297,14 @@ class TestMissingSampleTiming:
         monkeypatch.setattr("hflow.mediapipe_hands.rgb_frames", fake_rgb_frames)
         monkeypatch.setattr("hflow.mediapipe_hands.resolved_video_measurement_toolchain", object)
 
-        result = _measure_mediapipe_hands(episode, sample_fps=1.0)
+        with Episode(canonical) as episode:
+            result = _measure_mediapipe_hands(episode, sample_fps=1.0)
 
         assert detector_timestamps_ms == [0, 2000, 3000]
         (interval,) = result.intervals
         assert (interval.start_ns, interval.end_ns) == (
-            int(source_timestamps_ns[60]),
-            int(source_timestamps_ns[90]),
+            spec.start_time_ns + 2_000_000_000,
+            spec.start_time_ns + 3_000_000_000,
         )
 
 

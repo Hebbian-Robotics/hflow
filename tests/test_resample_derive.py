@@ -91,6 +91,29 @@ def test_to_grid_interpolate_linear_ramp(rate_hz: float) -> None:
     np.testing.assert_allclose(series.values["value"], [7.5, 17.5])
 
 
+def test_long_recording_preserves_adjacent_samples_at_a_grid_point() -> None:
+    # After 104 days the relative times of these last two samples coincide in float64.
+    grid_point_ns = 2**24 * 1_000_000_000
+    channel = make_json_channel(
+        [0, grid_point_ns, grid_point_ns + 1],
+        [{"value": 0.0}, {"value": 1.0}, {"value": 2.0}],
+    )
+    series = to_grid(channel, 2.0**-24, policy="interpolate")
+    np.testing.assert_array_equal(series.values["value"], [0.0, 1.0])
+
+
+def test_nearest_and_slerp_across_the_signed_clock_range() -> None:
+    channel = make_json_channel(
+        [-(2**63), 2**62],
+        [{"orientation": [1, 0, 0, 0]}, {"orientation": [0, 1, 0, 0]}],
+    )
+    # The sole tick at zero lies two-thirds of the way to the second rotation.
+    nearest = to_grid(channel, 2.0**-34, policy="nearest", field="orientation")
+    spherical = to_grid(channel, 2.0**-34, policy="slerp", field="orientation")
+    np.testing.assert_array_equal(nearest.values["orientation_1"], [1])
+    np.testing.assert_allclose(spherical.values["orientation_1"], [np.sqrt(3) / 2])
+
+
 def test_to_grid_nearest_selects_closest_sample() -> None:
     series = to_grid(ramp_channel(), 1.0, policy="nearest")
     assert series.timestamps_ns.tolist() == [2_000_000_000, 3_000_000_000]
@@ -122,6 +145,8 @@ def test_to_grid_grids_are_epoch_aligned_across_channels() -> None:
     [
         (100.0, [10_000_000, 20_000_000, 30_000_000, 40_000_000, 50_000_000, 60_000_000]),
         (30.0, [33_333_333, 66_666_667]),
+        # The exact float rate places the first point 64 ns after this epoch.
+        (29.97, [64, 33_366_765, 66_733_465]),
     ],
 )
 def test_to_grid_preserves_nanosecond_boundaries_at_epoch_scale(
@@ -131,6 +156,23 @@ def test_to_grid_preserves_nanosecond_boundaries_at_epoch_scale(
     channel = make_json_channel([epoch + 1, epoch + 69_999_999], [{"value": 1.0}, {"value": 2.0}])
     series = to_grid(channel, rate_hz, policy="nearest")
     np.testing.assert_array_equal(series.timestamps_ns - epoch, expected_offsets)
+
+
+def test_long_fractional_grid_keeps_every_third_tick_on_the_source_clock() -> None:
+    # At 60000/1001 Hz every three samples cover 50.05 milliseconds.
+    channel = make_json_channel([0, 60_060_000_000], [{"value": 1}, {"value": 2}])
+    series = to_grid(channel, 60 / 1.001, policy="nearest")
+    np.testing.assert_array_equal(series.timestamps_ns[::3], np.arange(1201) * 50_050_000)
+
+
+def test_to_grid_rounds_half_nanoseconds_to_even_at_epoch_scale() -> None:
+    epoch = 1_700_000_000_000_000_000
+    channel = make_json_channel(
+        [epoch + 2_000_000, epoch + 6_000_000], [{"value": 1}, {"value": 2}]
+    )
+    # 1024 Hz steps by 976562.5 ns. The third point rounds up and the fifth down.
+    series = to_grid(channel, 1024.0, policy="nearest")
+    assert (series.timestamps_ns - epoch).tolist() == [2_929_688, 3_906_250, 4_882_812, 5_859_375]
 
 
 def test_to_grid_accepts_a_step_larger_than_int64_at_the_origin() -> None:
@@ -198,6 +240,22 @@ def test_to_grid_slerp_aligns_antipodal_sign_flip() -> None:
     np.testing.assert_allclose(np.linalg.norm(quaternions, axis=1), 1.0)
     assert abs(np.dot(quaternions[-1], -rotation)) == pytest.approx(1.0)
     assert abs(np.dot(quaternions[-2], rotation)) == pytest.approx(1.0)
+
+
+def test_to_grid_slerp_resets_sign_only_at_exactly_orthogonal_pairs() -> None:
+    source = quaternion_channel(
+        [index * 10**9 for index in range(5)],
+        [
+            [0, 0, 0, 1],
+            [0, 0, 0, -1],
+            [0, 0, 0, -1],
+            [1, 0, 0, 0],
+            [-1e-18, 1, 0, 0],
+        ],
+    )
+    series = to_grid(source, 1.0, policy="slerp", field="orientation")
+    np.testing.assert_array_equal(series.values["orientation_3"], [1, 1, 1, 0, 0])
+    np.testing.assert_array_equal(quaternion_values(series)[-2:], [[1, 0, 0, 0], [1e-18, -1, 0, 0]])
 
 
 def test_to_grid_slerp_near_parallel_fallback_stays_normalized() -> None:

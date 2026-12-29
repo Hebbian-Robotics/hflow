@@ -56,7 +56,7 @@ cameras, teleoperated robots, autonomous policies, and other collection systems
 can all feed the pipeline once their data is represented as a supported MCAP
 episode.
 
-> **Status: pre-v1, with the core lifecycle working end to end.** HFlow is ready to try locally. See [what is implemented](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/ARCHITECTURE.md#implementation-status) and [open issues](https://github.com/Hebbian-Robotics/hflow/issues) for current details and remaining work.
+> **Status: pre-v1, with the core lifecycle working end to end.** HFlow is ready to try locally. See [the architecture](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/ARCHITECTURE.md) and [open issues](https://github.com/Hebbian-Robotics/hflow/issues) for current details and remaining work.
 
 **Help grow the open robotics community.** [Star the repository](https://github.com/Hebbian-Robotics/hflow), share it with your network, or [contribute](https://github.com/Hebbian-Robotics/hflow/blob/main/CONTRIBUTING.md). Our goal is an open source community where anyone can participate in building the future of robotics. No robot hardware is required to contribute.
 
@@ -84,7 +84,7 @@ collection --> ingestion ---------------> curation ------> delivery
 </p>
 
 - **Your processing code stays yours.** Transformations, quality checks, labels, and enrichments are plain Python functions in your own environment. Existing code plugs in through small adapters instead of being rewritten for a proprietary framework.
-- **Episodes are MCAP**, the container that ROS 2 records natively and [Foxglove](https://foxglove.dev/)/[Rerun](https://rerun.io/) open directly, written with in-band H.264 whose GOP length matches how the data is read and **topic-group chunking** (camera streams and state streams never share a chunk, so reading state skips the video and a training sample costs one read per group).
+- **Episodes are MCAP**, the container that ROS 2 records natively and [Foxglove](https://foxglove.dev/)/[Rerun](https://rerun.io/) open directly, with in-band H.264 video. Choose a GOP length to suit your read pattern. The default chunk layout separates cameras, bulky sensors and smaller signals so an indexed state read can skip video.
 - **Processed episodes carry their provenance.** The file itself records the schema, pipeline, and tool versions that produced it, plus its source URI when available. Catalog records connect measurements and outcomes to step versions, making it easier to trace a bad result back to its origin.
 - **The pipeline is visible as a graph.** HFlow renders Airflow DAGs so you can see how stages connect and monitor task status, logs, retries, and reruns.
 - **Quality checks produce reusable evidence.** Accessors extract the inputs existing processing code expects (numpy arrays, MP4 paths, JPEG frames), and results land as queryable measurements rather than hardcoded verdicts. Different datasets can apply different thresholds without processing the media again.
@@ -99,21 +99,11 @@ hflow catalog ui
 
 ## Hosting and scale
 
-The open-source deployment is built to be easy to own: run one single-tenant
-workspace with the included Docker Compose runtime, or deploy its generated DAG
-bundle into an Airflow 3 environment you already operate. It has no user
-accounts, RBAC, or multi-tenant control plane.
-
-The data plane is kept separate from account and control-plane concerns so the
-same engine can be scaled as multiple isolated workspaces (for example, one
-per team or customer) behind an external control plane. That is the intended
-path to a future hosted version, but the hosted control plane is not
-implemented in this repository and is not a pre-v1 release commitment.
-[docs/HOSTING.md](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/HOSTING.md)
-documents the data-plane contract that makes such a control plane an
-addition rather than a rearchitecture: the workspace unit, the seams a
-service drives (manifests, remote runtime addressing, credential injection),
-the trust model, and the current limits.
+Run one workspace with Docker Compose or deploy the generated DAG bundle
+to an Airflow 3 environment you operate. Each workspace is single-tenant.
+Operators manage authentication, permissions and isolation. The
+[hosting guide](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/HOSTING.md)
+covers storage, credentials and remote operation.
 
 ## Community
 
@@ -131,10 +121,6 @@ Install the SDK from PyPI with [uv](https://docs.astral.sh/uv/):
 uv add hflow
 ```
 
-The Hebbian Robotics project starts at version 0.2.0. Earlier 0.1.x releases
-under the same PyPI name belonged to an unrelated, inactive project before
-the name was transferred.
-
 To run the repository's bundled quickstart:
 
 ```bash
@@ -147,9 +133,10 @@ uv run python examples/quickstart.py
 The quickstart synthesizes a small multimodal episode with camera and state
 streams when no input file is given, runs the pipeline in-process, and writes
 its outputs under the gitignored `data/` directory. It needs no Docker or
-Airflow. To use your own recording, choose an MCAP with a numeric
-`/joint_states` channel and a camera topic containing `wrist_cam`, or adapt
-the [quickstart checks](./examples/quickstart.py) to your topics.
+Airflow. To use your own recording, choose an MCAP with at least two
+numeric `/joint_states` samples and a camera topic containing `wrist_cam`.
+The velocity check assumes 100 Hz. Adjust the
+[quickstart checks](./examples/quickstart.py) to match your topics and rate.
 
 ```bash
 uv run python examples/quickstart.py path/to/episode.mcap
@@ -236,13 +223,6 @@ WHERE task = 'fold_napkin'
   AND pipeline_version = 'a41c9f27b3d8'    -- pin one reprocessing generation
 ```
 
-## Design principles
-
-1. **Democratize the architecture, defer the optimizations.** Preserve the useful workflow and standard interfaces at small scale, and label each production-scale mechanism honestly as implemented, simplified, deferred, or out of scope.
-2. **Evidence, not verdicts.** Checks record measurements with coverage; pass/fail policy belongs to the consumer, at curation time. Quality tags route episodes; they never delete data.
-3. **Standard formats at every boundary.** MCAP episodes, Parquet catalogs, Airflow DAGs. Our code exists only where the format forces bridging or a pitfall is genuinely non-obvious.
-4. **Your code stays your code.** Existing transforms, checks, and enrichments plug in through small adapters instead of being rewritten.
-
 ## Requirements
 
 - Python ≥ 3.12
@@ -258,7 +238,7 @@ WHERE task = 'fold_napkin'
 - [Frequently asked questions](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/FAQ.md): formats, infrastructure, scale, project scope, and current release status
 - [How HFlow fits the robotics data stack](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/INTEGRATIONS.md): MCAP, Airflow, Foxglove, Rerun, DuckDB, object storage, and training formats
 - [Runnable examples](https://github.com/Hebbian-Robotics/hflow/blob/main/examples/README.md): exact commands, prerequisites, expected output, and links to the relevant guides
-- [Architecture and implementation status](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/ARCHITECTURE.md): the implemented, simplified, deferred, and out-of-scope matrix
+- [Architecture](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/ARCHITECTURE.md): pipeline stages, storage, reader behavior and deployment limits
 - [Call OpenAI vision from a step](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/how-to/call-openai-vision.md): a focused guide linked to a complete executable pipeline
 - [Contributing](https://github.com/Hebbian-Robotics/hflow/blob/main/CONTRIBUTING.md): development setup, validation commands, test gates, and pull-request expectations
 - [Security policy](https://github.com/Hebbian-Robotics/hflow/blob/main/SECURITY.md): supported versions and private vulnerability reporting

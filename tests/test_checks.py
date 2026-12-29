@@ -3,10 +3,10 @@
 import asyncio
 import hashlib
 import inspect
+import os
 import re
 from collections.abc import Callable
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -68,10 +68,22 @@ _REQUIRED_CHECK_KWARGS: dict[str, dict[str, Any]] = {
     "required_topics": {"topics": ["/rig/required"]},
 }
 
-# Built-in checks that stream MCAP batches directly and must never populate
+# Checks that use metadata, indexes or bounded batches and must never populate
 # Episode._channel_data_by_id with full materialized payloads.
 _STREAMING_BUILTIN_CHECKS = frozenset(
-    {"camera_signal_quality", "episode_duration", "required_topics"}
+    {
+        "action_rate",
+        "camera_fps_conformance",
+        "camera_frame_stats",
+        "camera_signal_quality",
+        "camera_stability",
+        "episode_duration",
+        "content_digest",
+        "media_digest",
+        "keyframe_interval",
+        "required_topics",
+        "timestamp_regularity",
+    }
 )
 
 
@@ -430,50 +442,63 @@ def duration_source(tmp_path: Path) -> Path:
     return path
 
 
-def test_episode_duration_does_not_materialize_channels(
-    duration_source: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with hflow.Episode(duration_source) as episode:
+def test_episode_duration_streams_all_unindexed_topics_together(tmp_path: Path) -> None:
+    path = tmp_path / "no-message-index.mcap"
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, index_types=IndexType.CHUNK)
+        writer.start()
+        state = writer.register_channel("/state", "raw", 0)
+        camera = writer.register_channel("/camera", "raw", 0)
+        writer.add_message(state, 0, b"state", 0)
+        # The final camera message crosses the 1,024-message batch boundary.
+        for second in range(1, 1026):
+            writer.add_message(camera, second * 10**9, b"image", second * 10**9)
+        writer.finish()
 
-        def refuse_channel(key: str | int) -> hflow.ChannelData:
-            pytest.fail(f"episode_duration materialized channel {key!r}")
-
-        monkeypatch.setattr(episode, "channel", refuse_channel)
-        # Exercise aggregation across several batches, including the camera's
-        # final batch extending beyond the other topic's end timestamp.
-        monkeypatch.setattr(
-            episode._reader,
-            "iter_batches",
-            partial(episode._reader.iter_batches, batch_max_messages=2),
-        )
+    with hflow.Episode(path) as episode:
         assert asyncio.run(episode_duration(episode)).measurements == {
-            "duration_s": 8.0,
-            "message_count_total": 10,
+            "duration_s": 1025.0,
+            "message_count_total": 1026,
             "topic_count": 2,
+        }
+        explicit = asyncio.run(episode_duration(episode, topics=["/camera", "/state", "/state"]))
+        assert explicit.measurements == {
+            "duration_s": 1025.0,
+            "message_count_total": 1027,
+            "topic_count": 3,
         }
         assert episode._channel_data_by_id == {}
 
 
 def test_episode_duration_paths_agree_on_the_same_selection(duration_source: Path) -> None:
-    """#499 left two aggregations behind, and they have to stay in step.
-
-    The default path streams batches and keeps no payloads; passing ``topics``
-    explicitly still goes through ``episode.channel()``. Handed the same set
-    of topics they must produce identical measurements, or the check answers
-    differently depending on whether the caller named the topics it would
-    have selected anyway.
-    """
+    """Naming all populated topics gives the same measurements as a full scan."""
     with hflow.Episode(duration_source) as episode:
         streamed = asyncio.run(episode_duration(episode)).measurements
         selected = sorted(topic for topic, info in episode.topics.items() if info.message_count)
 
     with hflow.Episode(duration_source) as fresh_episode:
-        through_channels = asyncio.run(
-            episode_duration(fresh_episode, topics=selected)
-        ).measurements
+        indexed = asyncio.run(episode_duration(fresh_episode, topics=selected)).measurements
+        assert fresh_episode._channel_data_by_id == {}
 
-    assert streamed == through_channels
+    assert streamed == indexed
     assert streamed["topic_count"] == len(selected)
+
+
+def test_duration_uses_recorded_times_by_default_and_edits_for_named_channels(
+    duration_source: Path,
+) -> None:
+    with hflow.Episode(duration_source) as episode:
+        recorded = episode.timestamps("/joint_states")
+        episode.channel("/joint_states").timestamps[:] = [2 * 10**9, 20 * 10**9]
+        assert recorded.tolist() == [10**9, 3 * 10**9]
+        assert episode.timestamps("/joint_states").tolist() == [2 * 10**9, 20 * 10**9]
+        selected = ["/camera", "/joint_states", "/joint_states"]
+        assert asyncio.run(episode_duration(episode, topics=selected)).measurements == {
+            "duration_s": 18.0,
+            "message_count_total": 12,
+            "topic_count": 3,
+        }
+        assert asyncio.run(episode_duration(episode)).measurements["duration_s"] == 8.0
 
 
 @pytest.mark.parametrize(
@@ -772,6 +797,51 @@ def test_content_digest_identifies_duplicate_content(tmp_path: Path) -> None:
     assert digest_a != digest_c
 
 
+def test_content_digest_keeps_shared_topics_separate_across_spill_and_edits(tmp_path: Path) -> None:
+    path = tmp_path / "shared.mcap"
+    large = b"a" * (1024 * 1024 + 1)
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, use_statistics=False)
+        writer.start()
+        later_topic = writer.register_channel("/z", "raw", 0)
+        first = writer.register_channel("/a", "raw", 0)
+        second = writer.register_channel("/a", "raw", 0)
+        writer.add_message(second, 1, b"other", 1)
+        writer.add_message(later_topic, 2, b"last", 2)
+        writer.add_message(first, 3, large, 3)
+        writer.add_message(first, 1, b"start", 1)
+        writer.finish()
+
+    def expected(last_time: int, last_payload: bytes) -> str:
+        digest = hashlib.sha256()
+        for topic, rows in [
+            (b"/a", [(1, b"start"), (3, large)]),
+            (b"/a", [(1, b"other")]),
+            (b"/z", [(last_time, last_payload)]),
+        ]:
+            digest.update(topic)
+            digest.update(len(rows).to_bytes(8, "big"))
+            for timestamp, payload in rows:
+                digest.update(timestamp.to_bytes(8, "big", signed=True))
+                digest.update(len(payload).to_bytes(8, "big"))
+                digest.update(payload)
+        return digest.hexdigest()
+
+    # The digest must also work when the scratch directory cannot be created.
+    with hflow.Episode(path, workdir=path / "scratch") as episode:
+        unstaged = asyncio.run(content_digest(episode))
+        assert unstaged.measurements["content_digest"] == expected(2, b"last")
+
+    with hflow.Episode(path) as episode:
+        original = asyncio.run(content_digest(episode))
+        assert original.measurements["content_digest"] == expected(2, b"last")
+        channel = episode.channel(later_topic)
+        channel.timestamps[0] = -4
+        channel.raw[0] = b"edited"
+        edited = asyncio.run(content_digest(episode))
+        assert edited.measurements["content_digest"] == expected(-4, b"edited")
+
+
 def test_camera_frame_stats_sees_the_injected_black_segment(tmp_path: Path) -> None:
     canonical = synthesize_canonical_episode(
         tmp_path,
@@ -803,78 +873,28 @@ def test_camera_frame_stats_sees_the_injected_black_segment(tmp_path: Path) -> N
 
 
 def test_camera_frame_stats_handles_duplicate_and_stationary_timestamps_without_zero_division(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Issue #717: when camera timestamp deltas have median 0.0 (e.g. duplicate or
-    batch-stamped timestamps), camera_frame_stats must use advancing intervals
-    rather than raising ZeroDivisionError, and omit rate keys if the clock never advances.
-    """
-    from unittest.mock import MagicMock
-
-    fake_stats = MagicMock(
-        decoded_frame_count=6,
-        black_frame_percent=0.0,
-        overexposed_frame_percent=0.0,
-        freeze_total_seconds=0.0,
-        average_luma_mean=128.0,
-        average_luma_minimum=100.0,
-        average_luma_maximum=150.0,
-        black_intervals=(),
-        freeze_intervals=(),
-        provenance=MagicMock(ffmpeg_version="fake-ffmpeg"),
+    canonical = synthesize_canonical_episode(
+        tmp_path, SyntheticEpisodeSpec(duration_s=1.0, image_hz=6.0, cameras=("wrist_cam",))
     )
-    monkeypatch.setattr(
-        hflow.checks,
-        "measure_video_frame_statistics_for_hflow",
-        lambda *args, **kwargs: fake_stats,
-    )
+    with hflow.Episode(canonical) as episode:
+        (topic,) = episode.cameras
+        # Remux on the recorded clock. A stationary clock alone cannot supply
+        # a video frame rate. The check must still handle it on cached video.
+        episode.video(topic)
+        timestamps = episode.channel(topic).timestamps
+        timestamps[:] = [10**9] * 3 + [2 * 10**9] * 3
+        result = asyncio.run(camera_frame_stats(episode))
+        assert result.measurements[f"{topic}/message_count"] == 6
+        assert result.measurements[f"{topic}/expected_frame_count"] == 2
+        assert result.measurements[f"{topic}/frame_deficit_pct"] == pytest.approx(-200.0)
 
-    # 1. Stream with duplicate timestamps where >50% of intervals are 0 ns:
-    # deltas: [0, 0, 1s, 0, 0] -> median is 0.0 without advancing filter.
-    channel_duplicate = MagicMock()
-    channel_duplicate.timestamps = np.array(
-        [
-            1_000_000_000,
-            1_000_000_000,
-            1_000_000_000,
-            2_000_000_000,
-            2_000_000_000,
-            2_000_000_000,
-        ]
-    )
-
-    ep = MagicMock(spec=hflow.Episode)
-    ep.cameras = ["/wrist_cam"]
-    ep.channel.return_value = channel_duplicate
-    ep.video.return_value = Path("/fake/video.mp4")
-
-    # Keys must predict expected_frame_count since clock advances between 1s and 2s
-    keys = hflow.checks._camera_frame_stats_keys(ep)
-    assert "/wrist_cam/expected_frame_count" in keys
-    assert "/wrist_cam/frame_deficit_pct" in keys
-
-    result = hflow.checks._measure_camera_frame_stats(ep)
-    assert result.measurements["/wrist_cam/message_count"] == 6
-    assert result.measurements["/wrist_cam/expected_frame_count"] == 2
-    assert result.measurements["/wrist_cam/frame_deficit_pct"] == pytest.approx(-200.0)
-
-    # 2. Stationary stream where timestamps never advance at all:
-    channel_stationary = MagicMock()
-    channel_stationary.timestamps = np.array([1_000_000_000, 1_000_000_000, 1_000_000_000])
-    ep_stationary = MagicMock(spec=hflow.Episode)
-    ep_stationary.cameras = ["/wrist_cam"]
-    ep_stationary.channel.return_value = channel_stationary
-    ep_stationary.video.return_value = Path("/fake/video.mp4")
-
-    # Keys must omit expected_frame_count because stream does not carry an advancing rate
-    keys_stationary = hflow.checks._camera_frame_stats_keys(ep_stationary)
-    assert "/wrist_cam/expected_frame_count" not in keys_stationary
-    assert "/wrist_cam/frame_deficit_pct" not in keys_stationary
-
-    result_stationary = hflow.checks._measure_camera_frame_stats(ep_stationary)
-    assert "/wrist_cam/expected_frame_count" not in result_stationary.measurements
-    assert "/wrist_cam/frame_deficit_pct" not in result_stationary.measurements
-    assert result_stationary.measurements["/wrist_cam/message_count"] == 3
+        timestamps[:] = 10**9
+        stationary = asyncio.run(camera_frame_stats(episode))
+        assert stationary.measurements[f"{topic}/message_count"] == 6
+        assert f"{topic}/expected_frame_count" not in stationary.measurements
+        assert f"{topic}/frame_deficit_pct" not in stationary.measurements
 
 
 def test_media_digest_matches_the_same_footage_under_different_telemetry(
@@ -955,27 +975,20 @@ def test_keyframe_interval_reports_the_encoders_gop(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("cameras", "expected_payload_checks"),
+    "cameras",
     [
-        pytest.param(None, 15, id="all-cameras"),
-        pytest.param([], 0, id="no-cameras"),
-        pytest.param(["/empty/compressed"], 0, id="empty-camera"),
-        pytest.param(["/multiple/compressed"], 5, id="one-camera"),
-        pytest.param(["/single/compressed", "/empty/compressed"], 5, id="nonempty-and-empty"),
-        pytest.param(["/multiple/compressed", "/multiple/compressed"], 5, id="repeated-selection"),
+        pytest.param(None, id="all-cameras"),
+        pytest.param([], id="no-cameras"),
+        pytest.param(["/empty/compressed"], id="empty-camera"),
+        pytest.param(["/multiple/compressed"], id="one-camera"),
+        pytest.param(["/single/compressed", "/empty/compressed"], id="nonempty-and-empty"),
+        pytest.param(["/multiple/compressed", "/multiple/compressed"], id="repeated-selection"),
     ],
 )
-def test_keyframe_interval_preserves_measurements_with_one_scan_per_camera(
-    cameras: list[str] | None,
-    expected_payload_checks: int,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_keyframe_interval_preserves_measurements_across_selections(
+    cameras: list[str] | None, tmp_path: Path
 ) -> None:
-    """Load each camera once and check its payloads once (#480).
-
-    Pin every measurement for zero, one, and multiple keyframes, including
-    irregular timestamps, a keyframe at the tail, and an empty channel.
-    """
+    """Cover irregular timestamps, a keyframe at the tail and an empty channel."""
     source = tmp_path / "keyframes.mcap"
     aud = b"\x00\x00\x00\x01\x09\xf0"
     keyframe = aud + b"\x00\x00\x00\x01\x65\xb0"
@@ -992,8 +1005,10 @@ def test_keyframe_interval_preserves_measurements_with_one_scan_per_camera(
             for camera, keyframe_indexes in keyframe_indexes_by_camera.items()
             for index, timestamp_s in enumerate((1, 2, 4, 7, 8))
         ],
+        # An Annex B delimiter in message metadata must not split a picture.
         frame_id_by_topic={
-            f"/{camera}/compressed": camera for camera in keyframe_indexes_by_camera
+            f"/{camera}/compressed": f"\x00\x00\x01\x09{camera}"
+            for camera in keyframe_indexes_by_camera
         },
         empty_topics=["/empty/compressed"],
     )
@@ -1018,32 +1033,41 @@ def test_keyframe_interval_preserves_measurements_with_one_scan_per_camera(
             key: value for key, value in expected.items() if key.rsplit("/", 1)[0] in cameras
         }
 
-    payload_checks = 0
-    real_payload_check = hflow.checks._payload_starts_a_keyframe
-
-    def count_payload_check(payload: bytes) -> bool:
-        nonlocal payload_checks
-        payload_checks += 1
-        return real_payload_check(payload)
-
     with hflow.Episode(source) as episode:
-        channel_calls: list[str | int] = []
-        real_channel = episode.channel
-
-        def count_channel_call(key: str | int) -> hflow.ChannelData:
-            channel_calls.append(key)
-            return real_channel(key)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(hflow.checks, "_payload_starts_a_keyframe", count_payload_check)
-            patch.setattr(episode, "channel", count_channel_call)
-            result = asyncio.run(keyframe_interval(episode, cameras=cameras))
+        result = asyncio.run(keyframe_interval(episode, cameras=cameras))
         assert result.measurements == expected
         assert result.verdict is None
-        assert payload_checks == expected_payload_checks
-        assert channel_calls == list(dict.fromkeys(episode.cameras if cameras is None else cameras))
-        # App's supersession path asks for keys without precomputed records.
         assert hflow.checks._keyframe_interval_keys(episode, cameras=cameras) == set(expected)
+
+
+def test_payload_checks_preserve_batch_boundaries_and_loaded_edits(tmp_path: Path) -> None:
+    source = tmp_path / "camera.mcap"
+    topic = "/camera"
+    delimiter = b"\x00\x00\x00\x01\x09\xf0"
+    keyframe = delimiter + b"\x00\x00\x00\x01\x65\xb0"
+    predicted = delimiter + b"\x00\x00\x00\x01\x41\xc0"
+    write_compressed_video_mcap(
+        source,
+        [
+            (topic, index * 10**9, keyframe if index in {0, 1024} else predicted)
+            for index in range(1026)
+        ],
+    )
+    with hflow.Episode(source) as episode:
+        original = asyncio.run(content_digest(episode))
+        media = asyncio.run(media_digest(episode))
+        cadence = asyncio.run(keyframe_interval(episode))
+        assert cadence.measurements[f"{topic}/max_keyframe_gap_s"] == 1024.0
+        channel = episode.channel(topic)
+        assert asyncio.run(content_digest(episode)) == original
+        channel.timestamps[0] = -(10**9)
+        assert asyncio.run(content_digest(episode)) != original
+        assert asyncio.run(media_digest(episode)) == media
+        channel.raw[0] = channel.raw[1]
+        assert asyncio.run(media_digest(episode)) != media
+        edited = asyncio.run(keyframe_interval(episode))
+        assert edited.measurements[f"{topic}/first_frame_is_keyframe"] == 0
+        assert edited.measurements[f"{topic}/keyframe_count"] == 1
 
 
 _PREFIX_TOPIC_PAIRS = [
@@ -1310,6 +1334,29 @@ def test_camera_signal_quality_measures_range_exposure_and_stillness(tmp_path: P
     assert result.verdict is None
 
 
+def test_camera_signal_quality_counts_frames_without_summary_statistics(tmp_path: Path) -> None:
+    canonical = synthesize_canonical_episode(
+        tmp_path, SyntheticEpisodeSpec(duration_s=1.0, cameras=("wrist",), image_hz=5.0)
+    )
+    path = tmp_path / "no-statistics.mcap"
+    with hflow.Episode(canonical) as source, path.open("wb") as stream:
+        (topic,) = source.cameras
+        camera = source.channel(topic)
+        info = camera.info
+        writer = StockWriter(stream, use_statistics=False)
+        writer.start()
+        schema = writer.register_schema(info.schema_name, info.schema_encoding, info.schema_data)
+        channel = writer.register_channel(topic, info.message_encoding, schema)
+        for timestamp, payload in zip(camera.timestamps.tolist(), camera.raw, strict=True):
+            writer.add_message(channel, timestamp, payload, timestamp)
+        writer.finish()
+
+    with hflow.Episode(path) as episode:
+        assert episode.topics[topic].message_count == 0
+        result = asyncio.run(camera_signal_quality(episode))
+        assert result.measurements[f"{topic}/signal_frame_count"] == 5
+
+
 def test_camera_signal_quality_sees_a_blacked_out_segment(tmp_path: Path) -> None:
     """Assertions here are deliberately build-robust.
 
@@ -1349,37 +1396,39 @@ def test_camera_signal_quality_sees_a_blacked_out_segment(tmp_path: Path) -> Non
 
 
 def test_registering_both_camera_checks_caches_the_instrument(tmp_path: Path) -> None:
-    """Issue #173: registering ``camera_frame_stats`` AND
-    ``camera_signal_quality`` against the same episode must run the ffmpeg
-    instrument pass once per camera, not twice. The cache lives beside the
-    workdir MP4 ``Episode.video()`` produces, exactly the same place the
-    MP4 remux cache lives, and the second check reads it without invoking
-    ffmpeg again.
-    """
+    """Equivalent settings share a decode even when the camera order changes."""
     canonical = synthesize_canonical_episode(
         tmp_path,
-        SyntheticEpisodeSpec(duration_s=2.0, cameras=("wrist_cam",)),
+        SyntheticEpisodeSpec(
+            duration_s=2.0, cameras=("wrist_cam", "overhead"), black_segment=(0.25, 1.5)
+        ),
     )
     workdir = tmp_path / "workdir"
-
     with hflow.Episode(canonical, workdir=workdir) as episode:
-        camera_topic = episode.cameras[0]
-        first = asyncio.run(camera_frame_stats(episode))
-        video_path = episode.video(camera_topic)
-        cache_files_after_first_check = list(workdir.glob(f"{video_path.stem}.instrument.*.txt"))
-        assert len(cache_files_after_first_check) == 1
-
-        # If the second check attempts another decode, this no longer-valid MP4
-        # makes it fail. A successful result proves it read the cached stream.
-        video_path.write_bytes(b"not a video anymore")
+        overhead, wrist = episode.cameras
+        first = asyncio.run(
+            camera_frame_stats(episode, cameras=[wrist, overhead, wrist], freeze_min_duration_s=2)
+        )
+        assert first.measurements[f"{overhead}/black_frame_pct"] == 0
+        assert first.measurements[f"{wrist}/black_frame_pct"] != 0
+        assert [
+            interval.label
+            for interval in first.intervals
+            if interval.label and interval.label.startswith("black:")
+        ] == [f"black:{wrist}"]
+        cached = {file: file.stat() for file in workdir.glob("*.instrument.*.txt")}
+        assert len(cached) == 2
         second = asyncio.run(camera_signal_quality(episode))
-
-    assert list(workdir.glob(f"{video_path.stem}.instrument.*.txt")) == (
-        cache_files_after_first_check
-    )
-    # Both checks produced measurements for the same camera.
-    assert f"{camera_topic}/decoded_frame_count" in first.measurements
-    assert f"{camera_topic}/signal_frame_count" in second.measurements
+        for camera_topic in episode.cameras:
+            assert (
+                first.measurements[f"{camera_topic}/decoded_frame_count"]
+                == second.measurements[f"{camera_topic}/signal_frame_count"]
+            )
+        assert set(workdir.glob("*.instrument.*.txt")) == set(cached)
+        for cache_path, before in cached.items():
+            after = cache_path.stat()
+            assert os.path.samestat(before, after)
+            assert before.st_mtime_ns == after.st_mtime_ns
 
 
 def test_trajectory_metrics_finds_the_injected_hold(held_joints_episode: Path) -> None:

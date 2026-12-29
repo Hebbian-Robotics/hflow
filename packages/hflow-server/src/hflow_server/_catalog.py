@@ -62,12 +62,8 @@ from hflow_server._media import is_uri_servable
 _FACET_COLUMN_NAMES = tuple(EpisodeFacetsResponse.model_fields)
 _SEARCHED_COLUMN_NAMES = ("episode_id", "task", "operator")
 
-# %z renders the locked-UTC offset as "+00" on DuckDB 1.5.5, which JS
-# Date.parse rejects and the frontend's offset-stripping regex misses; the
-# connection is pinned to UTC, so render the wall time and append the offset
-# literally -- matching _curation._timestamp_replace_clause's "+00:00".
-_ISO_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%f"
-_ISO_UTC_OFFSET_SUFFIX = "+00:00"
+# DuckDB's %z emits "+00". The connection uses UTC and JS Date.parse requires "+00:00".
+_ISO_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%f+00:00"
 
 
 class UnknownOrderColumnError(ValueError):
@@ -87,10 +83,7 @@ def utc_iso_text(timestamp_expression: str, alias: str) -> str:
     ``timestamp_expression`` and ``alias`` are code-owned constants, never
     user input.
     """
-    return (
-        f"strftime({timestamp_expression}, '{_ISO_TIMESTAMP_FORMAT}') "
-        f"|| '{_ISO_UTC_OFFSET_SUFFIX}' AS {alias}"
-    )
+    return f"strftime({timestamp_expression}, '{_ISO_TIMESTAMP_FORMAT}') AS {alias}"
 
 
 def _recorded_at_as_iso_text(qualified_column: str = "recorded_at") -> str:

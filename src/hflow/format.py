@@ -8,12 +8,12 @@ a breaking change to a record's contents bumps the
 The canonical episode convention (see docs/ARCHITECTURE.md, "The episode
 container"):
 
-- Camera streams are in-band H.264 in ``foxglove.CompressedVideo`` messages
-  (protobuf-encoded): Annex B byte stream, SPS/PPS on every keyframe, no
-  B-frames, one decodable access unit per message.
-- Topics are assigned to named chunk groups; topics in different groups never
-  share a chunk. Default grouping: camera schemas in ``cameras``, everything
-  else in ``state``.
+- Camera streams carry H.264 in ``foxglove.CompressedVideo`` (protobuf)
+  or ``foxglove_msgs/msg/CompressedVideo`` (ROS 2 CDR). Each message
+  contains one Annex B access unit, with SPS/PPS on every keyframe
+  and no B-frames.
+- Each chunk belongs to one topic group. The defaults separate ``cameras``,
+  ``bulk`` (large non-camera messages) and ``state``.
 - Episode semantics and version stamps live in MCAP Metadata records named
   ``episode/v1`` and ``provenance/v1``; calibration/URDF files in Attachments.
 """
@@ -113,9 +113,8 @@ DEFAULT_BULK_GROUP = "bulk"
 # in docs/BENCHMARKS.md.
 BULK_MESSAGE_BYTES = 16_384
 
-# Target uncompressed chunk size per group, in bytes. Small enough that a
-# few-second time slice of a group is one or two fetches; measured defaults
-# are a benchmark-report deliverable.
+# Flat target for callers that use a single chunk size. The default
+# transform derives a separate target for each group.
 DEFAULT_CHUNK_SIZE_BYTES = 800_000
 
 # Schema names that identify a topic as a camera stream for default group
@@ -138,9 +137,8 @@ CANONICAL_LIBRARY_IDENTIFIER = "hflow"
 
 CANONICAL_VIDEO_SCHEMA_NAME = "foxglove.CompressedVideo"
 
-# Already-encoded video schemas whose payload contract the built-in transform
-# and doctor both understand. The ROS 2 spelling remains a source schema; the
-# canonical writer emits the protobuf spelling above.
+# The transform and doctor recognize both schemas. Pass-through keeps the
+# source encoding. Transcoded images use the protobuf schema above.
 PASSTHROUGH_VIDEO_SCHEMA_NAMES = frozenset(
     {CANONICAL_VIDEO_SCHEMA_NAME, "foxglove_msgs/msg/CompressedVideo"}
 )
@@ -159,34 +157,20 @@ class GopPreset(StrEnum):
     WORLD_MODEL = "world_model"
 
 
-# Seconds between keyframes per preset. Configurable at the writer; these
-# defaults are our engineering judgment pending the benchmark report.
+# Default keyframe intervals in seconds. Writers may override the preset.
 GOP_SECONDS: dict[GopPreset, float] = {
     GopPreset.VLA: 1.0,
     GopPreset.WORLD_MODEL: 6.0,
 }
 
-# How much time one read of this workload covers. The same fact as GOP_SECONDS
-# above -- the preset IS the read pattern -- applied to chunk sizing instead of
-# keyframe spacing, and kept as its own mapping because the two answer
-# different questions and there is no reason they must stay equal.
-#
-# VLA's 1.0 s is the benchmark's own sample window (benchmarks/read_benchmark.py)
-# and the source of every published number. WORLD_MODEL's 6.0 s is the sequence
-# length that preset already asserts; no 6 s window read has been measured, so
-# treat that one as the preset's claim rather than as evidence.
+# Chunk sizing uses the expected read duration independently of the
+# encoder's keyframe interval. The layout benchmark measures 1 s windows.
 READ_WINDOW_SECONDS: dict[GopPreset, float] = {
     GopPreset.VLA: 1.0,
     GopPreset.WORLD_MODEL: 6.0,
 }
 
-# Bounds on a derived chunk target. Both endpoints are chunk sizes with
-# published measurements in docs/BENCHMARKS.md, so interpolating between them
-# is supported and extrapolating past them is not.
-#
-# The floor being DEFAULT_CHUNK_SIZE_BYTES is load-bearing: every group whose
-# byte rate falls below the floor keeps today's exact layout, which covers all
-# state groups, every synthetic fixture, and single-camera episodes.
+# Clamp uncompressed chunk targets to the range measured in docs/BENCHMARKS.md.
 MINIMUM_DERIVED_CHUNK_SIZE_BYTES = DEFAULT_CHUNK_SIZE_BYTES
 MAXIMUM_DERIVED_CHUNK_SIZE_BYTES = 8_000_000
 
@@ -202,10 +186,6 @@ def derived_chunk_size_bytes(group_bytes_per_second: float, read_window_seconds:
     is ``R*W*(2 + x + 1/x)``, which is minimized exactly at ``x = 1``. So the
     balance point is ``C = R*W``: two fetches per group per window, for twice
     the bytes the window actually needs.
-
-    That model reproduces both measured rows in docs/BENCHMARKS.md from one
-    fit (7.8 predicted vs 9.2 measured at 800 KB, 2.7 vs 2.7 at 8 MB), which
-    is licence to interpolate between them and no further -- hence the clamp.
 
     The target is in UNCOMPRESSED bytes, because that is what the writer
     accumulates before it compresses. The quantity a reader ultimately pays is

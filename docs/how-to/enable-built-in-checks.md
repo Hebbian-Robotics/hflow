@@ -19,10 +19,11 @@ app = hflow.App("my-pipeline")  # already measuring, before any @app.check
 
 That set is `hflow.checks.DEFAULT_CHECKS`: `episode_duration`,
 `timestamp_regularity`, `camera_frame_stats`, `keyframe_interval`,
-`content_digest`, and `media_digest`. Each is zero-configuration, meaningful
-on any corpus (a recording with no cameras simply gets fewer keys), and cheap
-enough not to think about -- `camera_frame_stats` is one ffmpeg decode per
-camera and blackout, freeze, exposure and the frame count all come out of it.
+`content_digest`, and `media_digest`. Recordings without cameras get fewer
+measurement keys. For camera checks that use [`Episode.video()`](../PORTING.md#dialect-2-an-mp4-path),
+including `camera_frame_stats`, use protobuf `foxglove.CompressedVideo`
+streams with at least two frames and a positive median frame interval.
+
 HFlow owns explicit versions for these automatic registrations. Once you
 register or wrap a check yourself, the version in your pipeline is the one
 that controls compatibility.
@@ -111,19 +112,13 @@ copies would record the same measurement keys and the catalog would keep only
 one of them. A default is the exception: registering or wrapping one of those
 supersedes it, as above.
 
-One cost worth knowing before you wrap `camera_frame_stats` specifically.
-Supersession of a default happens before the default runs when the pipeline's
-wrapper is registered in the same run: HFlow knows the keys each default would
-emit, and any default whose predicted key set overlaps the wrapper's emitted
-keys is recorded as `superseded` without ever calling ffmpeg. The wrapper
-alone decodes the video, the default does no work, and the catalog records
-both rows -- the wrapper's measurements and the `superseded` notice on the
-default, naming the keys the wrapper covered. Every other built-in is cheap
-enough that this never mattered; the doc only called `camera_frame_stats` out
-because it is the one whose cost is ffmpeg.
+HFlow compares your step's measurements with the keys each automatic
+check would emit. If any keys overlap, it marks that default as
+`superseded`. For example, a wrapper around `camera_frame_stats` can
+supply custom thresholds without a second decode by the default.
 
-If you prefer to drop the default and own the measurement yourself, that works
-the same as before:
+To run only your wrapper for that measurement, you can also remove the
+default explicitly.
 
 ```python
 app = hflow.App(
@@ -132,9 +127,8 @@ app = hflow.App(
 )
 ```
 
-`functools.partial` costs the same, and so does registering it bare under its
-own name -- that is a replacement, not a wrapper, so the default does not
-exist to be superseded in the first place.
+Registering a built-in under its own name replaces the default. This also
+works with `functools.partial`.
 
 [`examples/stress/synthetic.py`](../../examples/stress/synthetic.py) registers
 several this way over a generated corpus, if you want a running reference.
@@ -150,18 +144,42 @@ query later rather than pass/fail decisions baked into your corpus.
 | `camera_frame_stats` | Blackout, freeze, exposure, and stored frame count versus the rate the stream claims -- all from one decode pass. Black runs and freezes also land as `black:<topic>` and `freeze:<topic>` intervals. |
 | `joint_discontinuity` | Does any joint move faster than a limit you set? |
 | `idle_fraction` | How much of the episode had nothing moving? |
-| `camera_signal_quality` | Coding range, range-gated exposure, impulse noise, and stillness. Shares the same one ffmpeg decode pass per camera per episode as `camera_frame_stats` -- the instrument's raw output is cached in the workdir, so registering both checks against one episode pays a single decode, not two. |
+| `camera_signal_quality` | Coding range, range-gated exposure, impulse noise and stillness. |
 | `camera_stability` | How much footage is shaky rather than deliberately moving. Needs the `motion` extra. |
 | `action_integrity` | Are the recorded values sound? NaN and infinity are counted separately from stalls, which require repeated finite samples. Also checks for dimensions that never move. |
 | `trajectory_metrics` | How far and fast did it move, how much stood still, was it still settling when recording stopped? |
 | `trajectory_segments` | When inside the episode did it hold still, change direction sharply, or hit peak speed? |
-| `keyframe_interval` | How seekable is the footage, and can it be cut without re-encoding? |
+| `keyframe_interval` | How far apart are [delimited H.264 keyframes](../PORTING.md#checks-on-encoded-messages) on the recording clock? |
 | `camera_fps_conformance` | Did the camera run at the rate the corpus says it should? |
 | `required_topics` | Did the recording declare every topic the rig should produce, and how many messages did each carry? |
 | `action_rate` | What message rate did each action topic run at? |
 | `episode_duration` | How long is it, for corpus-relative length cuts. |
 | `content_digest` | Did this same recording arrive twice? |
 | `media_digest` | Did this same *footage* arrive twice, even re-stamped or with different telemetry? |
+
+`episode_duration` uses the recorded times of topics with positive summary
+counts by default. Pass `topics=` to select topics explicitly, including
+topics without summary counts. Explicit selections honor edits to loaded
+channel timestamps.
+
+When you run just the automatic checks, `camera_frame_stats` measures
+blackout, freeze and exposure on every frame and skips the extra work for
+signal quality. When you run the full defaults and contact sheets in one
+`App.process` call, FFmpeg can extract contact sheet samples in the same
+decode. Separate META and MEDIA runs extract those samples during MEDIA.
+
+Direct calls and pipelines with custom checks or enrichments compute the
+full set of measurements. With matching settings, `camera_frame_stats` and
+`camera_signal_quality` share one FFmpeg decode per camera. HFlow stores
+[cached measurements](../VIDEO_PRIMITIVES.md#automatic-camera-checks)
+beside the MP4 in the episode workdir. Adding signal quality after a run
+that saved only the automatic summary requires a full decode.
+
+On hosts with at least eight visible logical CPUs, one episode per Python
+process can measure two camera MP4s concurrently. Other episodes measure
+one camera at a time. HFlow prepares the MP4s sequentially and keeps the
+selected topic order when collecting results. The second FFmpeg process
+can increase CPU and memory use during that step.
 
 For `camera_frame_stats`, an empty camera topic reports only
 `{topic}/message_count=0`; no video statistics or instrument provenance are

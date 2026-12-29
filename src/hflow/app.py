@@ -30,6 +30,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NewType, TypeVar, assert_never
 
@@ -595,6 +596,11 @@ class _PreparedProcessConfiguration:
     registered_step_selection: RegisteredStepSelection
 
 
+def _canonical_file_state(path: Path) -> tuple[int, int, int, int, int]:
+    status = path.stat()
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
 @dataclass(frozen=True)
 class _PreparedCanonicalEpisode:
     """Prepared canonical episode artifact, stamps, and reuse outcome."""
@@ -606,8 +612,17 @@ class _PreparedCanonicalEpisode:
     canonical_uri: str
     stamps: EpisodeStamps
     episode_id: str
+    file_state: tuple[int, int, int, int, int]
     scratch_dir: Path
     sync_reused: bool
+
+    def unchanged_episode_id(self) -> str | None:
+        """Reuse the scratch ID only while the same file remains unchanged."""
+        # POSIX ctime catches in-place rewrites that restore mtime. On Windows
+        # it can be the creation time, so keep hashing at append there.
+        if os.name == "posix" and _canonical_file_state(self.canonical_path) == self.file_state:
+            return self.episode_id
+        return None
 
 
 def _unsatisfiable_check_parameters(
@@ -1041,16 +1056,8 @@ class App:
         self.enrichments: list[RegisteredEnrichment] = []
         self.derived: list[DerivedChannel] = []
         self.transform_override: TransformFunction | None = None
-        # Front-door integrity verdicts for canonical files, keyed by path and
-        # held with a size+mtime witness of the bytes the verdict describes.
-        # Lives on the App because the App is the run context: the same
-        # episode is opened again by later stage runs and retries in this
-        # process. The witness matters as much as the cache: decay can happen
-        # between two opens in one process, and a verdict must never outlive
-        # the file state it was read from.
-        self._canonical_integrity_cache: dict[
-            str, tuple[tuple[int, int], tuple[bool, str | None]]
-        ] = {}
+        # Keep just the most recent verified content ID for each canonical path.
+        self._canonical_integrity_cache: dict[Path, tuple[str, tuple[bool, str | None]]] = {}
         # Which registrations came from ``default_checks`` rather than from
         # the pipeline: registering one of these yourself replaces it (that
         # is how a default gets a gate or a bound parameter), while two USER
@@ -1108,26 +1115,17 @@ class App:
             }
             run.result.tags.extend(f"superseded:{key}" for key in superseded_keys)
 
-    def _canonical_integrity_verdict(self, canonical_path: Path) -> "tuple[bool, str | None]":
-        """The check lane's front-door verdict for one canonical file.
-
-        At most one full CRC read per file state per run: the same episode is
-        re-opened by later stage runs and retried stage batches in this
-        process (a metadata backfill after a full run, a replayed META lane),
-        and re-validating unchanged bytes would pay the pass again for the
-        same answer. The cached verdict is keyed to the file's size and
-        mtime, so bytes that changed under the cache are re-validated rather
-        than trusted -- a verdict describes a file state, not a path. Sync
-        rewriting the file drops the cached entry outright.
-        """
-        cache_key = str(canonical_path)
-        file_state = canonical_path.stat()
-        witness = (file_state.st_size, file_state.st_mtime_ns)
-        cached = self._canonical_integrity_cache.get(cache_key)
-        if cached is not None and cached[0] == witness:
+    def _canonical_integrity_verdict(
+        self, canonical: _PreparedCanonicalEpisode
+    ) -> tuple[bool, str | None]:
+        """Reuse a verdict across retries only for the same canonical bytes."""
+        path = canonical.canonical_path
+        cached = self._canonical_integrity_cache.get(path)
+        if cached is not None and cached[0] == canonical.unchanged_episode_id():
             return cached[1]
-        verdict = verify_canonical_integrity(canonical_path)
-        self._canonical_integrity_cache[cache_key] = (witness, verdict)
+        verdict = verify_canonical_integrity(path)
+        if canonical.unchanged_episode_id() is not None:
+            self._canonical_integrity_cache[path] = canonical.episode_id, verdict
         return verdict
 
     def _reusable_canonical_episode(
@@ -2158,8 +2156,9 @@ class App:
                 shutil.rmtree(scratch_root)
             # So is any cached integrity verdict: it describes bytes that no
             # longer exist.
-            self._canonical_integrity_cache.pop(str(canonical_path), None)
-        else:
+            self._canonical_integrity_cache.pop(canonical_path, None)
+        elif not reused_canonical:
+            # Successful sync reuse already fetched and verified both objects.
             try:
                 canonical_path = run_storage_root.fetch(canonical_file_name)
             except FileNotFoundError as error:
@@ -2188,10 +2187,11 @@ class App:
         # sync rewrite, reuse, or sync-omitted fetch. Keying scratch here means
         # Episode.video()'s output.exists() short-circuit can only hit a remux
         # built from these exact bytes.
+        file_state = _canonical_file_state(canonical_path)
         episode_id = content_episode_id(canonical_path)
         scratch_dir = scratch_root / episode_id
 
-        with Episode(canonical_path, workdir=scratch_dir) as canonical_episode:
+        with Episode._for_canonical(canonical_path, workdir=scratch_dir) as canonical_episode:
             canonical_stamps = stamps_from_provenance(canonical_episode.metadata)
             if stamps is None:
                 # sync did not run this invocation: the canonical file's own
@@ -2251,6 +2251,7 @@ class App:
                     canonical_uri=canonical_uri,
                     stamps=stamps,
                     episode_id=episode_id,
+                    file_state=file_state,
                     scratch_dir=scratch_dir,
                     sync_reused=reused_canonical,
                 ),
@@ -2349,7 +2350,7 @@ class App:
                 # refused with a named reason instead of measured, labeled, or
                 # rendered over (#474). A run with no step work to do pays
                 # nothing.
-                is_intact, refusal_reason = self._canonical_integrity_verdict(canonical_path)
+                is_intact, refusal_reason = self._canonical_integrity_verdict(prepared_canonical)
                 if not is_intact:
                     # Refuse the episode with ONE diagnosis: the named reason
                     # lands on the report and on one catalog row (built with
@@ -2368,7 +2369,20 @@ class App:
             # (first episode, or no overlapping user step) falls through to
             # the regular path and runs as before.
             pipeline_emitted_keys: set[str] = set()
-            from hflow.checks import _DEFAULT_KEY_FACTS
+            from hflow.checks import (
+                _DEFAULT_KEY_FACTS,
+                _automatic_camera_frame_stats,
+                camera_frame_stats,
+            )
+
+            partial_meta_run = Stage.META not in enabled_stages or isinstance(
+                registered_step_selection, SelectedRegisteredSteps
+            )
+            # Custom steps can call camera_signal_quality directly or through
+            # wrappers. Keep their shared, complete instrument available.
+            defaults_only = not enrichments_to_run and all(
+                check.name in self._default_check_names for check in checks_to_run
+            )
 
             for registered in checks_to_run:
                 # Quarantine stops the user's own steps from piling more
@@ -2421,7 +2435,21 @@ class App:
                 outcome: CheckOutcome
                 started = time.perf_counter()
                 try:
-                    returned = yield _PendingCheck(registered.function, canonical_episode)
+                    function = registered.function
+                    if defaults_only and function is camera_frame_stats:
+                        # Partial runs can inherit quarantine from the catalog.
+                        # Only a complete run of noncritical defaults can know
+                        # ahead of time that media will be allowed.
+                        prepare_media = (
+                            media_will_run
+                            and not partial_meta_run
+                            and not any(check.critical for check in checks_to_run)
+                        )
+                        function = partial(
+                            _automatic_camera_frame_stats,
+                            sample_fps=_MEDIA_CONTACT_SHEET_FPS if prepare_media else None,
+                        )
+                    returned = yield _PendingCheck(function, canonical_episode)
                     # Parse the boundary: user code may return anything.
                     if isinstance(returned, CheckResult):
                         outcome = Measured(returned)
@@ -2465,9 +2493,6 @@ class App:
             # it ran completely without critical errors; otherwise combine it
             # with the episode's latest cataloged state. No catalog row means
             # no known quarantine.
-            partial_meta_run = Stage.META not in enabled_stages or isinstance(
-                registered_step_selection, SelectedRegisteredSteps
-            )
             if needs_prior_quarantine_tags(report.checks, partial_meta_run=partial_meta_run):
                 if quarantine_history is not None:
                     carried_tags = quarantine_history.quarantine_tags(episode_id)
@@ -2537,8 +2562,9 @@ class App:
         check_rows = _check_run_rows(report)
         _raise_if_measurement_keys_collide(check_rows)
         if record:
-            report.catalog_entry = Catalog(self.workspace.catalog_root).append_episode(
+            report.catalog_entry = Catalog(self.workspace.catalog_root)._append_episode(
                 canonical_path=canonical_path,
+                known_episode_id=prepared_canonical.unchanged_episode_id(),
                 uri=canonical_uri,
                 stamps=stamps,
                 episode_metadata=episode_metadata,

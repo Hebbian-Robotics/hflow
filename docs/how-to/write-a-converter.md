@@ -4,20 +4,31 @@ A converter only needs to produce a source MCAP that the built-in transform can 
 
 ## Required input contract
 
-The source must be a valid MCAP file with a summary section. HFlow opens it with the stock Python `mcap` reader and reads channels from the summary; an unindexed or truncated file is rejected. Finishing the file with a conforming MCAP writer normally supplies the required summary. See [`PythonMcapEpisodeReader`](../../src/hflow/reader.py).
+Supply a valid MCAP with a summary listing its channels. The transform
+uses [strict reads](../ARCHITECTURE.md#language-choice) with CRC validation.
+It can scan messages sequentially when the summary lacks chunk indexes.
+Each metadata record name must be unique within a source.
 
-Non-camera channels have no HFlow-specific payload contract. Their topic, schema when present, message encoding, payload bytes, log time, and publish time pass through unchanged. A schema-less channel is allowed. Each topic must name exactly one channel: MCAP allows several channels to share a topic, and the transform refuses that file because topic-keyed reads cannot represent it. See [`write_canonical_episode`](../../src/hflow/transform.py).
+Non-camera channels have no HFlow-specific payload contract. The transform preserves payloads, schema and message encoding. By default it also preserves topics and MCAP times. A schema-less channel is allowed. Each topic must name exactly one channel: MCAP allows several channels to share a topic, and the transform refuses that file because topic-keyed reads cannot represent it. See [`write_canonical_episode`](../../src/hflow/transform.py).
 
 Camera handling is selected by exact schema name. A custom schema name that happens to contain images is treated as an ordinary pass-through channel, so it will not appear in `Episode.cameras` and camera checks will not inspect it. The accepted camera inputs are:
 
-- `sensor_msgs/msg/CompressedImage` or `foxglove.CompressedImage`: the message encoding and schema must be decodable by the installed ROS 2 or protobuf MCAP decoder. Every message on one channel must use the same image format, and that format string must contain `jpeg`, `jpg`, or `png`. The payloads must contain valid images of that format. For a channel with at least two messages, the median difference between consecutive log times must be positive so HFlow can infer a frame rate. HFlow accepts a one-message channel using a 1 fps fallback and keeps an empty camera channel as a `foxglove.CompressedVideo` channel with no messages, so the declared topic stays present. See [`_decode_compressed_images`](../../src/hflow/transform.py), [`_input_codec_for_image_format`](../../src/hflow/transform.py), and [`estimate_fps_from_log_times`](../../src/hflow/video.py).
-- `foxglove.CompressedVideo` or `foxglove_msgs/msg/CompressedVideo`: the message encoding and schema must be decodable. Each message must declare `format="h264"` and contain one Annex B access unit. Every keyframe must include SPS and PPS, and the first message on a channel must be a keyframe. HFlow inserts a missing access-unit delimiter without re-encoding when the message can also be serialized by its protobuf or ROS 2 CDR encoder; it rejects other stream repairs. HFlow rejects pass-through streams containing B-frames. Re-encode upstream with `bframes=0` before passing the video through. See [`_resolve_decoder`, `_resolve_encoder`, and `_validate_passthrough_video_payload`](../../src/hflow/transform.py).
+- `sensor_msgs/msg/CompressedImage` or `foxglove.CompressedImage`: the message encoding and schema must be decodable by the installed ROS 2 or protobuf MCAP decoder. Every message on one channel must use the same image format, and that format string must contain `jpeg`, `jpg`, or `png`. The payloads must contain valid images of that format. For a channel with at least two messages, the median difference between consecutive log times must be positive so HFlow can infer a frame rate. HFlow accepts a one-message channel using a 1 fps fallback and keeps an empty camera channel as a `foxglove.CompressedVideo` channel with no messages, so the declared topic stays present. See [image transcoding](../../src/hflow/transform.py) and [frame-rate estimation](../../src/hflow/video.py).
+- `foxglove.CompressedVideo` or `foxglove_msgs/msg/CompressedVideo`: the message encoding and schema must be decodable. Each message must declare `format="h264"` and contain one Annex B access unit. Every keyframe must include SPS and PPS, and the first message on a channel must be a keyframe. For protobuf and ROS 2 CDR, the [pass-through codec](../../src/hflow/transform.py) can prepend a missing access-unit delimiter to `data` while preserving the other fields. HFlow rejects B-frames. Re-encode those streams upstream with `bframes=0`.
+
+If your checks use `Episode.video()` or the frame helpers, supply
+compressed images or protobuf `foxglove.CompressedVideo`. See the
+[MP4 guide](../PORTING.md#dialect-2-an-mp4-path) for ROS 2 CDR export.
 
 Raw `sensor_msgs/msg/Image` and `foxglove.RawImage` channels are not supported. Record compressed JPEG or PNG images instead. Any derived topic configured by the pipeline must also be absent from the source because HFlow refuses to create a second channel with that topic; this is normally a pipeline-author concern rather than converter logic. These refusals are in [`write_canonical_episode`](../../src/hflow/transform.py).
 
 Those are the HFlow-specific acceptance rules. Other malformed records or payloads can still be rejected by the MCAP decoder, the selected message decoder, or ffmpeg. HFlow does not require source provenance metadata, canonical chunk layout, globally sorted messages, or canonical identifiers before ingest.
 
-When ingest cannot create an episode, `failure_kind` in the [`ingest_failures` table](../CATALOG.md) now tells you which side of the boundary it was: `source-unsupported` means the transform read the file fine but refused on its contents (the cases named above -- an unsupported image format, mixed image formats on one channel, a passthrough video violation, a raw image channel, more than one channel on one topic, a derived-topic collision), `source-unreadable` means the file was not a readable MCAP at all, and `infrastructure` is everything else the engine did not recognize. Still inspect `error_type` and `message` alongside `failure_kind` for the specific reason -- the kind tells you where to look, not what went wrong. The classification logic is in [`classify_ingest_failure`](../../src/hflow/ingest_ledger.py).
+If ingest cannot create an episode, check `failure_kind`, `error_type`
+and `message` in the [`ingest_failures` table](../CATALOG.md).
+[Failure classification](../../src/hflow/ingest_ledger.py) distinguishes
+missing sources, unreadable recordings, unsupported content and
+infrastructure errors.
 
 ## Select an episode from a recording session
 
@@ -129,9 +140,10 @@ metadata before sharing an episode because it may include private details.
 
 ## What HFlow adds
 
-The transform turns supported compressed-image channels into `foxglove.CompressedVideo` H.264, or validates and minimally repairs already encoded H.264. It globally orders output messages, preserves other channels, source metadata, and attachments, and replaces any source `provenance/v1` record with its own.
-
-HFlow also assigns topics to `cameras`, `bulk`, and `state` chunk groups, derives per-group chunk targets from the episode's byte rates unless configured otherwise, and records both decisions in `provenance/v1`. It adds the canonical schema and pipeline versions, ffmpeg and GOP facts, transform provenance, and the identifiers derived from the canonical bytes. A converter should not pre-group or pre-chunk data to imitate this layout.
+The transform orders the selected messages by log time and output topic,
+assigns chunk groups and writes [provenance](../FORMAT.md#provenancev1-what-produced-this-file).
+It records the resolved topic groups and any automatically derived chunk targets.
+A converter should not pre-group or pre-chunk data to imitate this layout.
 
 The [canonical format conformance rules](../FORMAT.md#conformance) describe this output. `hflow doctor` checks those rules, so a source file can be a valid converter output even when `doctor` reports that it is not canonical yet.
 

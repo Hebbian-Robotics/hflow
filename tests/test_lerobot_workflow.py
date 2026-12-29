@@ -21,11 +21,10 @@ from typing import cast
 import duckdb
 import pytest
 from lerobot_test_helpers import CorpusEpisodeRow, two_camera_v3_info, write_v3_corpus
-from mcap_test_helpers import write_compressed_video_mcap
+from mcap_test_helpers import encode_camera_frames, write_compressed_video_mcap
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import hflow
 from examples.lerobot import workflow
 from hflow.curation import curate
 
@@ -43,96 +42,11 @@ FPS = 15
 FRAMES = 30
 
 
-def _frame_units(stream: bytes) -> list[bytes]:
-    """Split an Annex-B H.264 stream into frame access units.
-
-    Parameter sets and other non-VCL NALs ride with the next VCL frame, so
-    every unit published as one CompressedVideo message contains a coded
-    picture -- the same shape the real converter's per-frame access units
-    have.
-    """
-    nals: list[bytes] = []
-    i = 0
-    while i + 4 <= len(stream):
-        if stream[i : i + 4] == b"\x00\x00\x00\x01":
-            start = i + 4
-            i += 4
-        elif stream[i : i + 3] == b"\x00\x00\x01":
-            start = i + 3
-            i += 3
-        else:
-            i += 1
-            continue
-        j = i
-        while j + 3 <= len(stream) and not (
-            stream[j : j + 4] == b"\x00\x00\x00\x01" or stream[j : j + 3] == b"\x00\x00\x01"
-        ):
-            j += 1
-        body = stream[start:j]
-        if body:
-            nals.append(b"\x00\x00\x00\x01" + body)
-        i = j
-    frames: list[bytes] = []
-    pending: bytes = b""
-    for nal in nals:
-        kind = nal[4] & 0x1F
-        if kind in (1, 2, 3, 4, 5):
-            frames.append(pending + nal)
-            pending = b""
-        else:
-            pending += nal
-    return frames
-
-
 @pytest.fixture(scope="module")
-def clip_units(tmp_path_factory: pytest.TempPathFactory) -> list[bytes]:
-    """Animated H.264 access units (testsrc2 never freezes a frame)."""
-    root = tmp_path_factory.mktemp("clip")
-    ffmpeg = hflow.ffmpeg.ffmpeg_path()
-    encoded = root / "clip.mp4"
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x240:rate=15",
-            "-t",
-            "2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "15",
-            "-bf",
-            "0",
-            str(encoded),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    annexb = root / "clip.h264"
-    subprocess.run(
-        [
-            ffmpeg,
-            "-y",
-            "-i",
-            str(encoded),
-            "-c",
-            "copy",
-            "-bsf:v",
-            "h264_mp4toannexb",
-            "-f",
-            "h264",
-            str(annexb),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    units = _frame_units(annexb.read_bytes())
-    assert len(units) >= FRAMES
+def clip_units() -> list[bytes]:
+    """Two seconds of moving footage with one keyframe per second."""
+    units = encode_camera_frames(f"testsrc2=size=320x240:rate={FPS}:duration=2", gop_frames=FPS)
+    assert len(units) == FRAMES
     return units
 
 

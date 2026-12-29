@@ -32,10 +32,7 @@ data/lerobot_pusht/
 
 Source files retain their repository paths under `_lerobot_cache/<commit>/`.
 The Hub SDK tracks downloaded files in `.cache/huggingface/` within that
-revision directory and reuses them on subsequent imports. Older HFlow caches
-used different data/video filenames; those files may be downloaded again on
-the first import after upgrading. Existing landing episodes remain reusable.
-HFlow leaves the older source files in place.
+revision directory and reuses them on subsequent imports.
 
 Dataset v3 packs many episodes into each data and video file, so importing one
 episode still downloads every file that holds part of it, other episodes

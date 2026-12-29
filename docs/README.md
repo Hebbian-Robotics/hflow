@@ -22,10 +22,10 @@ and tradeoffs.
 - **Evaluate real egocentric video:** follow the recommended
   [first-episode tutorial](./tutorials/evaluate-an-egocentric-episode.md) to run
   local deterministic checks and hosted model checks together.
-- **Run entirely offline:** follow the
+- **Run on a synthetic episode:** follow the
   [five-minute quickstart](../examples/README.md#five-minute-quickstart).
-- **Understand the project first:** read the [architecture](./ARCHITECTURE.md),
-  especially [what is implemented](./ARCHITECTURE.md#implementation-status).
+- **Understand the project first:** read the [architecture](./ARCHITECTURE.md)
+  and [data lifecycle](./ARCHITECTURE.md#the-data-lifecycle).
 - **Bring existing processing code:** use the [porting guide](./PORTING.md).
 - **Schedule a working pipeline:** continue with the [runtime guide](./RUNTIME.md).
 - **Find code you can run:** browse the [examples catalog](../examples/README.md).
@@ -98,7 +98,7 @@ contracts.
 
 These pages explain why the system has its current boundaries.
 
-- [Architecture and implementation status](./ARCHITECTURE.md)
+- [Architecture](./ARCHITECTURE.md)
 - [Hosting HFlow: the data-plane contract for operating workspaces for others](./HOSTING.md)
 - [Benchmark methodology and scale limits](./BENCHMARKS.md)
 - [Why steps use ordinary Python and small adapters](./PORTING.md#the-pattern)

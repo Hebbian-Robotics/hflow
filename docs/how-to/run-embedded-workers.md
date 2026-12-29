@@ -53,6 +53,10 @@ can be reused. Runs that omit the metadata stage can still read existing catalog
 quarantine state. A fresh task-local root avoids carrying either state between
 tasks.
 
+Budget [canonicalization scratch space](../ARCHITECTURE.md#transform)
+for each concurrent output. HFlow stages large payloads on the filesystem
+that holds the output, including when that filesystem is a local mirror.
+
 The caller owns the workspace lifetime. `TemporaryDirectory` handles normal
 returns and Python exceptions, not host loss or a forced process kill; arrange
 ephemeral-disk cleanup in the deployment. Bucket inputs can also create local

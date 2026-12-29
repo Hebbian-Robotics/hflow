@@ -1,12 +1,13 @@
 # Publish browser-playable camera video
 
-Canonical episodes hold H.264 in-band as `foxglove.CompressedVideo`
-messages. Foxglove and Rerun play that directly ([inspect episodes in
-Foxglove](./inspect-episodes-in-foxglove.md)); a browser `<video>` element,
-a notebook, or a plain HTML page cannot. The `camera_video` enrichment
-remuxes each camera stream losslessly into an MP4 artifact and records the
-labels a player needs to place the footage on the episode's time axis next to
-the catalog's intervals.
+The `camera_video` enrichment remuxes in-band H.264 into MP4 artifacts
+that a browser can play. It records timing labels so you can place the
+footage alongside check intervals on the episode timeline.
+
+Use this enrichment for protobuf `foxglove.CompressedVideo` cameras.
+For ROS 2 `foxglove_msgs/msg/CompressedVideo` in CDR or to preserve
+irregular frame timing, use the [MCAP camera exporter](../VIDEO_PRIMITIVES.md#mcap-camera-export).
+You can also [inspect the MCAP in Foxglove](./inspect-episodes-in-foxglove.md).
 
 It is opt-in because it roughly doubles per-camera storage: the MP4 carries
 the same access units the canonical file already stores.
@@ -33,13 +34,13 @@ Per camera topic, on the `camera_video` step:
 |---|---|---|
 | artifact | `artifact/video:<topic>` | URI of the published MP4 |
 | label | `<topic>/video_start_s` | seconds from the episode's first message (`episodes.start_ns`) to the first video frame |
-| label | `<topic>/video_fps` | the constant frame rate the MP4 was muxed at (the stream's median frame interval) |
-| label | `<topic>/video_frame_count` | access units muxed |
+| label | `<topic>/video_fps` | constant MP4 frame rate in frames per second, calculated as `1e9 / median(Δ log_time_ns)` |
+| label | `<topic>/video_frame_count` | number of camera messages |
 
-The MP4 plays at a constant rate, so video time `t` maps to log time
-`start_ns + (video_start_s + t) * 1e9`. A stream with irregular stamps drifts
-from log time by its jitter, which the `timestamp_regularity` check measures;
-callers needing exact per-frame times read the message timestamps.
+For video time `t` in seconds, estimate the MCAP log time with
+`start_ns + (video_start_s + t) * 1e9`. This estimate can drift when frame
+intervals vary. Use [`ep.timestamps(topic)`](../PORTING.md#dialect-1-numpy-arrays)
+for exact per-frame log times.
 
 `video_start_s` is absent when the episode file records no statistics, in
 which case `Episode.time_bounds` is `None` and the catalog row carries NULL
@@ -55,21 +56,21 @@ so it produces no MP4 or `video_fps`.
 
 ## 3. Play it next to the evidence
 
-`hflow serve` serves every cataloged artifact by name, so the MP4 streams
-from
+With a local data root, [`hflow serve`](../SERVE.md) exposes the MP4
+through the media endpoint.
 
 ```text
 GET /api/v1/episodes/{episode_id}/media/video:<topic>
 ```
 
-and the same episode's `GET /api/v1/episodes/{episode_id}/timeline` returns
+For an episode with time bounds, `GET /api/v1/episodes/{episode_id}/timeline` returns
 the recorded axis (`axis_source: "recorded"`) with each interval's
 `start_s`/`end_s` relative to it. A seek bar drawn over that axis, with the
 video offset by `video_start_s`, shows check intervals such as `freeze:<topic>`
 or `gap:<topic>` as bands over the footage they describe.
 
-Without the server, the artifact URI is a plain file path or bucket URL in
-the `measurements` table:
+For a bucket data root or to access the artifact directly, query the
+catalog for its file path or bucket URL.
 
 ```sql
 SELECT key, value_text FROM measurements_latest

@@ -553,32 +553,16 @@ while runs execute.
 
 ## Runtime overhead
 
-In the spirit of [the benchmark report](./BENCHMARKS.md): the runtime has a
-latency floor. Know where it is before you attribute slowness to your own code.
+Airflow scheduling and interpreter startup add seconds per task.
+Each enabled stage runs a sub-DAG with a planner, one or more mapped
+`process_batch` tasks and a gate. The master DAG triggers these stages
+in sequence. Each task starts a Python interpreter in the pipeline
+environment.
 
-Airflow schedules tasks in *seconds*, not milliseconds. Every sub-DAG task
-also boots a fresh interpreter in your venv (the external-python isolation is
-paid per task), each enabled stage is its own sub-DAG run of at minimum three
-tasks (`plan`, one mapped `process_batch`, the gate) behind a master trigger
-task, and batch starts add deliberate stagger delays (a full-profile run is
-four sub-DAG runs in sequence; `--profile` trims it, `--online` removes the
-stagger but not the per-task floor).
-Ingesting one two-second episode therefore takes orders of magnitude longer
-under the DAG than the sub-second transform inside it: pure orchestration
-overhead. This is the design trade: the architecture keeps steps coarse (one
-task processes a *batch* and runs for seconds to minutes, hot loops live
-inside a task, never across tasks) so the per-task floor is amortized over
-real work.
-
-Two consequences to act on:
-
-- **Never iterate on a check through the DAG.** That is what `app.test()` is
-  for: the identical pipeline, in-process, seconds per cycle, no floor. The
-  runtime exists for throughput over batches, retries, and observability,
-  not for the edit-run loop.
-- **Feed the DAG batches, not single files.** The floor is per *task*, so ten
-  episodes in one `ingest` cost roughly the same overhead as one episode.
-  The planner exists to spread real work evenly, not to make tiny runs fast.
+Use `app.test()` for local iteration. For scheduled processing, submit
+several episodes in one `ingest` call to share scheduling costs across
+a batch. Select a `--profile` to limit the stages. Use `--online` to
+remove the stagger between batch starts.
 
 ## See also
 

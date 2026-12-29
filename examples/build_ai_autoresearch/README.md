@@ -97,8 +97,7 @@ The output directory must be new. It contains:
 - `preparation.json`: source digests, origin verification scope, selection
   limits, counts, deduplication policy, code/runtime identities, output hashes,
   and deduplication/split receipt hashes. Preparation schema 2 includes the
-  preserved source manifest and HFlow deduplication evidence; schema 1 outputs
-  remain historical and need a new preparation run for this workflow.
+  preserved source manifest and HFlow deduplication evidence.
 
 Receipts are written last. Ordinary failures remove the new output directory;
 termination can leave incomplete output. Consumers must verify the preparation
@@ -271,9 +270,8 @@ viewing confirmation. A failed or disappointing result is a result.
 
 Changed evaluator code, lockfiles, images, selected source snapshots, and
 checkpoints are rejected. Interrupted directories without final receipts are
-incomplete. Protocol schema 2 uses time-bounded editable code; old JSON-recipe/
-fixed-step experiments must be kept as historical evidence and cannot resume
-under this runner. Initialize a new experiment instead of rewriting receipts.
+incomplete. Protocol schema 2 uses time-bounded editable code. Initialize a
+new experiment if the existing receipts use an incompatible schema.
 
 ## Use the result with HFlow
 
@@ -303,32 +301,7 @@ prompt, message order, processor, and response-format settings.
 Teacher agreement and exact-frame separation do not establish
 production readiness or recording-independent generalization.
 
-## CPU pilot evidence
-
-The earlier fixed-step prototype established development headroom: 192 training
-frames, 48 balanced development frames, 256 steps, learning rate 0.0002, rank 8,
-and class-balanced sampling improved macro-F1 from 0.1667 to 0.4889. Training
-took approximately 268 seconds on a four-thread CPU. One-hand class F1 remained
-zero. This is historical development evidence for the public task/model, not
-confirmation or a comparison of the new time-budgeted training strategies.
-
-The editable-code runner is checked separately with short public-data CPU
-trials and two distinct source snapshots under the same 15-second allowance
-(10 and 8 updates), plus baseline/selection/one-time-confirmation/export. Both
-short trials stayed at macro-F1 0.1667. A typed training module also loaded
-successfully; a deliberate base-weight mutation was rejected and consumed an
-attempt. Real-process tests cover completion and over-budget termination.
-These establish execution and budget/source contracts; short smoke checks do not establish quality. All frames,
-predictions, source snapshots, and weights remain under ignored `data/`.
-
-A preparation-schema-2 integration check selected 200 rows from each pinned
-public source: 1,200 occurrences became 791 unique frames, with no conflicting
-hand labels. HFlow preserved all 1,200 member records before splitting. A CPU
-baseline/trial/selection/confirmation/export cycle completed on those outputs;
-a one-update trial took 2.19 seconds and tied the baseline at macro-F1 0.1667.
-The baseline was retained. This checks integration, not model quality.
-
-Validation:
+## Validation
 
 ```bash
 uv run --locked --project examples/build_ai_autoresearch \

@@ -1003,7 +1003,7 @@ def _black_frame_spans_ns(episode: Episode, camera_topic: str) -> tuple[tuple[in
     The same instrument and defaults as ``camera_frame_stats``, so a frame this
     skips is one that check records inside a ``black:<camera>`` interval.
     """
-    stamps_ns = episode.channel(camera_topic).timestamps
+    stamps_ns = episode.timestamps(camera_topic)
     if stamps_ns.size == 0:
         return ()
     stream_start_ns = int(stamps_ns[0])

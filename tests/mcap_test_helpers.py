@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,9 @@ from foxglove_schemas_protobuf.CompressedVideo_pb2 import CompressedVideo
 from mcap.writer import Writer as StockWriter
 from mcap_protobuf.schema import build_file_descriptor_set
 from mcap_ros2.writer import Writer as Ros2Writer
+
+from hflow.ffmpeg import ffmpeg_path
+from hflow.video import canonical_x264_parameters, split_annex_b_stream
 
 ANNEX_B_START_CODE = b"\x00\x00\x00\x01"
 # These fixtures exercise Annex B inspection without decoding video. Each
@@ -42,6 +46,32 @@ ROS2_COMPRESSED_VIDEO_SCHEMA = "\n".join(
 )
 
 NANOSECONDS_PER_SECOND = 1_000_000_000
+
+
+def encode_camera_frames(video_source: str, *, gop_frames: int = 30) -> list[bytes]:
+    """Produce one complete Annex B access unit per frame of a lavfi source."""
+    encoded = subprocess.run(
+        [
+            str(ffmpeg_path()),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            video_source,
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            canonical_x264_parameters(gop_frames),
+            "-f",
+            "h264",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return [unit.data for unit in split_annex_b_stream(encoded.stdout)]
 
 
 def write_compressed_video_mcap(

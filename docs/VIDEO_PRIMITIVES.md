@@ -7,11 +7,22 @@ unless the caller configures an installed toolchain.
 
 ## MCAP camera export
 
-`hflow.mcap_video.export_mcap_camera(source, output, camera_topic=None, limits=...)`
-requires the optional `hflow[video]` dependency. It streams one camera from an MCAP
-into MP4, returning `PreparedMcapVideo` with the output path, selected topic,
-original first log timestamp, and duration in milliseconds. Multiple cameras
-require an exact topic. Existing destinations are never overwritten.
+Install `hflow[video]` to export one camera to MP4. Supply an exact topic
+for recordings with multiple cameras. The destination must be a new path.
+
+```python
+from pathlib import Path
+
+from hflow.mcap_video import export_mcap_camera
+
+video = export_mcap_camera(Path("session.mcap"), Path("front.mp4"), camera_topic="/front")
+print(video.video_path, video.camera_topic, video.start_timestamp_ns, video.duration_millis)
+```
+
+This API accepts both protobuf `foxglove.CompressedVideo` and ROS 2
+`foxglove_msgs/msg/CompressedVideo` in CDR. The latter retains its encoding
+through ingest. The [episode video helpers](./PORTING.md#dialect-2-an-mp4-path)
+require the protobuf schema.
 
 Frame times are MCAP log times relative to the first selected frame, rounded to
 microseconds. Each frame lasts until the next; the final frame repeats the prior
@@ -23,7 +34,7 @@ encoded as lossless RGB H.264. Raw recordings remain unchanged.
 
 This is synchronous native decoding. A caller needing a hard execution deadline
 must isolate it in a process and reap that process before deleting temporary media.
-The existing canonical `camera_video` enrichment keeps its constant-rate contract.
+The `camera_video` enrichment produces constant-rate video.
 
 ## Direct model-video preparation
 
@@ -32,8 +43,7 @@ transform_config=...)` uses `VideoImportConfig` and `TransformConfig` to produce
 canonical model-input pixels without first writing an MCAP. It shares the video
 importer's direct source-to-H.264 encoding: fixed-rate sampling, aspect-preserving
 resize and letterboxing, then libx264, with no JPEG intermediate. Output is an
-atomically published caller-owned MP4. Removing the former lossy JPEG step
-intentionally changes pixels compared with older imports.
+atomically published caller-owned MP4.
 
 `import_video_episode` and `prepare_video_episode` also accept `transform_config`.
 Use the same `TransformConfig` for import, canonical SYNC, and direct preparation
@@ -43,9 +53,9 @@ the preset. Canonical SYNC validates and copies the encoded access units without
 a second lossy encode. If requested CRF or effective GOP seconds differ from the
 import metadata (or those settings are missing), SYNC raises `SourceNotConforming`
 with instructions to re-import the original video with the requested settings.
-Changing only grouping/compression settings does not require re-import. Ordinary
-recorded H.264 without the first-party import record retains its existing
-pass-through behavior; legacy JPEG landing episodes still transcode at SYNC.
+Changing only grouping/compression settings does not require re-import. HFlow passes through
+recorded H.264 without a first-party import record. It transcodes JPEG
+and PNG images during SYNC.
 
 For example, pass `TransformConfig(crf=18, gop_seconds=2.0)` as `transform_config`
 to either import function and to `prepare_model_video`, and as `config` to
@@ -71,21 +81,70 @@ dimension limits, timeouts, bounded diagnostics, and temporary-file cleanup rema
 Expected media failures return `UnreadableVideo` or `UnsupportedVideo`; operational
 failures raise. The exception-style `import_video_episode` raises `ValueError` for
 unsupported excerpts, including the encoded-byte limit. Existing destinations raise
-`FileExistsError`. New import identities reflect the new encoded bytes and importer
-metadata; canonical encoding defaults and generic H.264 pass-through are unchanged.
+`FileExistsError`.
 
 ## Frame statistics
 
 `hflow.video_statistics.measure_video_frame_statistics(video, settings=...,
 toolchain=None, instrument_output_cache_path=None)` exposes file-level statistics,
-settings, provenance, and errors as a public API. No persistent cache is created
-unless explicitly requested.
+settings, provenance, and errors as a public API. It creates a persistent
+cache only when you pass a path.
 
-`FrameStatisticsSettings.luma_range` accepts `LumaRangePolicy.PRESERVE` (the existing
-instrument behavior) or `FULL` (convert the declared input range to full-range luma
-inside the measurement filter graph). The graph and settings are recorded in
-provenance. Measure unpadded source framing; black model-input borders would affect
-pixel statistics. Full-range measurement needs no intermediate video encode.
+Use a separate, disposable local file for `instrument_output_cache_path`.
+HFlow reuses per-frame output when the measurement definition, FFmpeg
+version, filter graph and local source file match. HFlow checks the file's
+device, inode, size, modification time and status change time without
+hashing the video. It also checks the completed cache size before parsing,
+so a file cut short at a frame boundary triggers a fresh decode. This size
+check cannot detect same-length edits. Changing only the aggregation
+settings reuses that output. A successful decode replaces the cache atomically.
+
+`FrameStatisticsSettings.luma_range` accepts `LumaRangePolicy.PRESERVE`
+or `FULL`. The latter converts the declared input range to full-range luma
+inside the filter graph without an intermediate video encode. Provenance
+records the graph and settings. Measure the unpadded source because black
+borders affect pixel statistics.
+
+FFmpeg can recover a damaged picture by estimating missing pixels. It
+counts as a decoded frame, so a zero decode deficit does not guarantee
+intact footage. Brightness measurements for recovered pictures can vary
+between decodes of the same recording.
+
+### Automatic camera checks
+
+When `App` runs only automatic checks and no custom enrichments,
+`camera_frame_stats` can skip the signal-quality filters. FFmpeg runs
+`blackframe` and `freezedetect` and streams each 8-bit luma plane through
+`extractplanes=y` and `yuv4mpegpipe`. NumPy sums every pixel. HFlow rounds
+the mean to the six significant digits used by `signalstats` before
+applying exposure thresholds. The temporary file holds frame timestamps
+and events. Raw frames stay in memory one at a time.
+
+HFlow uses the full graph if a matching full cache exists, the build
+cannot extract luma, or the frame numbers or counts disagree. A change
+in resolution can cause this mismatch. Frames above 8,421,504 pixels also
+use the full graph because some FFmpeg builds accumulate luma in a signed
+32-bit integer. Use the pinned build for large frames. FFmpeg 6.1.1 can
+report invalid luma on 8K footage.
+
+When a full `App.process` call runs noncritical automatic checks and
+contact sheets together, FFmpeg also samples JPEGs from the original
+decoded pictures at 0.5 fps. Sampling at 1 fps or slower uses one JPEG
+encoder thread to limit the number of full-resolution pictures in memory.
+HFlow stages each camera's samples privately, filters out missing and
+concealed frames using the same timestamp and
+keyframe checks as `Episode.frames`, then publishes the frame directory
+atomically. A sampling failure lets the check retry independently. The
+media step can extract any missing samples itself.
+
+Separate META and MEDIA invocations, selected-step runs and runs with
+critical checks leave extraction to MEDIA. This preserves the quarantine
+decision before media work begins. A cached summary also leaves any
+missing samples to MEDIA.
+
+The automatic summary has its own cache key. Direct calls, runs with
+custom steps and the file-level API use the full graph, which also
+computes temporal outliers and broadcast-range measurements.
 
 ## Raw blur and shake summaries
 

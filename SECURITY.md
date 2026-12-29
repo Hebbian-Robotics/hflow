@@ -8,8 +8,8 @@ the latest 0.2.x version when applicable.
 | Version | Supported |
 | --- | --- |
 | Latest 0.2.x | Yes |
-| Earlier 0.2.x | No; upgrade to the latest patch release |
-| 0.1.x | Not part of this project; these releases predate the PyPI name transfer |
+| Earlier 0.2.x | No. Upgrade to the latest patch release. |
+| 0.1.x | Outside this project’s support scope |
 
 ## Report a vulnerability privately
 

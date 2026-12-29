@@ -58,9 +58,11 @@ root has to live there.
 
 On supported platforms, HFlow installs a prebuilt `hebbian-mcap` wheel without
 a Rust toolchain. Building that package from source requires Rust 1.98 or newer.
-When changing that dependency, coordinate work in our
-[mcap-tools repository](https://github.com/Hebbian-Robotics/mcap-tools), publish
-its wheels, then update the pinned package version and `uv.lock` here.
+For changes in [MCAP Tools](https://github.com/Hebbian-Robotics/mcap-tools),
+[test the candidate wheel](#testing-an-mcap-tools-wheel) in HFlow while
+the package is still unpublished. After publication, update `uv.lock` and
+raise the minimum version for both the base install and the `video` extra
+if HFlow requires the new release.
 
 To keep import costs low for utility callers, public exports load lazily.
 See the [utility import contract](./docs/EMBEDDED_BOUNDARIES.md#utility-imports)
@@ -109,6 +111,30 @@ Generated episodes, catalogs, and runtime bundles live under `data/`, which is
 gitignored. Never commit robot recordings, generated media, credentials, or
 runtime `.env` files.
 
+## Testing an MCAP Tools wheel
+
+Run from a synced HFlow checkout. Set `mcap_tools` to the MCAP Tools
+checkout you want to test. A fresh directory keeps builds with the same
+version number separate. The subshell leaves the locked environment intact.
+
+```bash
+(
+  set -e
+  mcap_tools=../mcap-tools
+  candidate=$(mktemp -d)
+  (cd "$mcap_tools" && uv run --locked maturin build --release --locked -o "$candidate")
+  uv run --locked python -m zipfile -e "$candidate"/*.whl "$candidate/site"
+  export PYTHONPATH="$candidate/site"
+  uv run --locked python -c 'import hebbian_mcap; print(hebbian_mcap.__file__)'
+  uv run --locked pytest -q -n 4
+)
+```
+
+Check that the import comes from the temporary directory. Run the same
+[reader and pipeline benchmarks](./docs/BENCHMARKS.md) inside the subshell
+and with the locked version on identical recordings. Compare the outputs as well
+as timings. This lets related native changes ship in one release.
+
 ## Tests
 
 Run the default suite after every behavior change:
@@ -135,19 +161,6 @@ uv run --python 3.15 --locked pytest -q
 
 CI uses four pytest workers for the default suite. To match its test execution
 locally, run `uv run pytest -q -n 4`.
-
-After the normal suite on Linux with Python 3.15, CI runs targeted resampling,
-Arrow conversion, and video import tests with the minimum supported NumPy.
-To reproduce that compatibility check after syncing a Python 3.15 environment:
-
-```bash
-uv pip install "numpy==2.3.5"
-uv run --no-sync pytest -q -n 4 \
-  tests/test_resample_derive.py tests/test_episode_to_arrow.py tests/test_video_import.py
-```
-
-`--no-sync` retains the minimum version instead of restoring the lockfile's
-NumPy. Run `uv sync --locked` afterwards to restore the normal environment.
 
 Opt-in integration test suites (network, Docker, object-store, MediaPipe, and
 LeRobot compatibility gates) are skipped by default; see

@@ -165,9 +165,8 @@ container mount paths. For the layout in this guide, use:
 export HFLOW_DATA_ROOT='data/egosuite-evaluation'
 ```
 
-Reports created before `source_uri` was added remain usable when each
-`source_episode` basename refers to exactly one source path. An older report
-that uses one basename for multiple paths is ambiguous and must be regenerated.
+If a report omits `source_uri`, each `source_episode` basename must
+identify exactly one source path. Regenerate reports with ambiguous basenames.
 
 Use this entrypoint when the judgment belongs in an HFlow episode pipeline.
 Use `evaluate.py` below when comparing models over a declared dataset slice;

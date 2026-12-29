@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import IO
 
+import numpy as np
 import pytest
 
 from hflow import video
@@ -180,6 +181,9 @@ def test_process_start_failure_removes_temporary_output(
 def test_streaming_fps_preserves_exact_median(timestamps: list[int], expected_fps: float) -> None:
     assert video.estimate_fps_from_log_times(timestamps, topic="/camera") == expected_fps
     assert (
+        video.estimate_fps_from_log_times(np.asarray(timestamps), topic="/camera") == expected_fps
+    )
+    assert (
         video.estimate_fps_from_streaming_log_times(iter(timestamps), topic="/camera")
         == expected_fps
     )
@@ -198,5 +202,7 @@ def test_streaming_fps_rejects_invalid_timestamps(timestamps: list[int], message
     match = re.escape(f"camera topic '/camera' {message}")
     with pytest.raises(ValueError, match=match):
         video.estimate_fps_from_log_times(timestamps, topic="/camera")
+    with pytest.raises(ValueError, match=match):
+        video.estimate_fps_from_log_times(np.asarray(timestamps, dtype=np.uint64), topic="/camera")
     with pytest.raises(ValueError, match=match):
         video.estimate_fps_from_streaming_log_times(iter(timestamps), topic="/camera")
