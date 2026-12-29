@@ -56,9 +56,10 @@ episodes converted on that run; reused episodes still appear under `episodes`.
 
 An HFlow release that changes the converter version reconverts every selected
 episode on the first import after the upgrade, including valid ones. Later
-imports reuse the new files. Version `lerobot-converter-v10` does this because
-v9 could label an episode with the wrong task when the first frame's
-`task_index` was fractional.
+imports reuse the new files. Version `lerobot-converter-v11` does this because
+v9 and v10 could label an episode with the wrong task when the output path
+contained a `key=value` directory such as `tasks=pour`. v9 could also do so when
+the first frame's `task_index` was fractional.
 
 Run `uv run hflow doctor ./data/lerobot_pusht/landing/*.mcap` to print the
 canonical-format report.
