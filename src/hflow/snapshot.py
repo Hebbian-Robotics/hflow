@@ -334,7 +334,7 @@ def _register_selected_episode_ids(
             connection.execute(
                 "CREATE TEMP TABLE snapshot_selected_episode_ids AS "
                 "SELECT DISTINCT CAST(episode_id AS VARCHAR) AS episode_id "
-                "FROM read_parquet(?)",
+                "FROM read_parquet(?, hive_partitioning=false)",
                 [exact_path_pattern(local_manifest)],
             )
         except duckdb.BinderException as error:
