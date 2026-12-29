@@ -105,6 +105,11 @@ inside the filter graph without an intermediate video encode. Provenance
 records the graph and settings. Measure the unpadded source because black
 borders affect pixel statistics.
 
+FFmpeg can recover a damaged picture by estimating missing pixels. It
+counts as a decoded frame, so a zero decode deficit does not guarantee
+intact footage. Brightness measurements for recovered pictures can vary
+between decodes of the same recording.
+
 ### Automatic camera checks
 
 When `App` runs only automatic checks and no custom enrichments,
