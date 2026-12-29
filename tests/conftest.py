@@ -1,8 +1,7 @@
 """Shared test setup.
 
-Pins the whole suite to the system ffmpeg via the explicit override so tests
-never trigger the pinned-build download (a per-machine, network-bound step).
-Set at import time, before any test imports resolve the (cached) binary path.
+Select ffmpeg from PATH before test imports cache its location. Linux CI puts
+the verified pair there before starting workers so they share one download.
 """
 
 from __future__ import annotations

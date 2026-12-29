@@ -43,8 +43,9 @@ Apple Silicon. Native overlay builds require CPython on Linux, so the packaging
 tests that compile one are skipped on macOS.
 
 Upstream builds and checks use Namespace runners, including pull requests from
-forks opened against HFlow. The main test matrix uses separate uv Cache Volumes
-for each platform and Python version. Each workspace example has its own volume.
+forks opened against HFlow. The main test matrix caches uv dependencies by
+platform and Python version. Linux also caches HFlow's pinned FFmpeg and
+FFprobe on those volumes. Each workspace example has its own volume.
 Only runs on `main` can update these volumes. Running workflows in a standalone
 fork requires its own Namespace setup. The PyPI publishing job uses GitHub-hosted
 Ubuntu.
@@ -151,23 +152,34 @@ uv run --locked --project examples/path_to_example \
 ```
 
 CI runs the suite on Python 3.12 and 3.15 on Linux, and on Python 3.15 on macOS.
-Static analysis runs once, on Linux with Python 3.15. When changing
-compatibility-sensitive code, exercise both Python versions locally:
+Changes limited to `.md` files skip media setup, pytest and the workspace
+example suites. Markdown link checks, static analysis and the generated Doctor
+reference check still run. If CI cannot compare the base commit, it runs all
+checks.
+
+When changing compatibility-sensitive code, exercise both Python versions locally:
 
 ```bash
 uv run --python 3.12 --locked pytest -q
 uv run --python 3.15 --locked pytest -q
 ```
 
-CI uses four pytest workers for the default suite. To match its test execution
-locally, run `uv run pytest -q -n 4`.
+CI uses four pytest workers for the default suite. Linux checks the SHA-256
+digest and version of each pinned executable before adding its directory to
+`PATH`. macOS uses compatible tools on `PATH` or installs them with Homebrew.
+To run with the same tools as Linux CI, unset any `HFLOW_FFMPEG` and
+`HFLOW_FFPROBE` overrides and run on Linux:
+
+```bash
+media_bin="$(uv run --locked python -c 'from hflow.ffmpeg import ffmpeg_path; print(ffmpeg_path().parent)')"
+PATH="$media_bin:$PATH" uv run --locked pytest -q -n 4
+```
 
 Opt-in integration test suites (network, Docker, object-store, MediaPipe, and
 LeRobot compatibility gates) are skipped by default; see
 [Environment variables](./docs/ENVIRONMENT.md#test-only-gates) for the full
 list of test environment gates and how to enable each suite.
 
-Normal CI uses system FFmpeg and does not check the managed Linux download.
 For a cheap availability check of both pinned Linux archives, run:
 
 ```bash
