@@ -8,6 +8,8 @@ import pytest
 
 from hflow._field_guards import (
     require_finite_float,
+    require_float,
+    require_int,
     require_int_in_range,
     require_non_negative_float,
     require_non_negative_int,
@@ -20,6 +22,8 @@ from hflow._field_guards import (
 @pytest.mark.parametrize(
     ("guard", "valid_values", "invalid_values"),
     [
+        (require_int, [-1, 0, 1, 10**100], [1.0]),
+        (require_float, [-1, 0, 1, -0.5, 0.0, 1.5, float("inf")], []),
         (require_positive_int, [1, 10**100], [0, -1, 1.0]),
         (require_non_negative_int, [0, 1, 10**100], [-1, 0.0]),
         (
@@ -37,6 +41,8 @@ from hflow._field_guards import (
         ),
     ],
     ids=[
+        "int",
+        "float",
         "positive-int",
         "non-negative-int",
         "int-range",
@@ -61,9 +67,21 @@ def test_numeric_guard_contract(
         "1",
         1j,
         [],
-        float("nan"),
-        float("inf"),
-        float("-inf"),
+        *([] if guard is require_float else [float("nan"), float("inf"), float("-inf")]),
     ]:
         with pytest.raises(ValueError, match=r"^setting must be "):
             guard(value, "setting")
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        require_finite_float,
+        require_positive_float,
+        require_non_negative_float,
+        require_non_negative_real,
+    ],
+)
+def test_finite_guards_reject_int_overflow_to_float(guard: Callable[[object, str], object]) -> None:
+    with pytest.raises(ValueError, match=r"^setting value is too large$"):
+        guard(10**400, "setting")
