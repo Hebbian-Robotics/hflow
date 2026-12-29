@@ -176,7 +176,23 @@ HFlow's answer is a three-layer model, grounded in published curation research:
 
 **Layer 1: checks output evidence, not verdicts.** A check returns episode measurements, timestamped observations, time intervals, and optional tags; everything lands in the catalog regardless of pass/fail. Rationale: the same stored evidence supports different policies without rerunning media processing, and quality heuristics are known to *invert* on real defects ([Voxel51's audit](https://voxel51.com/blog/robot-data-quality-scoring) found smoothness metrics scoring an early-gripper-release defect *better* than clean demos). A hardcoded verdict bakes the wrong call into the corpus; recorded evidence lets you re-decide with a query.
 
-**Layer 2: gates are optional policy on critical checks.** A check may declare a user-owned `verdict` predicate, or a pipeline may attach a declarative `Gate` at registration (`@app.check(version="1", gate=...)`) that the runner evaluates over the measurements the check returned. HFlow ships *recommended* gates as values (`hflow.checks.RECOMMENDED_CAMERA_INTEGRITY`) so a starting threshold is documented and tunable, but nothing gates until a pipeline passes one in: a corpus is never quarantined by a number its owner did not choose. Gates are evaluated outside the check on purpose -- a threshold applied inside raises on a key that episode never produced, and the runner records that as an infrastructure error, discarding every measurement already computed. A gate composes with a check's own verdict by conjunction, so it can only ever tighten policy; and because rejecting a conjunction needs only one false conjunct while accepting needs every threshold read, a gate that cannot read a threshold *abstains* (recording a `gate-unevaluated:<pattern>` tag) rather than approving what it never inspected. A failed **critical** verdict tags the episode `quarantined:<check>` and skips its downstream steps (no enrichment spend on an episode with a dead camera); a failed non-critical verdict records a tag and the run proceeds (the critical/non-critical gate semantics described above). Quarantine is a tag, never a deletion: the field's strongest teams keep failures ([DROID](https://droid-dataset.github.io/) releases them, [1X trains on them](https://www.1x.tech/discover/redwood-ai), RoboMIND annotates their causes). A check *crashing* is infrastructure, not data: it retries and can fail the run, but is never recorded as a bad episode.
+**Layer 2. Checks can return a verdict or use a gate.** A pipeline can
+attach a `Gate` at registration to apply thresholds to a check's measurements.
+HFlow applies recommended thresholds such as
+`hflow.checks.RECOMMENDED_CAMERA_INTEGRITY` only when the pipeline selects them.
+Evaluating the gate after the check returns preserves the measurements even
+when a threshold refers to a missing key.
+
+A failed threshold rejects the result. If no threshold fails but one cannot
+be evaluated, the gate abstains and records `gate-unevaluated:<pattern>`.
+A gate cannot overturn a check's own rejection.
+
+If a check registered with `critical=True` fails, HFlow keeps the episode,
+tags it `quarantined:<check>` and skips later user checks, enrichments and
+media generation. Automatic checks remain eligible to collect diagnostics.
+A noncritical failure records `failed:<check>` and processing continues.
+An exception counts as an execution error and can fail the run. See
+[check ordering and coverage](./CATALOG.md#coverage-denominators).
 
 **Layer 3: curation is SQL over everything layer 1 recorded.** Measurements are catalog columns; a curation query emits `manifest.parquet`. Every measurement row carries the check's explicit, pipeline-owned version, so an author can bump a changed check, append new-version rows, and let curation pin exactly which versions are comparable. Versions are opaque identifiers, so pins use equality or set membership, never ordered ranges. `hflow stale` (`hflow.stale_episodes`) lists exactly which sources' latest runs predate the current pipeline or format versions, ready to pipe back into `hflow ingest` for selective reprocessing.
 

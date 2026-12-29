@@ -259,9 +259,11 @@ async def camera_health(ep: hflow.Episode) -> hflow.CheckResult:
     return await camera_frame_stats(ep)
 ```
 
-`critical=True` is what makes a failing gate quarantine the episode and skip its
-downstream steps; without it, a failure records a `failed:<check>` tag and the
-run continues. Quarantine is a tag, never a deletion.
+With `critical=True`, a failed gate quarantines the episode. HFlow keeps
+the recording and skips later user checks, enrichments and media generation.
+Automatic checks can still report diagnostics such as duration and content
+digests. Without `critical=True`, a failure adds a `failed:<check>` tag and
+processing continues.
 
 To use your own numbers, build a gate of your own -- same shape:
 
@@ -278,17 +280,16 @@ Patterns are globs over measurement keys, which carry their topic, so one
 threshold covers every camera. By default *every* matching key must hold; pass
 `hflow.Aggregation.ANY_KEY` for "at least one camera is usable" instead.
 
-Three things worth knowing before you gate:
+## Plan the order of your checks
 
-- **Register gating checks last.** A quarantine skips every check after it, and
-  skipped steps do not count toward coverage -- so gating early costs you the
-  evidence that would have explained the rejection.
-- **A gate cannot read a key that is not there.** If a threshold matches no
-  measurement, the gate abstains rather than passing, and records a
-  `gate-unevaluated:<pattern>` tag so the mistake is one query away. A threshold
-  that *does* fail still rejects, even if another could not be read.
-- **Bump the check version when you retune a threshold.** Two policies must
-  never share one version, or curation cannot pin either.
+- **Run essential measurements before the gate.** Checks without resource
+  requirements run first. Within each group, user checks run in registration
+  order. Skipped checks reduce [coverage](../CATALOG.md#coverage-denominators).
+- **Check for missing measurements.** If a threshold cannot be evaluated
+  and no other threshold fails, the gate abstains and records
+  `gate-unevaluated:<pattern>`. Any failed threshold still rejects the result.
+- **Bump the check version when you retune a threshold.** This lets curation
+  select the intended policy.
 
 ## Confirm it ran
 
