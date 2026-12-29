@@ -60,7 +60,9 @@ On supported platforms, HFlow installs a prebuilt `hebbian-mcap` wheel without
 a Rust toolchain. Building that package from source requires Rust 1.98 or newer.
 For changes in [MCAP Tools](https://github.com/Hebbian-Robotics/mcap-tools),
 [test the candidate wheel](#testing-an-mcap-tools-wheel) in HFlow while
-the package is still unpublished. Update the pin and `uv.lock` after publication.
+the package is still unpublished. After publication, update `uv.lock` and
+raise the minimum version for both the base install and the `video` extra
+if HFlow requires the new release.
 
 To keep import costs low for utility callers, public exports load lazily.
 See the [utility import contract](./docs/EMBEDDED_BOUNDARIES.md#utility-imports)
@@ -130,7 +132,7 @@ version number separate. The subshell leaves the locked environment intact.
 
 Check that the import comes from the temporary directory. Run the same
 [reader and pipeline benchmarks](./docs/BENCHMARKS.md) inside the subshell
-and against the pin on identical recordings. Compare the outputs as well
+and with the locked version on identical recordings. Compare the outputs as well
 as timings. This lets related native changes ship in one release.
 
 ## Tests

@@ -24,8 +24,8 @@ dependencies = [
     "duckdb>=2.0.1",
     "httpx2>=2.18.2",
     "huggingface-hub>=2.8.0,<3",
-    "mcap==1.7.0",
-    "hebbian-mcap==0.2.3",
+    "mcap>=1.7.0",
+    "hebbian-mcap>=0.2.3",
     "mcap-protobuf-support>=0.6.0",
     "mcap-ros2-support>=0.7.0",
     "numpy>=2.5.5",
@@ -55,7 +55,7 @@ mediapipe = ["mediapipe>=1.5.0"]
 # dependency is real, and confined to the one check that needs it. Headless
 # because a data pipeline runs where there is no display.
 motion = ["opencv-python-headless>=5.1.0.95"]
-video = ["av>=19.1.0", "hebbian-mcap[video]==0.2.3"]
+video = ["av>=19.1.0", "hebbian-mcap[video]>=0.2.3"]
 native-build = ["Cython>=3.3.2", "setuptools>=84.2.1"]
 openai = ["openai>=3.76.1"]
 
