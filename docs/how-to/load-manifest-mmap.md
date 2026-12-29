@@ -8,9 +8,11 @@ Use this pattern when loading a full copy per rank would exceed node memory
 or cause repeated network reads. For small manifests, load the Parquet file
 directly in your training code.
 
-**Prerequisites:** `pyarrow` (the `arrow` extra: `uv sync --extra arrow`), a
-manifest produced by `hflow curate` / `hflow.curate()`, and a writable
-`LOCAL_DIR` on each node's local disk.
+Start with a manifest produced by `hflow curate` or `hflow.curate()` and a
+writable `LOCAL_DIR` on each node. The example uses the `arrow` extra for
+PyArrow and the `bucket` extra for S3 access. Install both with
+`uv add 'hflow[arrow,bucket]'` and configure AWS credentials with read access
+to the manifest.
 
 ## The three steps that only work as a set
 

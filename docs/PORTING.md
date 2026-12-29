@@ -48,7 +48,15 @@ current one is scored. See
 
 A check returns `hflow.CheckResult`: **measurements** (episode summaries), **observations** (timestamped repeated evidence), **intervals** (labeled time spans), and **tags**. Every field is recorded regardless of pass or fail. Thresholds are not baked into the corpus, because quality heuristics are known to *invert* on real defects (smoothness metrics have scored an early-gripper-release defect *better* than clean demos); stored evidence lets you re-decide with a query, while a stored verdict bakes in the wrong call.
 
-A check *may* also declare a `verdict`, a boolean you compute from your own thresholds. On a check registered with `critical=True`, a `False` verdict **quarantines** the episode: it gets a `quarantined:<check>` tag and its downstream steps are skipped, so an episode with a dead camera never runs expensive enrichment. Quarantine is a tag, never a deletion. On a non-critical check, a `False` verdict records a `failed:<check>` tag and the run proceeds. A check that *crashes* is treated as infrastructure failure, not bad data: it is reported as an error and never recorded as a quality outcome.
+A check can also return a boolean `verdict`. A `False` verdict on a check
+registered with `critical=True` tags the episode `quarantined:<check>`.
+HFlow keeps the episode and skips later user checks, enrichments and media
+generation. Automatic checks can still collect diagnostics. See
+[check ordering and coverage](./CATALOG.md#coverage-denominators).
+
+A noncritical failure adds a `failed:<check>` tag and processing continues.
+If a check raises an exception, HFlow reports an execution error without
+assigning a quality verdict.
 
 ## The pattern
 

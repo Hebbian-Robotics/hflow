@@ -18,6 +18,8 @@ Use the same input, settings and machine when comparing timings.
 | Joint state telemetry | **1.16 CPU ms** for 2,267 ROBOTIS timestamps | Reads the message indexes without loading the payloads |
 
 Run the commands below from the repository root after `uv sync --locked`.
+For comparisons, record the versions installed by the lockfile. They can
+differ from the [measured environment](#dense-ros-2-telemetry).
 The storage, chunk layout and camera scripts accept `--quick`. See
 [indexed MCAP reads](#indexed-mcap-reads) for the public reader commands.
 

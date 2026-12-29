@@ -637,21 +637,20 @@ coverage (episodes each check ran on):
   vlm_labeling: 9/20 (45%)
 ```
 
-A statistic over half a delivery must not look like a statistic over all of
-it: steps skip when an episode quarantines upstream, so partial coverage is
-normal, and it must be visible, not inferred. "Ran" means the step's latest
-`check_runs_latest` status is `passed`, `failed`, or `measured` (a failed verdict
-still ran; `skipped` and `error` did not produce evidence). An error on replay
-withdraws the earlier run's coverage; the episode stays in the denominator.
+Coverage counts episodes whose latest `check_runs_latest` status for that
+step is `passed`, `failed` or `measured`. A failed verdict still counts
+because the check ran. A skipped step or an error on replay leaves the
+episode in the denominator only.
 
-Registration order therefore decides how much evidence a quarantine costs. A
-critical check that quarantines skips every check registered **after** it, and
-those skips are exactly what this block reports as missing coverage -- so
-register gating checks last, after the checks whose measurements you still want
-on a rejected episode. Gating early is how a corpus ends up unable to answer
-why anything was rejected: the evidence that would explain it was never
-gathered, and re-deciding means reprocessing the media rather than writing a
-different query.
+A critical failure skips later user checks, enrichments and media generation.
+Automatic checks can still collect evidence such as duration and content
+digests. HFlow runs checks without resource requirements first, then checks
+with requirements. Within each group, user checks run in registration order
+before automatic checks.
+
+To keep a measurement on rejected episodes, schedule its check before the
+gate. For example, a gate without resource requirements runs before a check
+with `requires={"gpu"}` even if you register the GPU check first.
 
 ## Enrichment labels and artifacts
 
