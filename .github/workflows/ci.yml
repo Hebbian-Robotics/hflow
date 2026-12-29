@@ -32,17 +32,40 @@ jobs:
             python-version: "3.15"
             namespace-runner: nscloud-ubuntu-24.04-amd64-4x16
             cache-tag-prefix: hflow-ci-uv
+            static-checks: true
           - platform: macOS
             python-version: "3.15"
             namespace-runner: nscloud-macos-sequoia-arm64-6x14
             cache-tag-prefix: hflow-ci-macos-arm64-uv
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install FFmpeg on Linux
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR merge commit has the base as a parent. Pushes can span many commits.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}
+      # Keep all required matrix check names on Markdown-only changes.
+      - &changes
+        name: Select affected checks
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          paths=(.)
+          if [[ -n "${EXAMPLE:-}" ]]; then
+            paths=("$EXAMPLE" src/hflow pyproject.toml uv.lock .github/workflows/ci.yml)
+          fi
+          # Treat a rename into Markdown as a deletion of the original source.
+          if [[ -z "$BASE_SHA" ]] ||
+             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null ||
+             ! git diff --quiet --no-renames "$BASE_SHA" HEAD -- "${paths[@]}" ':(exclude)*.md'; then
+            echo "affected=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Locate the Linux media cache
+        if: &linux_media runner.os == 'Linux' && steps.changes.outputs.affected == 'true'
+        run: echo "MEDIA_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/hflow/ffmpeg" >> "$GITHUB_ENV"
       - name: Install FFmpeg on macOS
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.changes.outputs.affected == 'true'
         shell: bash
         run: |
           media_tools_work() {
@@ -63,28 +86,49 @@ jobs:
           media_tools_work
           echo "$ffmpeg_bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: &needs_python matrix.static-checks || steps.changes.outputs.affected == 'true'
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: false
-      - name: Attach the uv cache volume
+      - name: Attach the dependency and media caches
+        if: *needs_python
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           cache: uv
+          path: ${{ env.MEDIA_CACHE }}
       - name: Sync environment
+        if: *needs_python
         run: uv sync --locked
+      - name: Verify and select pinned FFmpeg and FFprobe on Linux
+        if: *linux_media
+        run: |
+          uv run --no-sync python - <<'PY' >> "$GITHUB_PATH"
+          from hflow.ffmpeg import (
+              PINNED_LINUX_X86_64_FFMPEG,
+              PINNED_LINUX_X86_64_FFPROBE,
+              ffmpeg_path,
+              ffprobe_path,
+              verify_media_binary,
+          )
+
+          verify_media_binary(ffmpeg_path(), PINNED_LINUX_X86_64_FFMPEG)
+          verify_media_binary(ffprobe_path(), PINNED_LINUX_X86_64_FFPROBE)
+          print(ffmpeg_path().parent)
+          PY
       - name: Lint
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
+        if: matrix.static-checks
         run: uv run ruff check
       - name: Format check
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
+        if: matrix.static-checks
         run: uv run ruff format --check
       - name: Typecheck
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
+        if: matrix.static-checks
         run: uv run ty check
       - name: Check the Doctor reference
-        if: matrix.platform == 'Linux' && matrix.python-version == '3.15'
+        if: matrix.static-checks
         run: uv run --locked python scripts/update_doctor_reference.py --check
       - name: Tests
+        if: steps.changes.outputs.affected == 'true'
         run: uv run pytest -q -n 4
 
   markdown:
@@ -126,19 +170,8 @@ jobs:
     env:
       EXAMPLE: examples/${{ matrix.example }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      - name: Check for changes that affect this example
-        id: changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [[ -z "$BASE_SHA" ]] ||
-             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null ||
-             ! git diff --quiet "$BASE_SHA" HEAD -- "$EXAMPLE" src/hflow pyproject.toml uv.lock .github/workflows/ci.yml; then
-            echo "affected=true" >> "$GITHUB_OUTPUT"
-          fi
+      - *checkout
+      - *changes
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         if: steps.changes.outputs.affected == 'true'
         with:

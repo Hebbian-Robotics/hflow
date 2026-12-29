@@ -1,6 +1,6 @@
 """Tests for the ffmpeg helpers: pinned binary, frame instrument, contact sheet.
 
-The suite conftest pins ``HFLOW_FFMPEG`` to the system binary, so the
+The suite conftest sets ``HFLOW_FFMPEG`` from PATH, so the
 resolution tests below must clear the ``lru_cache`` around any environment
 mutation. Remote availability and real-download tests are opt-in via
 ``HFLOW_NETWORK_TESTS=1``.
@@ -348,17 +348,16 @@ def test_env_override_to_missing_file_raises(
 _FAKE_ARCHIVE_ROOT = "ffmpeg-fake-build"
 
 
-def _build_fake_release_archive(directory: Path) -> tuple[PinnedBuild, str]:
-    """A local tar.xz shaped like a BtbN release asset (ffmpeg AND ffprobe in
-    ``bin/``), plus its true sha256."""
-    fake_ffmpeg = directory / "fake-ffmpeg-script"
-    fake_ffmpeg.write_text("#!/bin/sh\necho fake-ffmpeg-ok\n")
-    fake_ffprobe = directory / "fake-ffprobe-script"
-    fake_ffprobe.write_text("#!/bin/sh\necho fake-ffprobe-ok\n")
+def _build_fake_release_archive(
+    directory: Path, binaries: tuple[str, ...] = ("ffmpeg", "ffprobe")
+) -> tuple[PinnedBuild, str]:
+    """A local tar.xz shaped like a BtbN release asset, plus its true sha256."""
     archive = directory / "fake-release.tar.xz"
     with tarfile.open(archive, "w:xz") as tar:
-        tar.add(fake_ffmpeg, arcname=f"{_FAKE_ARCHIVE_ROOT}/bin/ffmpeg")
-        tar.add(fake_ffprobe, arcname=f"{_FAKE_ARCHIVE_ROOT}/bin/ffprobe")
+        for binary in binaries:
+            script = directory / f"fake-{binary}-script"
+            script.write_text(f"#!/bin/sh\necho fake-{binary}-ok\n")
+            tar.add(script, arcname=f"{_FAKE_ARCHIVE_ROOT}/bin/{binary}")
     true_sha256_hex = hashlib.sha256(archive.read_bytes()).hexdigest()
     build = PinnedBuild(
         url=archive.as_uri(),
@@ -383,6 +382,23 @@ def test_sha256_mismatch_names_both_hashes(tmp_path: Path) -> None:
     assert true_sha256_hex in str(exc_info.value)
     assert not (install_dir / "ffmpeg").exists()
     assert not (install_dir / "ffprobe").exists()
+
+
+@pytest.mark.parametrize("binaries", [("ffmpeg",), ("ffmpeg", "ffprobe", "ffprobe")])
+def test_incomplete_or_duplicate_release_preserves_installed_pair(
+    tmp_path: Path, binaries: tuple[str, ...]
+) -> None:
+    build, _ = _build_fake_release_archive(tmp_path, binaries)
+    install_dir = tmp_path / "install"
+    install_dir.mkdir()
+    for binary in ("ffmpeg", "ffprobe"):
+        (install_dir / binary).write_text(f"previous {binary}")
+
+    with pytest.raises(PinnedDownloadError, match="ffprobe"):
+        _install_pinned_build(build, install_dir)
+
+    assert (install_dir / "ffmpeg").read_text() == "previous ffmpeg"
+    assert (install_dir / "ffprobe").read_text() == "previous ffprobe"
 
 
 def test_local_install_extracts_both_binaries_and_executes(tmp_path: Path) -> None:

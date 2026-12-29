@@ -114,17 +114,27 @@ def _install_is_complete(install_dir: Path) -> bool:
     return all((install_dir / binary_name).is_file() for binary_name in _PINNED_BINARY_NAMES)
 
 
-def _extract_archive_member(archive: Path, member_name: str, destination: Path) -> None:
-    with tarfile.open(archive, mode="r:xz") as tar:
-        try:
-            member_file = tar.extractfile(member_name)
-        except KeyError:
-            member_file = None
-        if member_file is None:
+def _extract_pinned_binaries(archive: Path, archive_bin_dir: str, staging_dir: Path) -> None:
+    """Stream the XZ archive once, writing only the two expected executables."""
+    destinations = {
+        f"{archive_bin_dir}/{name}": staging_dir / name for name in _PINNED_BINARY_NAMES
+    }
+    with tarfile.open(archive, mode="r|xz", bufsize=1024 * 1024) as bundle:
+        for member in bundle:
+            destination = destinations.get(member.name)
+            if destination is None:
+                continue
+            if not member.isfile() or destination.exists():
+                raise PinnedDownloadError(f"invalid or duplicate binary {member.name!r}")
+            source = bundle.extractfile(member)
+            if source is None:
+                raise PinnedDownloadError(f"cannot read binary {member.name!r}")
+            with source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+            destination.chmod(0o755)
+    for member_name, destination in destinations.items():
+        if not destination.is_file():
             raise PinnedDownloadError(f"archive {archive.name} has no member {member_name!r}")
-        with member_file, destination.open("wb") as destination_file:
-            shutil.copyfileobj(member_file, destination_file)
-    destination.chmod(0o755)
 
 
 def _install_pinned_build(build: PinnedBuild, install_dir: Path) -> Path:
@@ -149,15 +159,9 @@ def _install_pinned_build(build: PinnedBuild, install_dir: Path) -> Path:
             verify_sha256(archive_path, build.sha256_hex, build.url)
         except PinnedAssetError as error:
             raise PinnedDownloadError(str(error)) from error
-        staged_binaries_by_name: dict[str, Path] = {}
+        _extract_pinned_binaries(archive_path, build.archive_bin_dir, staging_dir)
         for binary_name in _PINNED_BINARY_NAMES:
-            staged_binary = staging_dir / binary_name
-            _extract_archive_member(
-                archive_path, f"{build.archive_bin_dir}/{binary_name}", staged_binary
-            )
-            staged_binaries_by_name[binary_name] = staged_binary
-        for binary_name, staged_binary in staged_binaries_by_name.items():
-            staged_binary.replace(install_dir / binary_name)
+            (staging_dir / binary_name).replace(install_dir / binary_name)
     return install_dir
 
 
