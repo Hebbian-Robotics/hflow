@@ -153,8 +153,8 @@ channel-ID order. It reads unloaded telemetry together to avoid repeatedly
 decompressing shared chunks. Each staged channel spills to a temporary file
 in the episode work directory after 1 MiB. Allow space for the uncompressed
 telemetry plus 16 bytes per message. Cameras, ROS 2 JointState channels
-and already loaded channels go directly into the digest. If temporary storage is unavailable,
-HFlow retries the affected group one channel at a time.
+and already loaded channels go directly into the digest. If temporary
+storage is unavailable, HFlow retries the affected group one channel at a time.
 
 `keyframe_interval` inspects the `data` field of each H.264 video message.
 It counts an IDR picture only when the message contains a single, delimited

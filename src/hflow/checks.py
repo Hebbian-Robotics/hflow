@@ -65,7 +65,6 @@ from hflow.steps import (
     MeasurementValue,
     Threshold,
 )
-from hflow.video import inspect_video_picture
 
 # Recommended camera-integrity thresholds over the keys `camera_frame_stats`
 # emits. Shipped as a VALUE, not a default: nothing gates until a pipeline
@@ -1694,7 +1693,7 @@ def _video_codec(episode: Episode, topic: str) -> CompressedVideoCodec | None:
 def _payload_starts_a_keyframe(codec: CompressedVideoCodec, message: bytes) -> bool:
     """Count only a single, already-delimited IDR picture in the video field."""
     try:
-        picture = inspect_video_picture(codec, message)
+        picture = codec.inspect_h264(message)
     except ValueError:
         return False
     return picture.is_keyframe and picture.repaired_message is None

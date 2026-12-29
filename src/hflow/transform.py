@@ -61,6 +61,7 @@ from hebbian_mcap import (
     ChannelId,
     CompressedVideoCodec,
     GroupedMcapWriter,
+    H264Picture,
     SchemaId,
     encode_compressed_video,
 )
@@ -422,10 +423,10 @@ def _resolve_passthrough_video_codec(topic: str, info: TopicInfo) -> CompressedV
 
 def _canonical_picture(
     topic: str, codec: CompressedVideoCodec, message: bytes, *, is_first_message: bool
-) -> video_module.VideoPicture:
+) -> H264Picture:
     """Apply the canonical GOP and parameter-set rules to a single picture."""
     try:
-        picture = video_module.inspect_video_picture(codec, message)
+        picture = codec.inspect_h264(message)
     except ValueError as error:
         raise SourceNotConforming(
             f"pass-through video topic {topic!r} violates the canonical convention: {error}"

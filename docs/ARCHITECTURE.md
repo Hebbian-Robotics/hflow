@@ -278,13 +278,13 @@ orders equal timestamps by file position and returns encoded payloads in
 per-channel batches. The [buffer adapter](../src/hflow/_mcap_buffers.py)
 checks that unsigned MCAP timestamps fit signed NumPy nanoseconds.
 
-Python reads summaries, metadata and attachments. For timing queries,
-HFlow opens one timestamp index per reader. It uses the native
-`open_timestamp_index` when available and a [NumPy reader](../src/hflow/_mcap_indexes.py)
-with the pinned `hebbian-mcap` 0.2.2 wheel. Both check index framing,
-counts, offsets and time bounds. Missing, oversized or inconsistent
-indexes trigger a batch read. The index can supply times even when
-payload bytes are damaged. CRC-validating readers always read messages.
+Python reads summaries, metadata and attachments. On first use, an
+`Episode` opens a native timestamp index alongside the recording. The
+two handles stay on the same file even if its path is replaced. Batch-only
+readers skip this step. The index reader checks framing, counts, offsets
+and time bounds. Missing, oversized or inconsistent indexes trigger a
+batch read. The index can supply times even when payload bytes are
+damaged. CRC-validating readers always read messages.
 
 `Episode.timestamps(topic)` returns a read-only view. It reflects edits
 to a loaded channel. Video, frame alignment and the default duration check
@@ -292,11 +292,9 @@ use the recorded times independently of those edits. Duration reuses any
 cached recorded times and reads the remaining indexes one channel at a
 time. Channels without usable indexes share a single streaming pass.
 
-With `validate_crcs=True`, a full indexed read checks stored chunk CRCs,
-embedded schema and channel definitions, and message references. HFlow
-uses a single pass when the native batch reader validates definitions.
-The pinned `hebbian-mcap` 0.2.2 requires a separate integrity scan before
-batching. Filtered strict reads use Python to preserve its chunk selection.
+With `validate_crcs=True`, Rust checks stored chunk CRCs, embedded schema
+and channel definitions, and message references as it delivers batches
+in one pass. Filtered strict reads use Python to preserve its chunk selection.
 If the channel counts contradict the chunk index, the reader can check
 message headers instead of relying on that index to skip channels.
 
@@ -328,11 +326,10 @@ standard `JointState`, `Imu` and `Odometry` numeric fields. Use
 paths also work through the Python decoder. Arrow uses native columns for
 JointState arrays and IMU covariance arrays. For Odometry, the only
 top-level field in the table besides timestamps is `child_frame_id`.
-HFlow uses native UTF-8 and offset buffers when the installed decoder
-provides them. With `hebbian-mcap` 0.2.2, it decodes these strings in Python.
+HFlow builds it from the native UTF-8 bytes and offsets.
 
-With field selection available, the first explicit numeric read of IMU or
-Odometry decodes one vector, quaternion or array. Reading X, Y and Z
+The first explicit numeric read of IMU or Odometry decodes one vector,
+quaternion or array. Reading X, Y and Z
 reuses the same projection. A request for an unrelated numeric field
 populates the remaining columns in one pass. An Odometry table can read
 the frame IDs without building numeric columns. Every projection still

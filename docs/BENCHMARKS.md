@@ -18,9 +18,6 @@ Use the same input, settings and machine when comparing timings.
 | Joint state telemetry | **1.16 CPU ms** for 2,267 ROBOTIS timestamps | Reads the message indexes without loading the payloads |
 
 Run the commands below from the repository root after `uv sync --locked`.
-The canonicalization, telemetry and indexed read measurements use a
-[local release build](../CONTRIBUTING.md#testing-an-mcap-tools-wheel)
-of `hebbian-mcap` 0.2.3. Use the same wheel to reproduce those timings.
 The storage, chunk layout and camera scripts accept `--quick`. See
 [indexed MCAP reads](#indexed-mcap-reads) for the public reader commands.
 

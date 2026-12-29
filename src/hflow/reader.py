@@ -30,7 +30,6 @@ from mcap.records import Attachment, Metadata
 from mcap.stream_reader import CRCValidationError
 from zstandard import ZstdError
 
-from hflow import _mcap_indexes
 from hflow._mcap_buffers import JointStates, signed_timestamps
 
 if TYPE_CHECKING:
@@ -170,19 +169,25 @@ def _native_window(start_ns: int | None, end_ns: int | None) -> bool:
     )
 
 
-class _TimestampIndex(Protocol):
-    def log_times(self, channel_id: int, /) -> bytes | np.ndarray | None: ...
-
-
 class PythonMcapEpisodeReader:
     """Read MCAP summaries and use Rust for indexed batches and numeric snapshots."""
 
-    def __init__(self, path: Path | str, *, validate_crcs: bool = False) -> None:
+    def __init__(
+        self, path: Path | str, *, validate_crcs: bool = False, index_timestamps: bool = False
+    ) -> None:
+        from hebbian_mcap import open_timestamp_index
+
         self.path = Path(path)
         self._validate_crcs = validate_crcs
         self._stream: IO[bytes] = self.path.open("rb")
         try:
             self._reader: McapReader = make_reader(self._stream, validate_crcs=validate_crcs)
+            # Open the index alongside the stream so both handles survive a rename.
+            self._timestamp_index = (
+                None
+                if validate_crcs or not index_timestamps
+                else self._native_read(lambda: open_timestamp_index(self.path))
+            )
         except BaseException:
             # make_reader validates the magic bytes; don't leak the handle
             # when it rejects a non-MCAP, empty, or truncated file.
@@ -190,22 +195,9 @@ class PythonMcapEpisodeReader:
             raise
         self._channels: dict[int, TopicInfo] | None = None
 
-    @cached_property
-    def _timestamp_index(self) -> _TimestampIndex | None:
-        import hebbian_mcap
-
-        open_index = getattr(hebbian_mcap, "open_timestamp_index", None)
-        if open_index is not None:
-            index = self._native_read(lambda: open_index(self.path))
-            # A rejected native index needs a message read. Only a missing
-            # API or a replaced path calls for reading through the original fd.
-            if index is not None or self._same_recording():
-                return index
-        return _mcap_indexes.open_index(self._stream.fileno(), self._reader.get_summary())
-
     def indexed_log_times(self, info: TopicInfo) -> np.ndarray | None:
         """Use complete message indexes only for non-validating timing reads."""
-        if self._validate_crcs or self._timestamp_index is None:
+        if self._timestamp_index is None:
             return None
         column = self._timestamp_index.log_times(info.channel_id)
         if column is None:
@@ -401,10 +393,10 @@ class PythonMcapEpisodeReader:
         ):
             return None
 
-        from hebbian_mcap import BatchReader, open_batches, verify_integrity
+        from hebbian_mcap import BatchReader, open_batches
 
         def open_selected_batches() -> BatchReader | None:
-            batches = open_batches(
+            return open_batches(
                 self.path,
                 channel_ids=(
                     [identifier for identifier in wanted_channel_ids if 0 <= identifier < 2**16]
@@ -418,15 +410,6 @@ class PythonMcapEpisodeReader:
                 max_bytes=max(0, batch_max_bytes),
                 validate_crcs=self._validate_crcs,
             )
-            if batches is None or not self._validate_crcs:
-                return batches
-            # CRC checks alone cannot detect malformed schemas or channels.
-            if not getattr(batches, "validates_definitions", False):
-                try:
-                    verify_integrity(self.path)
-                except (ValueError, NotImplementedError):
-                    return None
-            return batches
 
         return self._native_read(open_selected_batches)
 
@@ -528,7 +511,7 @@ class PythonMcapEpisodeReader:
             yield flush(channel_id)
 
     def close(self) -> None:
-        self.__dict__.pop("_timestamp_index", None)
+        self._timestamp_index = None
         self._stream.close()
 
     def __enter__(self) -> "PythonMcapEpisodeReader":
@@ -543,7 +526,9 @@ class PythonMcapEpisodeReader:
         self.close()
 
 
-def open_reader(path: Path | str, *, validate_crcs: bool = False) -> EpisodeReader:
+def open_reader(
+    path: Path | str, *, validate_crcs: bool = False, index_timestamps: bool = False
+) -> EpisodeReader:
     """Open an episode file with the default reader backend.
 
     ``validate_crcs`` checks each chunk's CRC as it is decoded, catching
@@ -552,8 +537,13 @@ def open_reader(path: Path | str, *, validate_crcs: bool = False) -> EpisodeRead
     already produced and already identifies by content hash; pass ``True``
     only when reading a source that has not been trusted yet (see
     ``hflow.transform``).
+
+    ``index_timestamps`` opens the per-channel timing index for an Episode.
+    Batch-only reads skip it. Strict readers always use message headers.
     """
-    return PythonMcapEpisodeReader(path, validate_crcs=validate_crcs)
+    return PythonMcapEpisodeReader(
+        path, validate_crcs=validate_crcs, index_timestamps=index_timestamps
+    )
 
 
 def verify_canonical_integrity(path: Path | str) -> tuple[bool, str | None]:

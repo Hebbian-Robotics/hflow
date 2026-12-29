@@ -582,7 +582,7 @@ class Episode:
 
     @cached_property
     def _reader(self) -> EpisodeReader:
-        return open_reader(self.path)
+        return open_reader(self.path, index_timestamps=True)
 
     def close(self) -> None:
         if "_reader" in self.__dict__:

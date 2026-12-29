@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
-from hebbian_mcap import CompressedVideoCodec
 from hebbian_mcap.h264 import (
     AccessUnit as AccessUnit,
 )
@@ -44,7 +43,6 @@ from hebbian_mcap.h264 import (
 from hebbian_mcap.h264 import (
     ensure_access_unit_delimiter as ensure_access_unit_delimiter,
 )
-from hebbian_mcap.h264 import inspect_and_delimit_access_unit
 from hebbian_mcap.h264 import (
     scan_picture_coding_types as scan_picture_coding_types,
 )
@@ -53,42 +51,6 @@ from hebbian_mcap.h264 import (
 )
 
 from hflow.ffmpeg import ffmpeg_path
-
-
-@dataclass(frozen=True)
-class VideoPicture:
-    is_keyframe: bool
-    has_parameter_sets: bool
-    reorder_depth: int
-    repaired_message: bytes | None
-
-
-def inspect_video_picture(codec: CompressedVideoCodec, message: bytes) -> VideoPicture:
-    """Inspect the encoded picture independently of the surrounding message fields."""
-    inspect_h264 = getattr(codec, "inspect_h264", None)
-    if inspect_h264 is not None:
-        picture = inspect_h264(message)
-        return VideoPicture(
-            picture.is_keyframe,
-            picture.has_parameter_sets,
-            picture.reorder_depth,
-            picture.repaired_message,
-        )
-
-    # The pinned 0.2.2 codec exposes the individual operations separately.
-    video = codec.decode(message)
-    if video.format != "h264":
-        raise ValueError(f"H.264 inspection requires 'h264', received {video.format!r}")
-    data, coding = inspect_and_delimit_access_unit(video.data)
-    units = split_annex_b_stream(data)
-    if len(units) != 1:
-        raise ValueError(f"message contains {len(units)} access units; exactly one is required")
-    return VideoPicture(
-        units[0].is_keyframe,
-        units[0].has_parameter_sets,
-        coding.reorder_depth,
-        codec.replace_data(message, data) if data != video.data else None,
-    )
 
 
 class VideoEncodeError(RuntimeError):

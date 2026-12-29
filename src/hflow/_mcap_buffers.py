@@ -1,9 +1,7 @@
 """Adapt native MCAP buffers to HFlow's array and channel semantics."""
 
-from collections.abc import Callable
-from functools import cache, cached_property
-from inspect import signature
-from typing import TYPE_CHECKING, cast
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -75,13 +73,6 @@ class JointStates:
 type _TelemetryProjection = tuple[dict[str, tuple[int, bytes]], tuple[bytes, bytes] | None]
 
 
-@cache
-def _supports_field_selection() -> bool:
-    from hebbian_mcap import decode_telemetry
-
-    return "numeric_fields" in signature(decode_telemetry).parameters
-
-
 class Telemetry:
     """Decode a standard ROS 2 numeric body only when a field is requested."""
 
@@ -109,19 +100,18 @@ class Telemetry:
             if numeric:
                 fields = None
 
-        arguments = self._schema_name, self._schema_data, self._payloads
-        if _supports_field_selection():
-            if fields:
-                parent, _, axis = fields[0].rpartition(".")
-                if parent and axis in {"x", "y", "z", "w"}:
-                    # The decoder ignores w for three-axis vectors.
-                    fields = [f"{parent}.{component}" for component in "xyzw"]
-            project = cast(Callable[..., _TelemetryProjection | None], decode_telemetry)
-            result = project(*arguments, include_child_frame_id=True, numeric_fields=fields)
-        else:
-            fields = None
-            columns = decode_telemetry(*arguments)
-            result = None if columns is None else (columns, None)
+        if fields:
+            parent, _, axis = fields[0].rpartition(".")
+            if parent and axis in {"x", "y", "z", "w"}:
+                # The decoder ignores w for three-axis vectors.
+                fields = [f"{parent}.{component}" for component in "xyzw"]
+        result = decode_telemetry(
+            self._schema_name,
+            self._schema_data,
+            self._payloads,
+            include_child_frame_id=True,
+            numeric_fields=fields,
+        )
         if result is not None:
             self._cached = result, fields is None
         return result
@@ -140,13 +130,11 @@ class Telemetry:
         import pyarrow
 
         is_odometry = self._schema_name.endswith("/Odometry")
-        if is_odometry and not _supports_field_selection():
-            return None
         try:
             # Odometry exposes only child_frame_id. IMU needs its covariance arrays.
             projection = self._project([] if is_odometry else None)
         except ValueError:
-            # Odometry previously used the object decoder, including its
+            # Use the object decoder for Odometry to preserve its
             # handling of malformed CDR and invalid UTF-8.
             if is_odometry:
                 return None
