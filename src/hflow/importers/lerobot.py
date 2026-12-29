@@ -768,23 +768,26 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
     )
 
 
-def _validate_source_episode_indexes(episode_rows: Sequence[_EpisodeRow]) -> None:
-    """Require the source ``episode_index`` values to be exactly ``0..N-1``, each once.
+def _require_source_episode_index(
+    observed: object, expected_episode_index: int, row_count: int
+) -> None:
+    """Require one raw source ``episode_index`` to equal its position, before any cast.
 
     Rows arrive sorted by ``episode_index`` across every metadata shard, so
-    a contiguous corpus has ``episode_index == position`` for every row. A
-    duplicate or a gap breaks that at its first occurrence. Positions are
-    what selection and the MCAP ``source_episode_index`` use, so a mismatch
-    would publish an episode under an ID the dataset does not contain.
+    a contiguous corpus has the raw ``episode_index`` equal to its position
+    for every row. Comparing the raw value (not an ``int()`` cast) keeps a
+    fractional ID such as ``0.5`` from being truncated to ``0``. A duplicate
+    or a gap breaks that at its first occurrence. Positions are what
+    selection and the MCAP ``source_episode_index`` use, so a mismatch would
+    publish an episode under an ID the dataset does not contain.
     """
-    for expected_episode_index, episode_row in enumerate(episode_rows):
-        if episode_row.episode_index != expected_episode_index:
-            raise ValueError(
-                "LeRobot meta/episodes source episode_index values must be exactly "
-                f"0..{len(episode_rows) - 1}, each appearing once across all shards: "
-                f"expected episode_index {expected_episode_index}, "
-                f"observed {episode_row.episode_index}"
-            )
+    if observed != expected_episode_index:
+        raise ValueError(
+            "LeRobot meta/episodes source episode_index values must be exactly "
+            f"0..{row_count - 1}, each appearing once across all shards: "
+            f"expected episode_index {expected_episode_index}, "
+            f"observed {observed}"
+        )
 
 
 def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _SourceArchive:
@@ -851,6 +854,9 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
             """
         ).fetchall()
         for parquet_episode_row in parquet_episode_rows:
+            _require_source_episode_index(
+                parquet_episode_row[0], len(episode_rows), len(parquet_episode_rows)
+            )
             tasks = parquet_episode_row[1]
             task: str | None = (
                 ((str(tasks[0]) if tasks else "") if isinstance(tasks, list) else str(tasks or ""))
@@ -938,8 +944,6 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
         ]
     finally:
         connection.close()
-
-    _validate_source_episode_indexes(episode_rows)
 
     # The parquet columns are the authority on which cameras this corpus
     # actually stores; the declared video features are the fallback for a

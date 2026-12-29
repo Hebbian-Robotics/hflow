@@ -2658,6 +2658,7 @@ def test_import_converts_every_requested_episode_index(
     [
         pytest.param((0, 0), 1, 0, id="duplicate-episode-index"),
         pytest.param((7,), 0, 7, id="gap-before-first-episode"),
+        pytest.param((0.5,), 0, 0.5, id="fractional-episode-index"),
     ],
 )
 def test_import_refuses_noncontiguous_source_episode_indexes_without_publishing(
@@ -2715,3 +2716,42 @@ def test_import_refuses_noncontiguous_source_episode_indexes_without_publishing(
     ]
     assert existing_episode_path.read_bytes() == b"previously published episode"
     assert existing_manifest_path.read_text() == '{"previous": true}\n'
+
+
+def test_import_refuses_fractional_source_episode_index_in_fresh_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corpus_root = tmp_path / "corpus"
+    info = two_camera_v3_info()
+    write_v3_corpus(
+        corpus_root,
+        info=info,
+        episode_rows=[
+            CorpusEpisodeRow(
+                episode_index=0.5,  # ty: ignore[invalid-argument-type]
+                length=1,
+                dataset_from_index=0,
+                video_to_timestamp=0.1,
+                tasks=("push the block",),
+            )
+        ],
+    )
+    output_dir = tmp_path / "out"
+
+    stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
+    stub_single_shard_hub_corpus(monkeypatch, corpus_root, info)
+
+    with pytest.raises(
+        ValueError,
+        match=r"exactly 0\.\.0, each appearing once.*expected episode_index 0, observed 0\.5$",
+    ):
+        prep.import_lerobot_dataset(
+            dataset_repo="fake/repo",
+            revision="main",
+            output_dir=output_dir,
+            camera_keys=TWO_CAMERA_KEYS[:1],
+        )
+
+    assert not (output_dir / "landing" / "lerobot_episode_0001.mcap").exists()
+    assert not (output_dir / "prepared-manifest.json").exists()
