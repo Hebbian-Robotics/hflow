@@ -58,9 +58,9 @@ root has to live there.
 
 On supported platforms, HFlow installs a prebuilt `hebbian-mcap` wheel without
 a Rust toolchain. Building that package from source requires Rust 1.98 or newer.
-When changing that dependency, coordinate work in our
-[mcap-tools repository](https://github.com/Hebbian-Robotics/mcap-tools), publish
-its wheels, then update the pinned package version and `uv.lock` here.
+For changes in [MCAP Tools](https://github.com/Hebbian-Robotics/mcap-tools),
+[test the candidate wheel](#testing-an-mcap-tools-wheel) in HFlow while
+the package is still unpublished. Update the pin and `uv.lock` after publication.
 
 To keep import costs low for utility callers, public exports load lazily.
 See the [utility import contract](./docs/EMBEDDED_BOUNDARIES.md#utility-imports)
@@ -108,6 +108,30 @@ uv run python examples/quickstart.py
 Generated episodes, catalogs, and runtime bundles live under `data/`, which is
 gitignored. Never commit robot recordings, generated media, credentials, or
 runtime `.env` files.
+
+## Testing an MCAP Tools wheel
+
+Run from a synced HFlow checkout. Set `mcap_tools` to the MCAP Tools
+checkout you want to test. A fresh directory keeps builds with the same
+version number separate. The subshell leaves the locked environment intact.
+
+```bash
+(
+  set -e
+  mcap_tools=../mcap-tools
+  candidate=$(mktemp -d)
+  (cd "$mcap_tools" && uv run --locked maturin build --release --locked -o "$candidate")
+  uv run --locked python -m zipfile -e "$candidate"/*.whl "$candidate/site"
+  export PYTHONPATH="$candidate/site"
+  uv run --locked python -c 'import hebbian_mcap; print(hebbian_mcap.__file__)'
+  uv run --locked pytest -q -n 4
+)
+```
+
+Check that the import comes from the temporary directory. Run the same
+[reader and pipeline benchmarks](./docs/BENCHMARKS.md) inside the subshell
+and against the pin on identical recordings. Compare the outputs as well
+as timings. This lets related native changes ship in one release.
 
 ## Tests
 

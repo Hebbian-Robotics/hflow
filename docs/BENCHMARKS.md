@@ -1,37 +1,28 @@
 # HFlow storage, read, telemetry and camera benchmarks
 
-These reproducible benchmarks measure HFlow's in-band video compression,
-topic-group chunking, telemetry conversion and cold camera-evidence throughput. Every HFlow number
-below comes from a real run of the scripts in [`benchmarks/`](../benchmarks);
-nothing is extrapolated.
-
-For external scale context, Dyna Robotics reported about **68% lower storage**
-from moving per-frame JPEG data to H.264, about **3.4x fewer chunk fetches**
-from grouping topics by read pattern, and about **2.9x faster reads** across a
-43-million-episode corpus in
-[Training Dyna-2 at million-hour scale, repeatably](https://www.dyna.co/research/dyna-2-infrastructure)
-(Figure 3). Those figures describe a different system and workload; they are
-reference points, not targets or claims about HFlow.
+The [benchmark scripts](../benchmarks) measure storage, chunk selection,
+MCAP reads, telemetry conversion and camera checks on specific workloads.
+Use the same input, settings and machine when comparing timings.
 
 ## Results at a glance
 
 | Workload | Measured result | Why it matters |
 | --- | --- | --- |
-| [Indexed MCAP reads](#indexed-mcap-reads) | **1.95× faster** to read all 354,926 messages in a 2 GB canonical episode | Measures batch delivery including Python payloads and NumPy timestamps |
+| [Canonicalization](#canonicalization) | **284 MiB** peak process memory for a 2 GB H.264 output | Stages excess payloads on local disk while HFlow determines the output layout |
+| [Full local pipeline](#full-local-pipeline) | **4.66 s median** for four 396-frame camera streams | Includes transformation, default checks, contact sheets and catalog recording |
+| [Indexed MCAP reads](#indexed-mcap-reads) | **0.70 CPU seconds** to read all 354,926 messages in a 2 GB canonical episode | Includes Python payloads and NumPy timestamps |
 | Six-camera real footage | **48-50.5% less video payload** than the source JPEG payloads | Quantifies the storage effect without relying on synthetic test patterns |
-| One-camera 1080p30 evidence pass | **4.90 s median** to inspect every frame of a 30 s episode | Establishes the cold `camera_frame_stats` cost without mixing in transform or cache time |
+| One-camera 1080p30 direct check | **11.15 s median** to inspect every frame of a 30 s episode | Measures a cold call to `camera_frame_stats` with the full signal-quality graph |
 | Four-camera synthetic training windows | **2.42x fewer chunk fetches** than per-topic chunking | Shows how grouping topics by read pattern reduces sample assembly work |
 | Six-camera real footage with 8 MB chunks | **2.81x fewer fetches and 3.21x fewer bytes fetched** than per-topic chunking | Demonstrates that chunk size and grouping policy must be tuned together |
-| Selective state scans | Naive schema grouping fetched **230 MB** for a 0.2 MB `/imu` stream | Shows why HFlow exposes per-topic group overrides instead of treating grouping as a fixed schema rule |
-| Three-camera manipulation footage | A 400 KB candidate improves training fetches x MB by **15.3%**, but raises state-scan fetches from **7 to 13** and regresses the nuScenes cross-check | Measures the 800 KB derived-target floor on the camera + compact state/proprio workload it is meant to serve |
+| Joint state telemetry | **1.16 CPU ms** for 2,267 ROBOTIS timestamps | Reads the message indexes without loading the payloads |
 
-These are measurements of specific workloads, not universal performance
-claims. The methodology, caveats, input recordings, and reproduction commands
-are included below.
-
-**How to rerun** from the repository root after `uv sync --locked`.
-The storage, read and camera scripts accept `--quick`. The storage and
-read scripts also take `--input` for the reference recordings below.
+Run the commands below from the repository root after `uv sync --locked`.
+The canonicalization, telemetry and indexed read measurements use a
+[local release build](../CONTRIBUTING.md#testing-an-mcap-tools-wheel)
+of `hebbian-mcap` 0.2.3. Use the same wheel to reproduce those timings.
+The storage, chunk layout and camera scripts accept `--quick`. See
+[indexed MCAP reads](#indexed-mcap-reads) for the public reader commands.
 
 ```bash
 uv run python benchmarks/storage_benchmark.py
@@ -42,24 +33,18 @@ uv run python benchmarks/camera_frame_stats_benchmark.py --profile-filters
 uv run python benchmarks/storage_benchmark.py --input nuscenes-mini-sample.mcap
 uv run python benchmarks/read_benchmark.py --input nuscenes-mini-sample.mcap \
     --grouping read-pattern --chunk-size-bytes 8000000
-uv run python benchmarks/read_benchmark.py --input robotis-button-push-107.mcap \
-    --grouping schema-default --chunk-size-bytes derived
 ```
 
-**Method caveats, up front.**
+### How to interpret the results
 
-- The storage and read benchmarks use three content sources: the synthetic fixture
-  (`hflow.testing.synthesize_episode`, ffmpeg test patterns at 320x240,
-  defect injections disabled), a real six-camera driving recording, and a
-  real three-camera manipulation recording. Synthetic patterns are
-  unrealistically compressible; the two storage results quantify exactly how
-  much.
-- Reads run against local disk, where a "fetch" costs a chunk decompression,
-  not an object-storage round trip. Wall-clock ratios here therefore
-  *understate* the benefit that matters on S3/GCS; the fetch and
-  bytes-fetched counts are layout facts and transfer directly.
-- Scale: the measured inputs are 11.6-60 s episodes. These results establish
-  behavior on the named workloads and do not predict million-hour performance.
+- The storage and layout fixtures include 320×240 synthetic FFmpeg patterns
+  and a six-camera drive. Synthetic images compress unusually well.
+- In the layout tables, a fetch means a distinct chunk selected from the
+  index. Bytes are the sum of those chunks' compressed sizes. Timings use
+  the stock Python `mcap` reader on local files. HFlow mirrors bucket
+  objects locally, so these counts do not measure cloud requests or latency.
+- The [reader benchmark](#indexed-mcap-reads) measures HFlow's batch and
+  integrity APIs separately from the layout comparison.
 - Camera-check wall time is machine- and content-dependent. Its benchmark uses
   a fresh `Episode` workdir for every repetition, so neither the remuxed MP4 nor
   the persistent FFmpeg instrument cache can turn a cold run into a cache hit.
@@ -67,6 +52,73 @@ uv run python benchmarks/read_benchmark.py --input robotis-button-push-107.mcap 
   effect. File sizes are shown alongside but carry
   every non-camera channel passed through byte-for-byte; on a lidar-heavy
   recording those dwarf the cameras and would swamp a file-level comparison.
+
+## Full local pipeline
+
+Run [the pipeline benchmark](../benchmarks/pipeline_benchmark.py) on a
+local source MCAP. Each invocation runs `App.process` once in a fresh
+temporary workspace, including the catalog append. HFlow removes the
+workspace after printing one JSON result. Allow space for the canonical
+recording, [staged payloads](./ARCHITECTURE.md#transform), MP4s and extracted frames.
+
+```bash
+uv run --locked python benchmarks/pipeline_benchmark.py --input "$EGO_SOURCE"
+```
+
+Compare the `episode_id` and `output_sha256` fields on repeated runs with
+the same source path and toolchain. The digest covers check results and
+contact sheet bytes, excluding temporary paths and timings. The script
+computes it after timing ends. `remaining_wall_s` includes work outside
+timed steps, such as canonicalization, integrity checking and catalog I/O.
+
+These are medians of three fresh processes on a shared eight-CPU Linux host
+using the [telemetry environment](#dense-ros-2-telemetry) and FFmpeg
+`n8.1.2-50-g1a748fe2cd-20260831`.
+Compare stage costs on the same machine under similar load. CPU time
+includes child processes. The last two columns give separate peak resident
+set sizes for Python and the largest child. Those peaks can occur at
+different times.
+
+| EgoDemo recording | Frames per camera | Wall s | CPU s | Frame statistics s | Contact sheets s | Python MiB | Largest child MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Turn off the faucet, two cameras | 154 | 1.31 | 5.33 | 0.99 | 0.11 | 105 | 183 |
+| Affix Shipping Label (on Package Surface), four cameras | 396 | 4.66 | 24.77 | 3.90 | 0.30 | 123 | 193 |
+
+Both recordings used the [automatic camera check](./VIDEO_PRIMITIVES.md#automatic-camera-checks).
+Frame statistics include JPEG sampling in this combined run. The contact
+sheet step reuses those frames. FFmpeg uses one JPEG encoder thread at
+the contact sheet rate of 0.5 fps. Peak memory depends on frame size and
+the number of frames buffered by the decoder and encoders. Separate META
+and MEDIA runs or custom checks can have different costs.
+
+For these runs, set `EGO_SOURCE` to one of the following recordings under
+[`EgoDemo-natural-100`](./how-to/run-egosuite-hand-evaluation.md).
+
+- `EgoStand-body/mcap/Turn off the faucet/10ca5150-d15e-475e-b9d2-54e335aa17ee.mcap`
+- `EgoProStandard/mcap/Affix Shipping Label (on Package Surface)/4d4b6b98-4ffb-4b4d-ab7d-7d0feb7aaf28.mcap`
+
+## Canonicalization
+
+Use the four-camera, 354,926-message [EgoDemo source](#indexed-mcap-reads).
+Allow 4.2 GB of free space in the temporary directory.
+
+```bash
+uv run --locked python benchmarks/pipeline_benchmark.py --transform-only --input "$EGO_SOURCE"
+```
+
+This mode times `write_canonical_episode` alone. It streams the finished
+file through SHA-256 after timing and memory sampling. Compare
+`canonical_bytes` and `canonical_sha256` across runs with the same input
+and toolchain. The [payload budget](./ARCHITECTURE.md#transform) covers
+only the bytes retained while HFlow chooses the output layout.
+
+Across three fresh processes on the shared Linux host, median wall time
+was 5.90 s and peak process memory ranged from 283 to 284 MiB.
+All three outputs contained 2,002,102,447 bytes with SHA-256
+`ead870c33b88d3b3d1150e371b032915611a8b825d32c003e19f303eb9164ac5`.
+The source already carries H.264, so these runs used no FFmpeg encoder.
+The operating system's file cache and temporary disk usage are separate
+from the process memory measurement.
 
 ## Dense ROS 2 telemetry
 
@@ -77,65 +129,75 @@ three operations below each open a fresh `Episode` and read the channel,
 including decoding, through the named public API. These are independent
 measurements. They exclude the transform, integrity scan and network I/O.
 
-Median **process CPU time** in milliseconds over five runs after one warm-up
-on a shared Linux x86-64 host (AMD EPYC 9B14) with Python 3.12.13,
-`mcap` 1.7.0, `mcap-ros2-support` 0.7.0 and PyArrow 26.0.1. The baseline
-ran the same script with HFlow at `3289960` and `hebbian-mcap` 0.2.0.
-The comparison used HFlow's native adapter and the Linux x86-64 wheel
-from the `hebbian-mcap` 0.2.1 release workflow.
+Times are medians over five runs after one warm-up on a shared Linux
+x86-64 host (AMD EPYC 9B14) with CPython 3.12.13, `hebbian-mcap` 0.2.3,
+`mcap` 1.7.0, `mcap-ros2-support` 0.7.0, NumPy 2.5.5 and PyArrow 26.0.1.
 
-| Operation | HFlow with 0.2.0 | HFlow with 0.2.1 | Speedup |
-|---|---:|---:|---:|
-| Open through `to_arrow()` | 790.8 | 15.8 | 50.1× |
-| Open through `to_numpy("position")` | 552.9 | 16.2 | 34.1× |
-| Open through `to_grid()` at 100 Hz | 556.5 | 17.2 | 32.4× |
+| Operation | CPU ms | Wall ms |
+|---|---:|---:|
+| Open through `to_arrow()` | 15.2 | 15.2 |
+| Open through `to_numpy("position")` | 15.6 | 15.6 |
+| Open through `to_grid()` at 100 Hz | 16.3 | 16.3 |
 
-For the control, the script also materializes Python messages, stacks
-positions, resamples and builds an Arrow table both generically and with
-explicit types. It checks the direct outputs against those results on every
-run. Asking for message objects before a numeric read would measure the
-Python path even with the new wheel. Wall time varies with host load.
-
-Run `uv run --locked python benchmarks/telemetry_benchmark.py` to measure
-the current reader and Python message controls. The 0.2.0 column records
-the pre-integration baseline.
+The script checks every result against a Python object implementation.
+Decoding `.messages` alone took 377.6 ms of CPU time. From those cached
+objects, generic Arrow conversion took another 276.4 ms. Building the same
+table with explicit JointState columns took 32.5 ms **after decoding**.
+The direct Arrow measurement includes reading and decoding the channel.
 
 ## Indexed MCAP reads
 
-The [reader benchmark](../benchmarks/reader_benchmark.py) measures each
-operation from a fresh reader. These are median process CPU milliseconds
-over five runs after one warm-up on a shared AMD EPYC 9B14 Linux host
-with CPython 3.12.13, NumPy 2.5.5 and `mcap` 1.7.0. The baseline used
-HFlow at `1b81bc0` with `hebbian-mcap` 0.2.1. The new implementation
-used the 0.2.2 Linux release build. The operating system cached file data.
-The results exclude network access, transformation and video decoding.
+The [reader benchmark](../benchmarks/reader_benchmark.py) opens a fresh
+reader per operation. The table uses the same host, packages and repetition
+count as the telemetry benchmark. The filesystem cache was warm. Times
+exclude network access, transformation and video decoding.
 
-| Recording and operation | Messages | 0.2.1 (ms) | 0.2.2 (ms) |
+| Recording and operation | Messages | CPU ms | Wall ms |
 | --- | ---: | ---: | ---: |
-| EgoDemo canonical, integrity check | 354,926 | 4,080.28 | 454.51 |
-| EgoDemo canonical, all channels | 354,926 | 2,145.27 | 1,102.27 |
-| EgoDemo canonical, head pose | 16,901 | 576.65 | 165.85 |
-| EgoDemo canonical, head pose for one second | 30 | 11.19 | 1.59 |
-| EgoDemo canonical, left head camera | 16,901 | 918.78 | 357.74 |
-| EgoDemo canonical, left head camera for one second | 30 | 11.51 | 1.86 |
-| ROBOTIS, all channels | 8,313 | 58.24 | 44.92 |
-| ROBOTIS, joint states | 2,267 | 28.06 | 16.64 |
+| EgoDemo canonical, integrity check | 354,926 | 480.58 | 481.25 |
+| EgoDemo canonical, all channels | 354,926 | 695.84 | 696.64 |
+| EgoDemo canonical, all channels with CRC validation | 354,926 | 755.86 | 755.99 |
+| EgoDemo canonical, episode duration | 354,926 | 16.77 | 16.85 |
+| EgoDemo canonical, content digest | 354,926 | 3,182.97 | 3,184.22 |
+| EgoDemo canonical, head pose timestamps | 16,901 | 6.32 | 6.33 |
+| EgoDemo canonical, head pose | 16,901 | 110.50 | 110.51 |
+| EgoDemo canonical, head pose for one second | 30 | 1.09 | 1.10 |
+| EgoDemo canonical, left head camera timestamps | 16,901 | 6.81 | 6.81 |
+| EgoDemo canonical, left head camera | 16,901 | 326.69 | 326.71 |
+| EgoDemo canonical, left head camera for one second | 30 | 1.34 | 1.35 |
+| ROBOTIS, all channels | 8,313 | 31.01 | 31.01 |
+| ROBOTIS, episode duration | 8,313 | 2.59 | 2.53 |
+| ROBOTIS, content digest | 8,313 | 157.51 | 157.24 |
+| ROBOTIS, joint state timestamps | 2,267 | 1.16 | 1.16 |
+| ROBOTIS, joint states | 2,267 | 10.82 | 10.82 |
+| ROBOTIS, joint states for one second | 197 | 0.77 | 0.78 |
+
+The timestamp rows measure `Episode.timestamps()` with the native index
+reader. The script checks every timestamp against a full channel read
+outside the timed loop. For recordings with unique topic names it also
+times `episode_duration` on a fresh episode and checks the span, topic
+count and message count against the summary. The channel reads include
+delivery of encoded payloads. The [strict full read](./ARCHITECTURE.md#language-choice)
+validates CRCs and definitions in the same pass.
+
+Use `--content-digest` to time [hashing every channel](./PORTING.md#checks-on-encoded-messages).
+The script checks that the digest matches across repetitions and prints
+it for comparison between runs. The four-camera file used about 128 MiB
+of temporary storage for telemetry. Disk throughput can affect the result.
 
 The four-camera EgoDemo canonical file has 23 channels, 736 checksummed
-chunks and 2,002,102,447 bytes. The scan reads the indexed message stream
-and checks stored chunk CRCs. Allocation patterns affect the absolute
-timings. An earlier experiment on this host measured 2,148 ms for the
-Python scan. ROBOTIS had no chunk CRCs, so the table omits its integrity
-timing. The one-second windows start at the midpoint of the recording.
-Separate parity checks compared every topic, channel ID, batch boundary,
-payload and timestamp against the Python reader on the source, canonical
-and ROBOTIS files. Rebuilding the canonical file preserved its SHA-256.
+chunks and 2,002,102,447 bytes. The integrity scan reads the indexed
+message stream and checks stored chunk CRCs. ROBOTIS has no chunk CRCs,
+so the table omits its integrity timing. Each one-second window starts at
+the recording's midpoint.
 
-Use the [ROBOTIS sample](#manipulation-footage-for-the-chunk-floor) or
+Use the [ROBOTIS sample](#robotis-reader-sample) or
 follow the [EgoDemo access instructions](./how-to/run-egosuite-hand-evaluation.md).
 The EgoDemo source is `EgoProStandard-body/mcap/Return Meeting Table Clutter to Place/08526909-8bd3-4f60-9765-75a0af9254d3.mcap`
 with SHA-256 `fa70f8de6b50f934af1e7b7c2f313a765f500fac074dc3df621507ce0bf5d49f`.
-Set `EGO_SOURCE` to the local file and allow 2 GB for the new canonical file.
+Set `EGO_SOURCE` to the local file and allow 4.2 GB for the canonical file
+and temporary payloads during the transform.
+The last command uses the downloaded ROBOTIS sample.
 
 ```bash
 mkdir -p data
@@ -147,23 +209,38 @@ write_canonical_episode(sys.argv[1], sys.argv[2])
 PYTHON
 uv run --locked python benchmarks/reader_benchmark.py \
   --input "$output_dir/ego-canonical.mcap" \
-  --topic /pose/head --topic /sensor/camera/head_left/video
+  --topic /pose/head --topic /sensor/camera/head_left/video --content-digest
+uv run --locked python benchmarks/reader_benchmark.py \
+  --input robotis-button-push-107.mcap --topic /joint_states --content-digest
 ```
 
 ### Recorded IMU and odometry
 
-These measurements compare two ways to read a numeric field with 0.2.2.
+These measurements compare two ways to read a numeric field.
 The first materializes `.messages` and calls `.to_numpy(field)`. The
 second calls `.to_numpy(field)` directly. Both open a fresh episode and
 read the channel. The script checks that the arrays agree.
 
-| Recorded ROS 2 field | Messages | Via objects (ms) | Direct (ms) |
+| Recorded ROS 2 field | Messages | Via objects (wall ms) | Direct (wall ms) |
 | --- | ---: | ---: | ---: |
-| IMU `linear_acceleration.x` | 144,706 | 3,149.65 | 209.52 |
-| Odometry `pose.pose.position.x` | 72,380 | 2,489.02 | 160.00 |
+| IMU `linear_acceleration.x` | 144,706 | 2,546.85 | 102.75 |
+| Odometry `pose.pose.position.x` | 72,380 | 2,145.74 | 50.32 |
+
+Use `--arrow` with one topic to time the same comparison for `to_arrow()`.
+The benchmark checks table values, schema and metadata before timing.
+For Odometry, the table contains log times and child frame IDs. Use
+`--field` to measure a nested numeric column.
+
+Reading the same 72,380 Odometry messages into Arrow took **49.23 ms**
+directly and **2,500.45 ms** via Python messages. An Arrow-only read
+extracts the child frame IDs without building numeric columns. Reading a
+single axis with `to_numpy` also decodes the other axes of the vector so
+subsequent reads on that channel can reuse them.
 
 The [campus drive](https://huggingface.co/datasets/OneLegend/av-campus-drives/tree/main/av-20261023T205524/bag)
-was a ROS 2 SQLite bag. The conversion copied each topic's CDR payloads
+was a ROS 2 SQLite bag with SHA-256
+`6a6759be9b7fef4611b264b8a76352cfad0f6ca7cd89af95ac292c41163c1128`.
+The conversion copied each topic's CDR payloads
 unchanged into a separate zstd MCAP, ordered by timestamp and row ID,
 using the recording timestamp for both MCAP times. The bag supplied type
 names only. The numeric projection matched dynamic decoding for all 37
@@ -175,17 +252,16 @@ gave identical values. No recordings are distributed with HFlow.
 uv run --locked python benchmarks/reader_benchmark.py \
   --input imu.mcap --topic /xsens/imu/data --field linear_acceleration.x
 uv run --locked python benchmarks/reader_benchmark.py \
-  --input odometry.mcap --topic /odometry/filtered --field pose.pose.position.x
+  --input odometry.mcap --topic /odometry/filtered --field pose.pose.position.x --arrow
 ```
 
-## Camera evidence: cold per-frame throughput (issue #365)
+## Camera evidence throughput
 
-`camera_frame_stats` measures blackout, freeze, luma, frame-difference,
-temporal-outlier, and broadcast-range evidence for every decoded frame. The
-implementation already shares one FFmpeg filter graph between those
-measurements and caches its instrument output, so this benchmark measures the
-remaining first-run cost rather than reintroducing the repeated decode removed
-by #175.
+The [full local pipeline](#full-local-pipeline) measures the automatic
+camera check. The benchmark below calls `camera_frame_stats` directly.
+This runs the full FFmpeg graph, including frame differences, temporal
+outliers and broadcast-range measurements for `camera_signal_quality`.
+With matching settings both checks share a single decode per camera.
 
 The script first transforms one deterministic synthetic episode, reports that
 time separately, then runs the check three times with a new workdir each time:
@@ -195,126 +271,80 @@ uv run python benchmarks/camera_frame_stats_benchmark.py
 # --quick uses a 3 s, 320x180 development fixture
 ```
 
-Measured on a Ryzen 9 8945H (8 cores/16 threads), 32 GB RAM, Linux x86_64, and
-FFmpeg `n8.1.2-50-g1a748fe2cd-20260901` at commit `050d145`:
-
-| phase | wall-clock | decoded frames | instrument cache |
-|---|---:|---:|---:|
-| transform to canonical | 3.510 s | - | - |
-| cold `camera_frame_stats` #1 | 4.897 s | 900 | 840.3 KB |
-| cold `camera_frame_stats` #2 | 4.940 s | 900 | 840.3 KB |
-| cold `camera_frame_stats` #3 | 4.797 s | 900 | 840.3 KB |
-
-The cold median is **4.897 s per camera** for 30 seconds of 1920x1080 video at
-30 FPS. All three runs decoded all 900 frames. This synthetic result matches
-the shape of the separately reported real Egocentric-10K control in #365:
-seconds per camera, stable across cold repetitions, and independent of whether
-the canonical H.264 arrived directly or through a JPEG transform.
+On the same Linux host as the telemetry benchmark, FFmpeg
+`n8.1.2-50-g1a748fe2cd-20260831` decoded all 900 frames in each run.
+The median cold check took **11.153 seconds** for 30 seconds of 1920×1080
+video at 30 fps. The transform took 8.403 seconds separately.
 
 ### Where the time goes
 
-`--profile-filters` runs one-variable FFmpeg controls against the same
-canonical MP4 to isolate the cost:
+With `--profile-filters` the script times individual FFmpeg filters
+on the same MP4. Each row is a separate run.
 
-| filter path | wall-clock |
+| Filter path | Wall time |
 |---|---:|
-| decode only | 0.422 s |
-| decode + `format=yuv420p` | 0.518 s |
-| decode + `blackframe` | 0.537 s |
-| decode + `freezedetect` | 0.508 s |
-| decode + `signalstats=stat=tout+brng` | 4.536 s |
-| complete shipped graph | 4.711 s |
+| Decode only | 1.118 s |
+| Decode + `format=yuv420p` | 1.597 s |
+| Decode + `blackframe` | 1.448 s |
+| Decode + `freezedetect` | 1.087 s |
+| Decode + `signalstats=stat=tout+brng` | 12.605 s |
+| Complete filter graph | 13.169 s |
 
-`signalstats` is the bottleneck, not H.264 decoding. The additional controls
-recorded in #365 found no repeatable gain from overriding FFmpeg's automatic
-filter threading, splitting the graph into parallel branches, or using NVDEC
-before the software-only evidence filters. A luma-only input is not equivalent
-either: FFmpeg's `BRNG` statistic deliberately evaluates the Y, U, and V
-planes, so removing chroma would silently weaken the recorded evidence.
+`signalstats` accounts for most of the filter time. Its `BRNG` statistic
+evaluates the Y, U and V planes. The [automatic camera check](./VIDEO_PRIMITIVES.md#automatic-camera-checks)
+needs only the mean luma from this filter and can compute it from Y alone.
 
-**Conclusion: keep the measurement path unchanged.** The tested changes do not
-produce a repeatable win without changing evidence or adding complexity that
-outweighs noise-level movement. The benchmark is the durable outcome: future
-FFmpeg releases or alternative instruments now have a reproducible baseline
-and must beat it while preserving every per-frame result.
-
-## Storage: per-frame JPEG vs canonical MCAP by GOP preset (issue #26)
+## Storage by GOP preset
 
 HFlow's transform re-encodes per-frame JPEG into in-band H.264 with GOP
 length matched to the read pattern.
 
-**Measured** (30 s synthetic episode, 2 cameras @ 15 Hz, 320x240,
-zstd chunks; baseline = the sum of the JPEG payload bytes, i.e. the storage
-floor of any per-frame-JPEG layout; reduction = canonical video payload vs
-that baseline):
+The 30-second synthetic episode contains two 320×240 cameras at 15 Hz.
+Both layouts use zstd compression. The reduction compares H.264 video
+payload bytes with the sum of the source JPEG payload bytes.
 
 | layout | file size | video payload | video reduction vs JPEG | transform time |
 |---|---|---|---|---|
 | per-frame JPEG payloads (baseline) | 6.11 MB | 6.11 MB | - | - |
 | source MCAP (JPEG in-band, as recorded) | 4.28 MB | 6.11 MB | - | - |
-| canonical MCAP, `gop_preset=vla` (1 s GOP) | 1.41 MB | 1.16 MB | **80.9%** | 0.7 s |
+| canonical MCAP, `gop_preset=vla` (1 s GOP) | 1.41 MB | 1.16 MB | **80.9%** | 0.6 s |
 | canonical MCAP, `gop_preset=world_model` (6 s GOP) | 1.29 MB | 1.01 MB | **83.5%** | 0.8 s |
 
-Observations:
+The synthetic images compress unusually well. Even the source MCAP
+is smaller than the sum of its JPEG payloads because zstd exploits
+repetition across frames. On the six-camera nuScenes recording below,
+the video payload reduction ranges from 48% to 50.5%. The longer GOP
+saves more space but increases the distance between seek points.
 
-- Synthetic test patterns exaggerate compression. Real footage below measures
-  a 48-51% reduction on the named recording.
-- Longer GOPs buy a few points more on top of short GOPs (fewer keyframes):
-  the storage side of the storage-vs-seek trade the presets encode.
-- The source MCAP row is itself smaller than its own JPEG payloads (4.28 vs
-  6.11 MB): zstd found redundancy *across* the synthetic JPEGs inside each
-  chunk. Real footage does not do that (see below: 512 MB file for 200 MB of
-  JPEG payloads); it is a fixture artifact, reported because hiding it would
-  overstate the H.264 gain.
+## Chunk fetches and throughput by layout
 
-## Reads: chunk fetches and throughput by chunk layout (issue #27)
-
-The stock MCAP writer interleaves every topic into every chunk, so a read of
-one topic pulls every topic's bytes. Per-topic chunking avoids that but costs a
-training sample one read per topic. HFlow's writer instead lays out topic
-*groups* time-major (cameras in one chunk stream, proprioception+actions in
-another), so a sample costs one read per group.
-
-**Measured**: three layouts holding identical messages (60 s episode,
-4 cameras @ 15 Hz + `/joint_states` @ 100 Hz, 800 KB chunks, same stock
-reader): **per-topic**, **interleaved** (the stock
-Python writer's single chunk builder, what most tooling writes today), and
-**topic-group** (ours).
+The [layout benchmark](../benchmarks/read_benchmark.py) writes the same
+60 s of content (four 15 Hz cameras and 100 Hz `/joint_states`) with
+800 KB chunk targets. Per-topic chunking gives each topic its own stream.
+The stock Python writer interleaves all topics into one stream. HFlow
+groups the cameras together and keeps state in separate chunks.
 
 Training-style samples (200 seeded 1 s windows, each reading all 4 cameras +
 state):
 
 | layout | fetches/sample | compressed MB fetched/sample | wall-clock (local) |
 |---|---|---|---|
-| per-topic | 5.04 | 0.963 | 2251 ms |
-| interleaved (stock python writer) | 1.11 | 0.537 | 821 ms |
-| topic-group (ours) | **2.08** | 0.830 | 1508 ms |
+| Per-topic | 5.04 | 0.963 | 855 ms |
+| Interleaved | 1.11 | 0.538 | 305 ms |
+| Topic-group | **2.08** | 0.830 | 570 ms |
 
-State-only scan (the full `/joint_states` stream, a curation/QC access
-pattern, x10):
+The state-only workload scans the full `/joint_states` stream ten times.
 
-| layout | fetches/scan | compressed MB fetched/scan | wall-clock (local) |
+| Layout | Fetches/scan | Compressed MB fetched/scan | Wall time (local) |
 |---|---|---|---|
-| per-topic | 3.00 | 0.437 | 310 ms |
-| interleaved (stock python writer) | 6.00 | 2.889 | 363 ms |
-| topic-group (ours) | **3.00** | **0.437** | 302 ms |
+| Per-topic | 3.00 | 0.437 | 76 ms |
+| Interleaved | 6.00 | 2.889 | 93 ms |
+| Topic-group | **3.00** | **0.437** | 74 ms |
 
-Observations:
-
-- Against the per-topic baseline, topic-group chunking gives **2.42x fewer
-  fetches** and 1.49x faster local reads on training samples. The
-  arithmetic ceiling at 4 cameras + 1 state topic is (4+1)/2 = 2.5x, and the
-  measurement sits near it.
-- The interleaved layout is *best* on full multi-view samples (every byte in
-  its chunks is needed) but pays 6.6x the bytes and 2x the fetches the
-  moment a read is selective: the state-only scan drags the entire video
-  stream through the reader. Topic-group is the only layout that is near-best
-  under **both** access patterns, which is the actual claim under test:
-  read layouts are tuned per consumer, and a corpus serves more than one
-  consumer.
-- Local wall-clock tracks bytes decompressed, not round trips. On object
-  storage, fetch count becomes more important because each fetch adds network
-  latency.
+Grouping used **2.42× fewer chunk fetches** and made local reads 1.50×
+faster than per-topic chunking on training samples. Interleaving performed
+best for multi-view samples. For the state-only scan it pulled 6.6× the
+bytes and twice the chunks of the grouped layout.
 
 ## Real footage: nuScenes mini scene
 
@@ -353,19 +383,13 @@ synthetic upper bound. Transform throughput on this box: the full 512 MB
 recording (decode 1,318 JPEGs, encode six H.264 streams, pass 312 MB of
 sensor data through) takes ~19-23 s per preset.
 
-### Reads, real footage, and a finding about grouping
+### Reads by grouping and chunk size
 
-The first run applied the **schema-default grouping** (cameras vs
-everything-else) blindly, and it made reads *worse* than per-topic: this
-recording's "everything else" is ~300 MB of point clouds and diagnostics, so
-`/imu` shared chunks with lidar and a full `/imu` scan dragged **230 MB**
-through the reader (vs 0.2 MB per-topic), while training samples fetched
-37.5 chunks/sample vs per-topic's 12.9. The result demonstrates why topics
-must be grouped by **shared read pattern**.
-Grouping is not a schema decision, and `TransformConfig.topic_groups` exists
-precisely to say so. The benchmark's `--grouping read-pattern` mode assigns
-bulk modalities (mean message size > 16 KB) to their own group; the default
-stays right for camera+proprio manipulation recordings.
+The [default layout](./FORMAT.md#topic-group-chunking) isolates large
+non-camera topics in `bulk`. In the benchmark, `--grouping schema-default`
+uses the transform's automatic grouping. `--grouping read-pattern` sets
+explicit non-camera groups using mean source payload size and the same
+16,384-byte cutoff.
 
 With read-pattern grouping, training samples (200 seeded 1 s windows, all six
 cameras + `/imu`):
@@ -379,9 +403,9 @@ cameras + `/imu`):
 | 5.41 MB flat | topic-group (read-pattern) | **3.08** | **12.32** |
 | **derived per group** (the default) | topic-group (read-pattern) | **3.79** | **11.21** |
 
-### Per-group derived targets: what they buy, and what they do not
+### Per-group chunk targets
 
-Chunk size stopped being a flat tuned constant. Each group's target is derived
+Each group's target is derived
 from the rate *that group* is written at and the read window its workload
 implies (`hflow.format.derived_chunk_size_bytes`): a read covering `W` seconds
 of a group written at `R` costs about `1 + R*W/C` fetches and `C + R*W` bytes,
@@ -398,69 +422,28 @@ Measured against the flat targets on the product they trade off:
 | **derived per group** (the default) | **42.5** |
 | 5.41 MB flat | 38.0 |
 
-Read that honestly: **the derived policy is not the minimum here.** It roughly
-halves the fetches of the 800 KB default it replaced (3.79 against 9.18) at
-1.7x the bytes, which is the trade worth making when round trips dominate --
-and it fetches the fewest bytes of any layout that gets under four fetches per
-sample. But a flat 5.41 MB measured better than it on both the product and the
-fetch count, because a flat target also lifts this recording's *state* group
-off the floor, and the training sample reads a state topic too. The same shows
-up in the full `/imu` scan: 16 fetches derived against 3 at flat 5.41 MB, for
-the same 4 MB.
+The derived layout selected 3.79 chunks per sample versus 9.18 with a
+flat 800 KB target, at 1.7× the bytes. A flat 5.41 MB target also increases
+the state chunk size on this recording. This brought the full `/imu` scan
+from 16 chunks to 3 for the same 4 MB. Use
+`TransformConfig(chunk_size_bytes=...)` to pin a target for a measured
+workload.
 
-It is still the default, for a reason that is about defaults rather than about
-this table: 5.41 MB is this recording's camera rate, not a principle. Shipping
-it as a constant would fit nuScenes and mis-fit the next corpus, which is the
-mistake the flat 800 KB default already made. The formula transfers; the
-number does not. If your workload is one recording you can measure, pin
-`TransformConfig(chunk_size_bytes=...)` and beat the default -- that is what
-the knob is for.
+With an 8 MB target, the grouped layout fetched 2.81× fewer chunks and
+3.21× fewer bytes per sample than per-topic chunking. The grouped reads
+took longer on local NVMe. The Python reader decompresses whole chunks
+for each read.
 
-The floor now has a second real measurement on a manipulation workload with a
-proprio-rate state stream. That result points lower than 800 KB on the
-fetches-times-bytes balance, while the nuScenes state group points higher; the
-same-run cross-check below shows that moving the global floor to 400 KB would
-trade one corpus's result for the other's rather than establish a better
-default.
+To reproduce the grouped rows, use `--chunk-size-bytes derived`, `800000`,
+`5411000` or `8000000`.
 
-Reproduce the default with `--chunk-size-bytes derived` against the same
-input; the flat rows reproduce at `800000`, `5411000` and `8000000`. A flat
-`5411000` is deliberately NOT the same layout as `derived`, which is what made
-an earlier version of this table wrong.
+## ROBOTIS reader sample
 
-Observations:
-
-- At a flat 800 KB, six 1600x900 cameras produce ~5.4 MB/s, so a 1 s window
-  spans ~7 camera chunks by sheer byte volume: fetch counts are byte-bound,
-  not layout-bound, and grouping buys only 1.41x. Chunk size is a tuned
-  parameter (docs/ARCHITECTURE.md); at 8 MB the layout effect dominates:
-  **2.81x fewer fetches and 3.21x fewer bytes** than the per-topic baseline.
-  The shipped derived default lands at **3.41x fewer fetches** than per-topic,
-  the best fetch ratio in this report, while fetching 0.90x its bytes.
-- The `/imu` scan under read-pattern grouping fetches 4 MB (vs 230 MB
-  naive-grouped, 322-344 MB interleaved); per-topic remains the optimum for
-  single-topic scans, as always.
-- Local wall-clock *inverts* here (grouped reads slower on NVMe despite
-  fewer fetches and bytes): the pure-Python reader decompresses whole chunks,
-  and big mixed chunks cost more per touch locally. On object storage the
-  round trips these tables count are the dominant term; the wall-clock
-  column is the least transferable number in this report, on real data as on
-  synthetic.
-
-## Manipulation footage for the chunk floor
-
-**Dataset**: episode 107 (`107/107_0.mcap`) from
-`RobotisAI/evButtonPush-260615-0-MCAP`, a public button-push manipulation
-corpus hosted on Hugging Face. The pinned MCAP is 75,946,038 bytes (75.9 MB)
-and records 11.6167 s with three compressed camera streams. Its schema-default
-state group contains `/arm/tactile_broadcaster/gpio_states`, `/joint_states`,
-`/leader/joint_states`, and `/tf`: 4,769,296 payload bytes, or **410.6 kB/s**
-over the episode. That is the low-rate camera + state/proprio workload missing
-from the original floor measurement, and directly satisfies #170's requirement
-that the state group be in the kilobytes-per-second range rather than
-megabytes-per-second.
-
-The recording is not redistributed here. Fetch the exact bytes used below:
+The [reader benchmark](#indexed-mcap-reads) uses the original 75,946,038-byte
+episode 107 from `RobotisAI/evButtonPush-260615-0-MCAP`. It contains three
+camera streams and ROS 2 telemetry. Use `reader_benchmark.py` on this
+recording. The layout and storage scripts require a canonical transform,
+which rejects this file's duplicate `rosbag2` metadata records.
 
 ```bash
 curl -fLo robotis-button-push-107.mcap \
@@ -468,79 +451,12 @@ curl -fLo robotis-button-push-107.mcap \
 # sha256 51bec431162844b2bb239f65ea158ea1030bb3fce5312ad81768978dc68f82c3
 ```
 
-Repository revision:
-`93a0ba73c6b82689696d9c4909b3b48af0294cf8`.
-
-To reproduce the floor sweep, rerun the manipulation benchmark above with
-`--chunk-size-bytes` set in turn to `200000`, `400000`, `800000`, `1600000`,
-`3200000`, and `derived`.
-
-### Floor sweep
-
-The sweep varies only the flat chunk target. The input episode, VLA GOP preset
-(1 s), schema-default grouping (cameras vs state), 200 seeded 1 s training
-windows, and state-only scan are held fixed. The derived row uses the shipped
-800 KB floor; on this recording it produces the same grouped layout as the
-flat 800 KB row.
-
-| chunk target | topic-group fetches/sample | compressed MB/sample | fetches x MB |
-|---|---:|---:|---:|
-| 200 KB flat | 5.58 | 0.550 | 3.07 |
-| 400 KB flat | 3.80 | 0.729 | **2.77** |
-| 800 KB flat | 2.88 | 1.128 | 3.25 |
-| 1.6 MB flat | 2.48 | 1.937 | 4.80 |
-| 3.2 MB flat | 2.23 | 3.360 | 7.49 |
-| **derived per group** (800 KB floor) | **2.88** | **1.128** | **3.25** |
-
-The 400 KB point is the best measured flat target on the balanced
-fetches-times-bytes product, but it is not a free improvement: training fetches
-rise from 2.88 to 3.80 and the full `/joint_states` scan rises from 7 to 13
-chunk fetches. Because round trips are the expensive term on object storage,
-that trade needs a cross-workload check before it can become a default.
-
-### Same-run floor comparison
-
-To isolate the floor itself, both recordings were rerun in one GitHub Actions
-Ubuntu 24.04 job with Python 3.14, the same source commit, VLA GOP preset, 200
-seeded 1 s windows, and unchanged grouping for each corpus. The candidate run
-changed only `MINIMUM_DERIVED_CHUNK_SIZE_BYTES`: shipped 800 KB versus 400 KB.
-nuScenes keeps its documented read-pattern grouping; the manipulation episode
-keeps schema-default camera + state grouping.
-
-| corpus | derived floor | fetches/sample | compressed MB/sample | fetches x MB | state-scan fetches |
-|---|---:|---:|---:|---:|---:|
-| manipulation | **800 KB (shipped)** | **2.88** | 1.128 | 3.25 | **7** |
-| manipulation | 400 KB candidate | 3.77 | **0.730** | **2.75** | 13 |
-| nuScenes | **800 KB (shipped)** | **3.77** | 11.169 | **42.11** | **16** |
-| nuScenes | 400 KB candidate | 4.01 | **11.101** | 44.52 | 21 |
-
-**Conclusion: keep the 800 KB floor.** Lowering it to 400 KB improves the
-balanced training product by about 15.3% on this manipulation episode, but
-increases its training round trips by about 31% and nearly doubles selective
-state-scan fetches. The same change also regresses both the balanced product
-and fetch counts on the nuScenes cross-check. Neither fixed value dominates
-across the two measured corpus shapes and access patterns.
-
-Replacing the floor with a new adaptive rule would need another measured
-signal beyond the group byte rate and read window already used by the derived
-formula. Two recordings do not justify inventing that signal. Keeping 800 KB
-preserves the current behavior and leaves `TransformConfig(chunk_size_bytes=...)`
-as the explicit tuning path for a corpus whose workload has been measured.
-`TRANSFORM_BEHAVIOR_VERSION` therefore does not change.
-
 ## Provenance
 
-The synthetic storage and read tables and the original nuScenes tables were recorded on the
-development box (local NVMe, Linux) and were included in the initial public
-repository snapshot (`6ab6ef9`). The issue #170 manipulation sweep and the
-same-run 800 KB versus 400 KB comparison were measured on GitHub Actions
-Ubuntu 24.04 with Python 3.14. Those new rows compare fetch counts and
-compressed bytes; wall-clock values are deliberately not compared across
-machines.
+The synthetic benchmarks use local storage on Linux. The nuScenes
+measurements use local NVMe on Linux. Compare chunk counts and compressed bytes across machines.
+Wall time depends on the host.
 
-ffmpeg is the build recorded in each transformed episode's `provenance/v1`;
-seeds and fixture parameters are constants at the top of each script.
-Deterministic fixture and encoder settings make the storage tables
-reproducible byte-for-byte, while read wall-clock values remain subject to
-machine noise. The real recordings are fetched, never vendored; their sha256
-values are pinned above.
+Transformed episodes record the FFmpeg build in `provenance/v1` when
+transcoding. The scripts specify the random seeds and fixture parameters.
+The recordings are external to the repository.

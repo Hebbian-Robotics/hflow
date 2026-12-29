@@ -17,6 +17,7 @@ robot or human -> MCAP -> HFlow steps -> canonical MCAP -> Parquet SQL -> manife
 | Tool or format | Its role | HFlow's role |
 | --- | --- | --- |
 | **MCAP** | Standard container for timestamped multimodal messages | Reads source episodes and writes the canonical episode convention used downstream |
+| [**MCAP Tools**](https://github.com/Hebbian-Robotics/mcap-tools) | Grouped writing, indexed reads, integrity checks, video codecs and numeric ROS 2 decoding | [Selects readers and fields](./ARCHITECTURE.md#language-choice), aligns clocks and defines episode conventions |
 | **Airflow 3** | Scheduling, task state, retries, logs, and operator UI | Generates and deploys DAGs from the same Python pipeline used in local development |
 | **Foxglove and Rerun** | Interactive inspection of synchronized video and state streams | Writes standard MCAP that these tools can open without an HFlow-specific viewer |
 | **Parquet** | Portable columnar storage | Stores append-only catalog facts, curated manifests, and portable dataset snapshots |
@@ -28,26 +29,21 @@ robot or human -> MCAP -> HFlow steps -> canonical MCAP -> Parquet SQL -> manife
 
 ## MCAP is the episode boundary
 
-HFlow v1 accepts standard MCAP and writes standard MCAP. The
+HFlow reads and writes standard MCAP. The
 [canonical episode convention](./FORMAT.md) narrows how files are laid out so
 camera video, state streams, metadata, and provenance remain together while
 common readers still work unmodified.
 
-Accepting standard MCAP is not the same as accepting every standard MCAP. v1
-transcodes JPEG and PNG camera images. For H.264 already encoded as
-`foxglove.CompressedVideo`, it can also prepend a missing access-unit delimiter
-(AUD) without re-encoding: one message already supplies one access-unit
-boundary, and every existing video byte stays untouched after the six-byte
-delimiter. Messages that already contain an AUD still pass through byte for
-byte. Other canonical-video violations are refused with the reason because the
-provenance stamp asserts the output conforms. Run `hflow doctor` against a
-source file to see the gaps before you ingest it; a missing-AUD finding is the
-one video constraint the built-in transform repairs.
+The transform encodes JPEG and PNG camera images as H.264 in protobuf
+`foxglove.CompressedVideo` messages. Existing [H.264 streams](./FORMAT.md#in-band-video)
+keep their protobuf or ROS 2 CDR encoding. HFlow can prepend a missing
+access-unit delimiter without re-encoding the video. Check the
+[input requirements](./how-to/write-a-converter.md#required-input-contract)
+before ingest. Run `hflow doctor` on the canonical output.
 
-The convention is not a proprietary file format. Non-camera messages retain
-their original schemas, encodings, payloads, and timestamps. Camera streams
-use the ecosystem-standard `foxglove.CompressedVideo` schema so video stays
-in-band and directly inspectable.
+Non-camera messages retain their schemas, encodings and payloads. Topic
+names and MCAP log and publish times stay unchanged unless you configure
+topic mappings or clock offsets.
 
 ## Airflow is the scheduled runtime, not the programming model
 

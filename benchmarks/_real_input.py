@@ -1,23 +1,6 @@
-"""Shared real-footage input handling for the benchmark scripts.
+"""Discover camera and state topics for storage_benchmark and read_benchmark.
 
-The synthetic fixtures answer "do the mechanisms behave as designed"; a
-real recording answers "what do the numbers look like on real
-content". Both benchmark scripts accept ``--input <mcap>`` and use the
-helpers here to discover the camera and state topics of an arbitrary
-recording instead of assuming the synthetic fixture's layout.
-
-The reference real inputs are not redistributed. Fetch the nuScenes sample:
-
-    curl -fLo nuscenes-mini-sample.mcap \
-        https://mcap-proxy.lichtblick.workers.dev/NuScenes-v1.0-mini-scene-sample.mcap
-
-nuScenes v1.0-mini scene sample as converted by nuscenes2mcap and hosted by
-the Lichtblick project. License: CC BY-NC-SA 4.0 (non-commercial research).
-Attribution: "Adapted from nuScenes dataset. Copyright 2020 nuScenes."
-
-Issue #170 also uses one manipulation episode from RobotisAI's public MCAP
-corpus, pinned to an immutable repository revision. The URL and checksum are
-constants below so the exact camera + proprio recording can be reproduced.
+For recording sources, checksums, attribution and commands see docs/BENCHMARKS.md.
 """
 
 from dataclasses import dataclass
@@ -27,21 +10,6 @@ from mcap.reader import make_reader
 from mcap.summary import Summary
 
 from hflow.format import CAMERA_SCHEMA_NAMES
-
-NUSCENES_SAMPLE_URL = (
-    "https://mcap-proxy.lichtblick.workers.dev/NuScenes-v1.0-mini-scene-sample.mcap"
-)
-NUSCENES_SAMPLE_SHA256 = "089b5be708d2536a8c7e341f4d2b62dc618a581525e4db8d15c93ec5ce446547"
-NUSCENES_ATTRIBUTION = "Adapted from nuScenes dataset. Copyright 2020 nuScenes."
-
-ROBOTIS_BUTTON_PUSH_SAMPLE_REVISION = "93a0ba73c6b82689696d9c4909b3b48af0294cf8"
-ROBOTIS_BUTTON_PUSH_SAMPLE_URL = (
-    "https://huggingface.co/datasets/RobotisAI/evButtonPush-260615-0-MCAP/"
-    f"resolve/{ROBOTIS_BUTTON_PUSH_SAMPLE_REVISION}/107/107_0.mcap?download=true"
-)
-ROBOTIS_BUTTON_PUSH_SAMPLE_SHA256 = (
-    "51bec431162844b2bb239f65ea158ea1030bb3fce5312ad81768978dc68f82c3"
-)
 
 # The training-sample "state" analog, in preference order: proprioception-like
 # telemetry first, densest non-camera topic as the fallback.
@@ -76,12 +44,8 @@ SMALL_STATE_MESSAGE_BYTES = 16_384
 def plan_topic_groups(path: Path, camera_topics: list[str]) -> dict[str, str]:
     """A read-pattern ``topic_groups`` assignment for a real recording.
 
-    The canonical default (cameras vs everything-else) assumes a manipulation
-    robot's layout: cameras plus small proprio channels. A sensor-heavy
-    recording (lidar/radar point clouds, grids) breaks that assumption -- the
-    rule is to group topics that SHARE A READ PATTERN, so bulk
-    modalities get their own group here, approximated by mean message size.
-    One decode-free pass over the file.
+    Compute explicit non-camera group overrides from source payload sizes
+    in one pass without decoding. The cutoff matches the transform default.
     """
     payload_bytes: dict[str, int] = {}
     message_counts: dict[str, int] = {}

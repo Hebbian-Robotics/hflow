@@ -1,3 +1,4 @@
+import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ def numbered_h264_episodes(tmp_path_factory: pytest.TempPathFactory) -> dict[int
     assert len(packets) == frame_count
 
     episodes: dict[int | None, Path] = {}
-    for lost_idr in (None, 100):
+    for lost_idr in (None, 60, 100):
         raw_path = directory / f"raw_{lost_idr}.mcap"
         canonical_path = directory / f"canonical_{lost_idr}.mcap"
         with ProtobufWriter(str(raw_path)) as writer:
@@ -189,6 +190,31 @@ def test_frames_omit_undecoded_ticks_without_shifting_later_samples(
     assert max(sampled_ticks) >= int(120 * fps / 30)
     for frame in frames:
         assert abs(_number_in_frame(frame.path) - _source_frame_number(frame.log_time_ns)) <= 1
+
+
+@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
+@pytest.mark.parametrize(("lost_idr", "expected_samples"), [(None, [0, 60, 120]), (60, [0, 121])])
+def test_default_contact_sheet_matches_independently_sampled_frames(
+    numbered_h264_episodes: dict[int | None, Path],
+    tmp_path: Path,
+    lost_idr: int | None,
+    expected_samples: list[int],
+) -> None:
+    from hflow import App
+    from hflow.ffmpeg import contact_sheet
+
+    app = App("contact-sheet", data_root=tmp_path / "data")
+    report = asyncio.run(app.test(numbered_h264_episodes[lost_idr], verbose=False))
+    assert report.check("camera_frame_stats").result is not None
+    (media,) = report.enrichments
+    assert media.result is not None, media.error
+    with Episode(report.canonical_path) as episode:
+        frames = episode.frames(_NUMBERED_VIDEO_TOPIC, fps=0.5)
+        # Losing keyframe 60 removes the two-second tile. The next tick
+        # still samples message 120, now carrying original picture 121.
+        assert [_number_in_frame(frame.path) for frame in frames] == expected_samples
+        reference = contact_sheet(frames, tmp_path / "reference.jpg")
+    assert media.result.artifacts[_NUMBERED_VIDEO_TOPIC].read_bytes() == reference.path.read_bytes()
 
 
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")

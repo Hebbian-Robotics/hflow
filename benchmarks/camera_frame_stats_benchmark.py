@@ -1,4 +1,7 @@
-"""Benchmark cold ``camera_frame_stats`` throughput on canonical 1080p30 video.
+"""Benchmark direct ``camera_frame_stats`` calls on canonical 1080p30 video.
+
+This exercises the full graph shared with signal quality. Use
+``pipeline_benchmark.py`` for the automatic camera check.
 
 The default fixture is one deterministic 30-second, one-camera episode. Its
 JPEG-to-H.264 transform is timed separately, then every check repetition gets

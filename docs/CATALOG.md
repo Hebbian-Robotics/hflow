@@ -71,17 +71,9 @@ next to the verbatim `error_type` and `message` rather than in place of them;
 anything unrecognized is `infrastructure`, never an accusation against the
 recording.
 
-`source-unsupported` was added after `ingest_failures` already existed in
-deployed catalogs. Rows written before an ingest binary carrying this change
-keep whatever kind that binary assigned at write time -- a content refusal
-recorded as `infrastructure` by an older binary is not retroactively
-reclassified, because the ledger is append-only and nothing rewrites past
-rows. An operator draining an old ledger by kind should expect
-`infrastructure` rows from before the cutover to include content refusals
-alongside genuine infrastructure trouble; `error_type` and `message` remain
-the ground truth for any row, which is exactly why they are kept verbatim
-next to the heuristic. Only rows written by an ingest binary that already
-raises `SourceNotConforming` (see below) can carry `source-unsupported`.
+The ledger preserves the classification assigned at write time. For a
+content refusal, check the original `error_type` and `message` as well as
+`failure_kind`. Ingest records `SourceNotConforming` as `source-unsupported`.
 
 These durability rules govern writes:
 
@@ -106,13 +98,21 @@ These durability rules govern writes:
   filters read the latest row per episode, selecting on it answers "whose work
   is the current answer" rather than "which runs ever touched this".
 
-One timestamp per append: every file of one `(episode_id, run_fingerprint)`
-carries the episodes file's `recorded_at` (its create-if-absent is the
-atomic commit). The winner force-aligns the dependent tables after
-committing, and a replayed append re-checks and heals any dependent a
-crashed earlier attempt left with a stale timestamp -- so concurrent
-duplicate appends and retried tasks converge instead of stitching two runs'
-rows together.
+An append opens a private DuckDB connection on its first query and reuses
+it for lookup, replay checks and writing. It uses at most four DuckDB threads
+and respects a lower setting. The connection closes when the append ends.
+
+Every table file in an append carries the same `recorded_at` timestamp.
+The writer creates the five dependent files first. Creating the `episodes`
+file commits the append. The winner repairs only the dependent files that
+already existed, since a concurrent writer or crashed attempt may have
+given them a different timestamp. Replaying a committed append repairs
+any remaining mismatch.
+
+`App.process` reuses the canonical file's content ID for the append when
+the local device, inode, size, modification time and status change time
+still match. A change during a check or enrichment triggers a fresh hash.
+A standalone `Catalog.append_episode` always hashes the file it receives.
 
 ### Occurrences and delayed retries
 
@@ -144,28 +144,16 @@ produces a different outcome, that different content still gets its own append.
 Do not reuse an id across fresh executions that may return to an older outcome.
 The scheduler's provenance-only `orchestrator_run_id` is not used as this token.
 
-This is a change to append identity semantics, with no Parquet schema change:
-catalog format version 1 remains readable, existing first-occurrence hashes
-remain valid, and historical timestamps are never advanced. Upgrade all writers
-to obtain these recurrence semantics; old writers still deduplicate globally.
-Already suppressed executions cannot be recovered from the catalog; rerun the
-checks to record current state. Implicit appends now scan episode history
-(including syncing the bucket mirror); explicit ids avoid this scan. This is
-not a globally serialized execution log: concurrent different outcomes retain
-the existing `recorded_at`/fingerprint ordering and require synchronized clocks
-for meaningful cross-worker time ordering.
+Implicit appends scan episode history, including syncing the bucket mirror.
+Explicit execution IDs avoid this scan. Concurrent outcomes are ordered by
+`recorded_at` and fingerprint. Synchronize worker clocks
+to keep time ordering meaningful.
 
 ## Querying
 
-HFlow uses DuckDB 2.0. When upgrading from DuckDB 1.x, review saved SQL:
-`~` and `!~` now match anywhere in a string, and list lambdas use
-`lambda value: expression` syntax. Some expressions can return different
-results without an error. See the [DuckDB migration guide](https://duckdb.org/docs/2.0/operations_manual/migration.html)
-for the full list. Existing DuckDB database files open in 2.0, but databases
-created with its default format cannot be opened by older DuckDB versions.
-HFlow's catalog is stored as Parquet files.
-Python callers using DuckDB relations must also replace relation `fetchone()`
-calls. See the [DuckDB Python migration guide](https://duckdb.org/docs/2.0/clients/python/migration.html).
+HFlow stores the catalog as Parquet and queries it with DuckDB 2.0.
+The `~` and `!~` operators match anywhere in a string. For list lambdas
+use `lambda value: expression`.
 
 ### Explore in DuckDB UI
 

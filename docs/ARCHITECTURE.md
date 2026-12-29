@@ -1,58 +1,16 @@
 # HFlow architecture for Physical AI data pipelines
 
-HFlow applies a production data-pipeline architecture to multimodal physical-AI data from human egocentric collection, robot teleoperation, autonomous policy rollouts, and other sensor-rich sources.
+HFlow turns landed MCAP recordings into canonical episodes, quality
+measurements and Parquet manifests. The [SDK and CLI](./RUNTIME.md) run
+the pipeline in-process or submit it to Airflow. Collection systems trigger
+ingest explicitly. Downstream consumers own loading and training.
 
-Early design work was partly inspired by Dyna Robotics'
-["Training Dyna-2 at million-hour scale, repeatably"](https://www.dyna.co/research/dyna-2-infrastructure)
-(Aug 2026). HFlow is an independent project with its own public format,
-interfaces, implementation, and measured defaults.
-
-The governing trade: **democratize the architecture, defer the optimizations.**
-
-## Implementation status
-
-This table is the short version of where the implementation stands relative to the full
-architecture at production scale. **Implemented**
-means the capability exists in this repository at small scale; **simplified**
-means HFlow preserves the interface or intent with a single-tenant design;
-**deferred** means possible future work, not a release commitment; and **out of
-scope** means it is deliberately not part of this repository.
-
-| Area | Production need | HFlow today | Status |
-|---|---|---|---|
-| Lifecycle boundary | Collection through training-batch loading | Starts from landed MCAP files and ends at curated MCAP plus a Parquet manifest; data-collection systems and training/loading are not included | **Partial by design** |
-| Input formats and triggering | Multiple collection formats and durable event-driven triggering | The pipeline consumes MCAP; a first-party LeRobot Dataset v3 importer converts its supported video/state/action subset to canonical MCAP. Runs are triggered explicitly through the SDK/CLI or Airflow API; there is no bucket/filesystem watcher | **Simplified; more importers deferred** |
-| Canonical episode format | Random access, efficient video, workload-aware reads, and provenance | A standard-MCAP convention with GOP presets, topic-group chunking, and version stamps; interoperability with standard readers is tested | **Implemented** |
-| Ingestion graph and gates | Transformation, quality-check, and enrichment stages with selectable run profiles and failure policy | The stage graph, profiles, quarantine gates, local Compose runtime, and bring-your-own Airflow bundle are implemented | **Implemented at small scale** |
-| Checkpoint and replay | Durable pipeline state, checkpointable runs, replay, artifact sharing, and selective reprocessing | Durable outputs, a sync completion marker, versioned catalog facts, stage-profile reruns, and explicit selection of registered steps with catalog-aware outstanding-work planning; no general content-addressed checkpoint for every step artifact | **Partial; general artifact checkpoints deferred** |
-| Per-step compute | Resource and worker allocation tailored to each step | `requires=` records intent and puts cheaper steps first; it does not yet route tasks to heterogeneous worker pools or probe GPU/model-service health | **Deferred** |
-| Batch scheduling | Byte-balanced batches and staggered starts within infrastructure limits | First-fit-decreasing byte balancing and deterministic stagger are implemented; joint resource optimization is not | **Simplified; optimizer deferred** |
-| Catalog and curation | Low-latency writes, analytical queries, and efficient training manifests | Parquet catalog plus DuckDB SQL and Parquet manifests; no database/CDC/warehouse stack and no training dataloader | **Simplified; training loader out of scope** |
-| Corpus caching and fleet orchestration | Distributed cache warming and topology-aware training orchestration | No distributed corpus cache, cache warmer, Slurm/Ansible fleet layer, or topology-aware training orchestration | **Out of scope** |
-| Model-based enrichment | Production labels, captions, and segmentations | Hooks, frame/contact-sheet helpers, hosted checks for selected fixed methodologies, and examples for caller-supplied models and prompts | **Extension surface implemented; general model serving out of scope** |
-| Product/tenancy | Isolation, identity, and access control for multiple teams | One open-source, single-tenant workspace with no accounts, RBAC, or hosted control plane | **Simplified; hosted control plane is only a future direction** |
-
-The detailed sections below explain why each simplification was made. The
-remaining scale mechanisms are collected in [The scale path](#the-scale-path);
-the issue tracker, rather than this document, is the source of truth for work
-that is actually scheduled.
-
-## Design tenets
-
-1. **Evidence, not verdicts.** Quality checks record measurements, timestamped observations, intervals, and tags. Pass/fail policy belongs to the consumer at curation time, never hardcoded into the corpus.
-2. **Standard formats at every boundary; no captive UIs.** Episodes are standard MCAP (Foxglove/Rerun open them), runs are standard Airflow DAGs (Airflow's UI shows them), and the catalog, manifests, and dataset snapshots are Parquet (DuckDB/pandas/anything reads them). The optional workspace server (`hflow serve`, shipped separately as `hflow-server`) exposes these same surfaces through a documented REST API and can serve separately supplied UI assets; no frontend ships today. The system is extensible without touching our code.
-3. **Your code stays your code.** Transformations, checks, and enrichments are plain Python functions in the user's own environment. Existing processing code plugs in through small adapters rather than being rebuilt inside a framework.
-4. **Ship code only where it earns its place.** Either the canonical format forces bridging (video lives in-band; nothing can read it without our accessors) or the code encodes a painfully-rediscoverable pitfall. We ship no client wrappers around things users already know (`openai`, `subprocess.run(["ffmpeg", ...])`); the examples are the documentation.
-5. **Coarse-grained steps.** One task processes one episode or one batch and runs for seconds to minutes. Hot loops live inside a task, never across tasks.
+Each [workspace](./HOSTING.md#the-workspace) has one data root. Pipeline
+steps run in the user's Python environment and exchange references to
+durable outputs. The SDK uses [MCAP Tools](https://github.com/Hebbian-Robotics/mcap-tools)
+for [indexed reads, numeric decoding and writing](#language-choice).
 
 ## The data lifecycle
-
-The pipeline follows a four-stage lifecycle: collection into durable storage,
-ingestion into training-ready episodes, curation for a particular use, and
-loading by the downstream consumer. HFlow applies this lifecycle to physical-AI
-episode data regardless of who or what generated it: human-worn sensors, a
-teleoperated robot, an autonomous policy, or another multimodal collection
-system.
 
 ```
 Landed MCAP (local directory or bucket)
@@ -66,8 +24,6 @@ Ingest in-process or with Airflow
              ▼
        Parquet catalog ──► DuckDB SQL ──► manifest ──► downstream loader
 ```
-
-HFlow starts with landed recordings and produces versioned episodes, quality evidence and a manifest. The consumer owns loading and training.
 
 ### Landing and triggering
 
@@ -93,16 +49,11 @@ conventions for efficient reads and reproducible processing:
    seek per sample → short GOPs), world-model training reads long contiguous sequences (amortizes
    keyframes → long GOPs). HFlow exposes GOP as a writer preset keyed to model class because the
    best value depends on the training workload.
-2. **Topic-group chunking.** Per-topic layouts make one training sample cost a read per topic,
-   while the stock Python writer's one interleaved chunk stream makes selective state reads fetch
-   unrelated camera bytes. HFlow instead groups topics that share a read pattern and writes each
-   group time-major: cameras interleaved in one chunk stream, proprioception + actions in another,
-   never sharing a chunk. A sample then costs one read per *group*: an added camera costs no extra
-   fetch. The generic mechanism lives in the shared
-   [`mcap-tools`](https://github.com/Hebbian-Robotics/mcap-tools) Rust core,
-   accessed through the `hebbian_mcap` Python bindings. Chunking changes write order, not the format, so
-   **any conforming MCAP reader
-   (Foxglove, Rerun, the stock `mcap` package) reads our files unmodified.**
+2. **Topic-group chunking.** The default groups separate cameras, large
+   non-camera messages (`bulk`) and smaller signals (`state`). This lets
+   indexed state reads skip video. `TransformConfig.topic_groups` overrides
+   the assignment per topic. A time window can span several chunks in each
+   group. See the [layout rules](./FORMAT.md#topic-group-chunking).
 3. **Version stamps.** HFlow stamps every canonical episode with `schema_version`,
    `pipeline_version` (a content hash of the step configuration that produced it), and
    `robot_software_version` (from the source recording's metadata, when present). The corpus is
@@ -113,7 +64,7 @@ The remaining details are HFlow design decisions:
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| How H.264 sits in MCAP | [`foxglove.CompressedVideo`](https://docs.foxglove.dev/docs/sdk/schemas/compressed-video) messages (Annex B, SPS/PPS on every keyframe, no B-frames) | Uses the ecosystem-standard encoding that Foxglove and Rerun visualize directly |
+| Camera messages | [`foxglove.CompressedVideo`](https://docs.foxglove.dev/docs/sdk/schemas/compressed-video) protobuf for transcoded images. Existing [H.264 streams](./FORMAT.md#in-band-video) retain their protobuf or ROS 2 CDR encoding. | Keeps the compressed video in the episode and preserves pass-through message fields |
 | Where stamps and episode semantics live | MCAP Metadata records (task, operator, success label, embodiment, version stamps); Attachments for calibration/URDF | Keeps the episode self-contained and viewer-inspectable |
 | Compression codec | zstd chunks | Uses the MCAP ecosystem default |
 | Numeric parameters (GOP seconds, chunk sizes) | Configurable, with measured defaults | [The benchmark report](./BENCHMARKS.md) publishes the measurements and tradeoffs |
@@ -121,23 +72,19 @@ The remaining details are HFlow design decisions:
 On-disk identifiers (metadata record names, channel naming) are neutral and format-versioned: they never embed the project name, so stored data is independent of branding.
 
 HFlow aligns source clocks, maps topics and selects groups for each episode.
-It passes the resulting messages to `hebbian-mcap` in one `write_merged` call.
-The Rust writer orders the batch by log time and output topic, preserves input
-order within ties, and serializes each group into MCAP chunks. This ordering
-affects the episode's content ID. HFlow owns derived targets, episode schemas,
-transformations and provenance.
+It sorts message headers by log time and output topic, preserving input
+order within ties. This ordering affects the episode's content ID. HFlow
+feeds the payloads in that order to the Rust writer in `hebbian-mcap`,
+which serializes each group into MCAP chunks.
+
 The shared package also owns `CompressedVideo` encoding, reading and payload
 replacement for protobuf and ROS 2 CDR channels, H.264 inspection and optional
-camera-to-MP4 export. `hflow.mcap_video` adapts HFlow media limits to that exporter.
+camera-to-MP4 export. Ingest inspects one picture per message and stages the
+original bytes unless a missing access unit delimiter needs repair.
+`hflow.mcap_video` adapts HFlow media limits to that exporter.
 Codec dependencies remain behind the `video` extra.
-We maintain both repositories; coordinated changes to `mcap-tools` are welcome.
-Update the pinned package version in `pyproject.toml` and refresh `uv.lock`
-together after publishing its wheels. Supported platforms install prebuilt wheels
-without a Rust toolchain. Rust is needed when developing the dependency's native
-implementation from source. The package is exempted from the development
-minimum-release-age delay because we maintain and validate its releases ourselves.
-
-**Acceptance test for every file the pipeline writes: it opens cleanly in Foxglove and Rerun.**
+Supported platforms install prebuilt wheels. See the
+[contributor guide](../CONTRIBUTING.md) for dependency updates.
 
 The full normative convention lives in [FORMAT.md](./FORMAT.md).
 
@@ -156,33 +103,49 @@ The built-in transform preserves state samples at their source rates.
 `TransformConfig` controls video encoding, topic groups, and chunking.
 To align signals on a common grid, call `hflow.to_grid` in an `@app.derive`
 function. The transform writes its result as a new, versioned channel.
+Grid points are anchored to the Unix epoch. For fractional nanosecond
+steps, HFlow rounds each point to the nearest nanosecond, breaking ties
+toward the even timestamp. NumPy computes the grid in blocks, resetting
+the fractional phase from the exact step at each boundary. Steps outside
+the integer range use exact fractions directly. Linear interpolation uses
+local time offsets to keep adjacent nanoseconds distinct. Quaternion interpolation
+(`policy="slerp"`) aligns signs before interpolating along the shortest arc.
+
 An `@app.transform` override supplies any derived channels itself when
 calling `hflow.write_canonical_episode`.
 
+Canonicalization needs the final payload sizes to choose topic groups
+and chunk targets. Each output has a 96 MiB budget for staged payloads,
+including 32 MiB reserved for messages of 1 KiB or less. Excess payloads
+go to a temporary file beside the output. HFlow buffers writes in 1 MiB
+blocks and flushes before reading data that may still be buffered.
+Message headers still scale
+with the number of messages. Reader batches, writer chunks and the encoded
+H.264 output of one camera also contribute to peak memory.
+
+Allow local space for the canonical file and the staged payloads, which
+can approach the total uncompressed message size. For JPEG or PNG input,
+allow additional space for one camera's compressed images. After checking
+the source, HFlow feeds those images to FFmpeg from a temporary file.
+Each output releases its temporary files on success or exception.
+See the [canonicalization benchmark](./BENCHMARKS.md#canonicalization).
+
 ### Steps and resources
 
-Each DAG step should get resources matched to its own requirements. In HFlow,
-a step can declare `requires={"gpu"}`; the current implementation uses that
-declaration to order plain steps before resource-declaring steps. It does
-**not** yet probe model-service health or GPU visibility, or route individual
-steps to heterogeneous Airflow worker pools. A bring-your-own Airflow
-deployment must currently arrange those resources outside HFlow.
+Steps without declared resources run before steps with requirements such
+as `requires={"gpu"}`. The deployment supplies those resources. HFlow
+does not probe GPU availability or route steps to specific worker pools.
 
 ### Batching
 
-HFlow ships simple versions of two scheduler-protecting mechanisms in v1: a planning task runs
-first-fit-decreasing over file sizes into near-equal-byte groups for mapped tasks (file sizes
-vary widely and unbalance workers), and batch starts are spaced by a configurable stagger
-interval (deterministic even spacing, which desynchronizes identical steps at least as well as
-random jitter and reproduces exactly). These controls prevent uneven files and synchronized task
-starts from overwhelming workers or the scheduler. Joint optimization of worker counts against
-network, I/O, and database constraints stays on [the scale path](#the-scale-path).
+Airflow groups files by size using first-fit decreasing. A configurable
+interval staggers batch starts deterministically to spread out worker load.
 
 ### Deployment modes
 
-Airflow cannot be a normal pip dependency: its own maintainers state unconstrained installs "will not work from time to time," and its ~128-package footprint would collide with users' ML stacks. The SDK is therefore dependency-light and *provisions or targets* a runtime rather than importing one:
+Airflow runs separately from the SDK. HFlow supports two deployment modes.
 
-1. **Docker mode (default).** `hflow up` renders a Compose bundle: Airflow 3.x services + Postgres on LocalExecutor (apiserver, scheduler, dag-processor, triggerer; no separate worker container). The data root is a host directory mounted into the containers, or an object-store prefix (`s3://`, `gs://`, Azure) the tasks talk to natively (see [the runtime guide](./RUNTIME.md)). The SDK generates a private DAG-bundle directory (Airflow 3's `dag_bundle_config_list`) and pre-sets the configuration that traps newcomers (`dags_are_paused_at_creation=False`, examples off, object-storage-backed XCom so large accidental returns never hit the metadata DB).
+1. **Docker mode (default).** `hflow up` renders a Compose bundle: Airflow 3.x services + Postgres on LocalExecutor (apiserver, scheduler, dag-processor, triggerer; no separate worker container). The data root is a host directory mounted into the containers, or an object-store prefix (`s3://`, `gs://`, Azure) with a worker-local mirror (see [the runtime guide](./RUNTIME.md)). The SDK generates a private DAG-bundle directory (Airflow 3's `dag_bundle_config_list`) and pre-sets the configuration that traps newcomers (`dags_are_paused_at_creation=False`, examples off, object-storage-backed XCom so large accidental returns never hit the metadata DB).
 2. **Bring-your-own Airflow.** `hflow deploy` emits the same DAG bundle as plain files plus a light runtime package for an existing deployment (Astronomer, MWAA, Cloud Composer, self-managed); the data root is either an absolute filesystem path visible on every worker or an object-store prefix (`s3://`, `gs://`, Azure). Bucket roots use an obstore-backed local mirror, so media processing still receives ordinary local files while durable publication stays store-native.
 
 **Dependency isolation.** Compose builds the [task environment](./RUNTIME.md#what-up-builds-anatomy-of-the-bundle)
@@ -237,93 +200,69 @@ async def joint_smoothness(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements=result)  # record
 ```
 
-The accessor surface is chosen by asking what existing robotics QC scripts take as input: `ep.video(camera)` (lossless remux of in-band H.264 to MP4, no re-encode), `ep.frames(camera, fps=...)` (rate-sampled JPEG frames), `ep.frames_at_indices(camera, frame_indices=...)` (exact labeled source frames), `ep.channel(topic).to_numpy() / .to_arrow()`, `ep.iter_decoded_batches(topics=...)` (bounded-memory multi-topic decoding), and `ep.metadata`. Users who want none of it can open `ep.path` with the raw `mcap` package; the file is standard MCAP.
+The [porting guide](./PORTING.md) covers arrays, tables, MP4 paths, JPEG
+frames and metadata. Use `ep.iter_decoded_batches(topics=...)` for
+incremental multi-topic decoding. Any MCAP library can read `ep.path`.
 
-Built-in checks ship in the same shape users write, doubling as documentation. The starting set covers timestamp regularity (1/fps ± tolerance, [LeRobot's check](https://github.com/huggingface/lerobot)) with cross-stream sync, required-topic inventory, camera blackout/freeze/exposure and frame count vs expected rate (`camera_frame_stats`), joint discontinuity vs velocity limits, and idle fraction. The camera checks run as a **single-decode ffmpeg instrument**: blackframe + freezedetect + signalstats in one filter graph, so all three share one frame denominator and one decode. Signal quality, action integrity, trajectory motion facts, keyframe seekability, and rate conformance round out the set ([the full list and what each one measures](./how-to/enable-built-in-checks.md#what-each-one-measures)). One built-in, `camera_stability`, needs a dependency outside the core install (OpenCV, via the optional `motion` extra), because separating camera shake from deliberate camera movement takes a transform fitted to tracked features and frame differencing cannot substitute for it. The format-independent frame and camera-motion algorithms now incubate in the private `hflow._video_measurements` package; HFlow checks only adapt episodes and catalog keys around them. Three of the classic cuts are corpus-relative judgments, so their checks record evidence and the decision is a curation query: `episode_duration` for length outliers, `action_rate` for command-traffic rate outliers (see [Cohort statistics](./CATALOG.md#cohort-statistics) for the windowed `_z` comparison), and `content_digest`/`media_digest` for duplicate detection (a `GROUP BY ... HAVING count(*) > 1`). Motion-smoothness metrics ship as flags only, never default reject rules (the Voxel51 inversion result), and no shipped gate thresholds one -- `tests/test_gates.py` walks the keys those checks emit and fails if any does. Built-in checks themselves always return evidence only. HFlow does ship *recommended* thresholds as gate values a pipeline can pass to `@app.check(version="1", gate=...)` and tune, so a starting bar is documented rather than folklore; choosing to gate on one is always the user's explicit act. No two built-ins claim the same measurement key ([why a shared key is unrecoverable](./CATALOG.md#naming-measurement-keys)).
+[Built-in checks](./how-to/enable-built-in-checks.md#what-each-one-measures)
+record evidence under [distinct measurement keys](./CATALOG.md#naming-measurement-keys).
+For example, `camera_frame_stats` measures every decoded frame. When only
+automatic checks run, FFmpeg detects black frames and freezes and streams
+the luma plane to NumPy. When a full default run also needs contact
+sheets, the same decoder supplies the JPEG samples. Direct calls and
+runs with custom steps use the full FFmpeg graph so
+`camera_signal_quality` can share the decode. See
+[frame statistics](./VIDEO_PRIMITIVES.md#frame-statistics) for cache and
+fallback behavior. `camera_stability` uses OpenCV from the `motion` extra
+to fit camera motion to tracked features.
+
+Use [cohort statistics](./CATALOG.md#cohort-statistics) to compare
+durations and action rates across episodes. Group by `content_digest`
+or `media_digest` to identify duplicate recordings or camera streams.
 
 ### Model-based checks
 
-Enrichment generates model-derived features such as performance labels, video
-captions, and segmentations.
+A vision-language model check can extract frames with
+`ep.frames(camera, fps=...)` or combine timestamped frames into a contact
+sheet. The [OpenAI vision example](../examples/openai_vision/pipeline.py)
+shows how a step supplies the endpoint, model, prompt and aggregation policy.
 
-HFlow supports frames-only VLM usage in v1: most models and the OpenAI-compatible protocol don't
-natively support video, so the honest unit is the frame. A generic model step extracts frames
-explicitly (`ep.frames(fps=...)`), calls its own client (hosted or self-run vLLM/Ollama), and owns
-its endpoint, credentials, model, prompt, and aggregation policy. The opt-in
-`hflow.build_ai_vlm_checks.register_hand_visibility` and
-`register_active_manipulation` integrations define each check as a contract (one
-frame in, a fixed answer shape out) with a per-check choice of who answers it:
-Build AI's published prompts through a caller-configured OpenAI-compatible
-model, or HFlow's hosted checks, a separate versioned implementation of the same
-contract that is not required to match Build AI's prompts or results. Two helpers survive
-because they encode non-obvious value: the **contact sheet** (N timestamped frames composited
-into one image; works even on single-image models, cheap on vision tokens) and frame extraction
-itself. Missing or occluded hand positions are a canonical example of this
-surface: hand visibility is a model judgment, not a signal
-statistic, and the [OpenAI vision example](../examples/openai_vision/pipeline.py) shows it as a
-contact-sheet VLM check. Native-video protocols are a contributor-shaped provider extension
-point.
+The [Build AI integrations](./how-to/run-build-ai-evaluation.md) measure
+hand visibility and active manipulation. Each check accepts either a
+caller-configured OpenAI-compatible model using Build AI's published
+prompts or HFlow's separately versioned hosted implementation. The two
+can return different results.
 
-Hands are also the one place HFlow ships a **local** model rather than only the surface to call
-a remote one: `hflow.mediapipe_hands` runs MediaPipe's Hand Landmarker over sampled frames
-([how to use it, and what it cannot tell you](./how-to/measure-hand-presence-with-mediapipe.md)).
-It is deliberately a second artifact rather than a second opinion inside the first, because a
-landmark detector and a vision-language model answer different questions about the same footage
--- the detector counts hands it can see, the VLM can be asked *whose* hands, gloved or bare,
-holding what -- and the value is in comparing them, which requires both to survive. The
-separation is enforced by construction: the check lives outside `hflow.checks` with the vendor in
-its name, needs an opt-in extra and a digest-pinned model asset, ships no recommended gate, and
-records the model build as evidence on every row. Its limitations are the model's own, gloves
-first -- Google's model card puts gloves and crowd counting out of scope explicitly -- and the
-how-to states them next to the measurements they constrain.
+For local hand detection, [MediaPipe Hand Landmarker](./how-to/measure-hand-presence-with-mediapipe.md)
+counts visible hands in sampled frames and records the model build. Keep
+that measurement separate from judgments about whose hands are visible
+or what they hold.
 
 ## Catalog and curation storage
 
-The ingest DAG appends one row per episode to Parquet under the data root, and
-[DuckDB](https://duckdb.org/) queries it directly: researcher-facing SQL (filter by task, robot,
-success, sensor dropout, pinned versions) with zero additional services, and a curation query
-writes a columnar manifest. This is the single-tenant collapse of the interface production
-systems need at scale. A transactional database, change-data-capture pipeline,
-and analytical warehouse can separate write load from large columnar scans at
-tens of millions of rows; a single-tenant deployment with thousands of
-episodes usually does not need that stack. The manifest is Parquet. A
-download-once, memory-mapped, shard-per-rank loading pattern belongs in the
-training dataloader and is documented as [a recipe](./how-to/load-manifest-mmap.md)
-for users who need it.
+HFlow appends episode, check and artifact records to a [Parquet catalog](./CATALOG.md)
+under the data root. DuckDB queries these files directly. A curation query
+writes a Parquet manifest that downstream consumers can load independently
+of HFlow. For large manifests, see [memory-mapped loading](./how-to/load-manifest-mmap.md).
 
 ## Storage and durability
 
-HFlow's small-scale durability model is drawn from production experience with
-Pareto and targets durable externally stored pipeline state, checkpointable
-multi-day runs, replay, and selective reprocessing. Today, canonical outputs
-and catalog facts are durable, the sync stage has a persisted completion
-marker, and run profiles can replay a stage.
-Direct and hosted executors can also select registered steps by name;
-catalog-aware planning then runs only selected steps whose current versions
-have no settled outcome. A later run consumes the canonical episode a previous
-run published, which is cross-DAG artifact sharing in miniature through the
-data root. A general content-addressed checkpoint for every user-step artifact
-remains a design target rather than a current guarantee:
+A local directory or bucket holds the durable outputs. Workers read bucket
+objects through a local mirror validated by ETag and publish outputs back
+to the store. Catalog appends use create-if-absent writes.
 
-- One local-directory-or-bucket **data root** holds everything durable; pipeline processes are stateless. Bucket roots download through an etag-validated per-worker mirror and publish canonical episodes and artifacts back to the store. Catalog appends use store-native create-if-absent writes.
-- **Content-addressed artifacts (target)**: derived outputs will be addressed by
-  a hash of exactly the inputs that determine their bytes (configuration,
-  instrument identity, model id). Changing a prompt or a filter graph should
-  create a parallel artifact directory, never a migration.
-- **Completion markers (implemented narrowly)**: the sync stage publishes a
-  completion marker after the canonical episode, so a later stage or run can
-  prove the canonical it consumes was fully written for this source. The
-  marker records which source *bytes* produced that canonical, plus the
-  pipeline version, the format version and the ffmpeg build, which is enough
-  for sync itself to prove that re-running would rewrite byte-identical output
-  and skip it. Any doubt transcodes again; deleting the marker forces it.
-  Later stages use catalog outcomes to skip current steps. A missing
-  artifact with a surviving catalog row needs an
+- **Canonical episodes.** Sync publishes a completion marker after writing
+  the episode. To reuse it, sync checks the source bytes, pipeline and format
+  versions, and FFmpeg build. Removing the marker forces a rebuild.
+- **Checks and enrichments.** When callers select steps, the planner uses
+  versioned catalog outcomes to identify outstanding work. A deleted
+  artifact with a surviving catalog entry needs an
   [explicit rerun](./RUNTIME.md#re-ingesting-costs-only-what-is-not-already-current).
-- **Manifest-last publication (target)**: a build directory is sealed by
-  writing its manifest once, last, so partial builds are unreachable by
-  construction.
-- **Two-axis failure taxonomy**: (data-scoped vs infrastructure) × (transient vs terminal). Transients retry in place; infrastructure trouble is never recorded as bad data. Where a terminal data error lands depends on whether the recording became an episode at all. A valid canonical episode rejected by a critical check is **quarantined**: a tag on a row that exists. A source that never canonicalized has no row to tag -- `episode_id` is a hash of canonical bytes that were never written -- so it is recorded in the append-only `ingest_failures` table instead, with the classification (`source-missing`, `source-unreadable`, `source-unsupported`, `infrastructure`) beside the verbatim error. Mass failure of either kind fails the run loudly within the same budget.
+- **Failures.** A failed critical check marks an existing episode as
+  quarantined and keeps its data. A source that fails to canonicalize has
+  no episode ID. Its error and classification go into the
+  [`ingest_failures` table](./CATALOG.md). Infrastructure errors can fail
+  a run without labeling the recording as bad data.
 
 ## Language choice
 
@@ -339,49 +278,77 @@ orders equal timestamps by file position and returns encoded payloads in
 per-channel batches. The [buffer adapter](../src/hflow/_mcap_buffers.py)
 checks that unsigned MCAP timestamps fit signed NumPy nanoseconds.
 
-Python still handles summaries for metadata access, attachments and strict
-source reads. A missing or incomplete index, an excessive overlap between
-chunks, or a replaced path can prevent native streaming. HFlow chooses the
-Python reader before yielding the first batch. A later stream failure
-propagates so callers never see a replayed prefix.
+Python reads summaries, metadata and attachments. For timing queries,
+HFlow opens one timestamp index per reader. It uses the native
+`open_timestamp_index` when available and a [NumPy reader](../src/hflow/_mcap_indexes.py)
+with the pinned `hebbian-mcap` 0.2.2 wheel. Both check index framing,
+counts, offsets and time bounds. Missing, oversized or inconsistent
+indexes trigger a batch read. The index can supply times even when
+payload bytes are damaged. CRC-validating readers always read messages.
 
-The check lane scans indexed chunks in Rust, decompresses them and checks
-stored chunk CRCs and message references. On a validation error or an
-unsupported layout it retries with the strict Python reader. This preserves
-the distinction between CRC failures, zstd errors and infrastructure failures.
-Unindexed files retain the sequential reader's data section CRC checks.
+`Episode.timestamps(topic)` returns a read-only view. It reflects edits
+to a loaded channel. Video, frame alignment and the default duration check
+use the recorded times independently of those edits. Duration reuses any
+cached recorded times and reads the remaining indexes one channel at a
+time. Channels without usable indexes share a single streaming pass.
+
+With `validate_crcs=True`, a full indexed read checks stored chunk CRCs,
+embedded schema and channel definitions, and message references. HFlow
+uses a single pass when the native batch reader validates definitions.
+The pinned `hebbian-mcap` 0.2.2 requires a separate integrity scan before
+batching. Filtered strict reads use Python to preserve its chunk selection.
+If the channel counts contradict the chunk index, the reader can check
+message headers instead of relying on that index to skip channels.
+
+If strict native reading fails, Python reads the original file handle and
+skips batches already delivered on each channel. It can finish a recording
+with an unsupported layout or report the MCAP library's CRC or decompression
+exception. Ordinary native reads propagate `ValueError` for damaged
+compressed data or a chunk size that disagrees with the index.
+
+Before running steps, `App.process` uses the canonical content ID to
+look up the integrity verdict for this path. A different ID requires a
+fresh check, even if the size and modification time are unchanged.
+
+The canonical integrity check decompresses indexed chunks in Rust and
+checks stored chunk CRCs and message references. It does not decode the
+payloads, verify attachments or compare each message-index entry with
+its message. Timing queries trust structurally consistent index entries.
+For timestamps from the message headers, use `episode.channel(key).timestamps`.
+For unsupported layouts or validation errors, HFlow retries with the
+strict Python reader to distinguish CRC failures from zstd errors.
+Filesystem errors propagate. Sequential reads of unindexed files also
+check the data section CRC when present.
 
 [Episode](../src/hflow/episode.py) decodes general CDR, protobuf and JSON
 messages on demand. Rust verifies recorded ROS 2 definitions before decoding
 standard `JointState`, `Imu` and `Odometry` numeric fields. Use
 `channel.to_numpy("linear_acceleration.x")` for IMU samples or
 `channel.to_numpy("pose.pose.position.x")` for odometry. Dotted CDR field
-paths also work through the Python decoder. Arrow retains its top-level
-column policy, including the IMU covariance arrays.
+paths also work through the Python decoder. Arrow uses native columns for
+JointState arrays and IMU covariance arrays. For Odometry, the only
+top-level field in the table besides timestamps is `child_frame_id`.
+HFlow uses native UTF-8 and offset buffers when the installed decoder
+provides them. With `hebbian-mcap` 0.2.2, it decodes these strings in Python.
 
-Accessing `.raw`, `.messages` or `.iter_decoded()` exposes Python payloads.
-Later numeric reads use those objects so that caller mutations remain visible.
-See the [reader benchmarks](./BENCHMARKS.md#indexed-mcap-reads) for
-measurements on camera and sensor recordings.
+With field selection available, the first explicit numeric read of IMU or
+Odometry decodes one vector, quaternion or array. Reading X, Y and Z
+reuses the same projection. A request for an unrelated numeric field
+populates the remaining columns in one pass. An Odometry table can read
+the frame IDs without building numeric columns. Every projection still
+validates the complete CDR row.
+
+For array and table access, call `to_numpy()` or `to_arrow()` directly.
+See the [channel access guide](./PORTING.md#dialect-1-numpy-arrays) for
+caching and mutation behavior and the [benchmarks](./BENCHMARKS.md#indexed-mcap-reads)
+for measurements on recorded data.
 
 ## Tenancy
 
-The open-source deployment is **single-tenant everything**: one workspace, no user management, no RBAC, which is the norm across comparable OSS infrastructure (Airbyte, Dagster, Prefect, Temporal, Langfuse). A future hosted offering would be a multi-tenant *control plane* over per-customer or customer-run data planes (the Dagster+/Prefect hybrid pattern): raw sensor data never transits the vendor, and the OSS single-tenant engine is the hosted data-plane unit. The design consequence taken now, because it cannot be cheaply retrofitted: only metadata, states, and pointers cross the control boundary, never episode bytes. [HOSTING.md](./HOSTING.md) names that boundary concretely -- the workspace unit and its identity, the manifest artifacts a service exchanges, remote runtime addressing, the environment injection contract, the trust model, and the current limits.
-
-## The scale path
-
-HFlow keeps its boundaries compatible with larger-scale components without
-shipping those systems in the open-source core:
-
-| Production-scale mechanism | Why scale needs it | HFlow v1 |
-|---|---|---|
-| Joint optimizer tuning worker counts vs network/IO/DB limits | millions of concurrent runs | simple FFD bin-packing + deterministic start stagger (included); tuning deferred |
-| Production DB + CDC + analytical warehouse | 50M+ row columnar scans vs transactional load | Parquet catalog + DuckDB, same SQL interface |
-| Alluxio page-level NVMe cache + warm-before-launch orchestration | PB corpus, multi-vendor GPU clusters | out of scope; documented pointer for those who need it |
-| mmap/zero-copy manifest loading across ranks | 2 TB node RAM ceilings | [docs recipe](./how-to/load-manifest-mmap.md) (Arrow memory-map); trivial at small scale |
-| Topology-aware optimizer sharding, Slurm preflight gating, Ansible fleet provisioning | training-side, week-long runs on rented fleets | out of scope; this is a data pipeline, not a trainer |
-
-[The benchmark report](./BENCHMARKS.md) publishes what the current implementation achieves and where each limit is: storage versus per-frame JPEG, topic-group versus default chunking read performance, camera evidence and dense telemetry conversion.
+A workspace is single-tenant. Operators provide isolation, identity and
+access controls. The [hosting guide](./HOSTING.md) describes how to submit
+work using metadata and references while keeping recording bytes in the
+workspace.
 
 ## References
 

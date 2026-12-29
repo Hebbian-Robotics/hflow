@@ -1,16 +1,9 @@
 """The workspace: one data root's layout and durable identity.
 
-A workspace is the single-tenant unit the whole engine operates on -- one
-data root holding episodes, the catalog, dev-loop test runs, and (for local
-roots) the rendered runtime bundle. docs/ARCHITECTURE.md's "Tenancy" section
-commits to scaling HFlow as isolated per-customer workspaces behind an
-external control plane, which makes the workspace the thing such a control
-plane creates, enumerates, meters, and deletes. This module gives that unit
-one owner in code:
+A single-tenant workspace holds episodes, the catalog, test runs and,
+for local roots, the rendered runtime bundle.
 
-- **Layout**: the child-directory names that used to live as string literals
-  inside ``App`` and the CLI are defined once here, so every component (and
-  the future control plane) agrees on where things are under a data root.
+- **Layout**. ``Workspace`` defines the paths shared by the SDK and CLI.
 - **Identity**: :meth:`Workspace.ensure_identity` mints a durable workspace
   id into ``workspace.json`` at the data root (create-if-absent, so the
   first writer wins and re-runs are no-ops). A path is not an identity -- a

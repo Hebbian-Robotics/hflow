@@ -1,15 +1,7 @@
-"""The check lane's front door: canonical episodes are integrity-checked once.
-
-#474: every post-sync read ran with chunk CRC validation off, so a canonical
-that decayed on disk after sync was re-certified by the very lanes that exist
-to judge it -- fresh ``measured`` findings over bytes the file's own stamp
-refuses. The guard refuses the episode once, with a named reason, before any
-check runs, and memoizes the verdict so one run pays for one strict read.
-
-#506: undecompressable canonical bytes use the same refusal path.
-"""
+"""Recheck canonical integrity before consuming new or changed recordings."""
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -107,7 +99,10 @@ def test_a_decayed_canonical_is_refused_once_with_a_named_reason(tmp_path: Path)
     probe_runs_after_healthy = len(probe_runs)
     caption_runs_after_healthy = len(caption_runs)
 
+    # A restored modification time must not resurrect the healthy verdict.
+    original = healthy.canonical_path.stat()
     corrupt_first_chunk_crc(healthy.canonical_path)
+    os.utime(healthy.canonical_path, ns=(original.st_atime_ns, original.st_mtime_ns))
 
     refused = asyncio.run(app.process(source, stages="metadata_backfill"))
     assert refused.refusal_reason == CANONICAL_CRC_MISMATCH_REASON

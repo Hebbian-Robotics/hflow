@@ -83,7 +83,7 @@ def _grid_timestamps_ns(
 ) -> np.ndarray:
     """Epoch-anchored grid timestamps covering [first, last] at ``rate_hz``.
 
-    Exact ``Fraction`` arithmetic: at epoch-scale nanosecond timestamps
+    Keep the step as an exact ratio. At epoch-scale nanosecond timestamps
     (~1.7e18) float64 only resolves ~256 ns, which would smear grid points.
     """
     step_ns = Fraction(NANOSECONDS_PER_SECOND) / Fraction(rate_hz)
@@ -95,19 +95,45 @@ def _grid_timestamps_ns(
             f"[{first_timestamp_ns}, {last_timestamp_ns}] ns; the channel span is "
             "shorter than one grid step -- lower the rate or use a longer channel"
         )
-    # Whole-nanosecond steps need no per-point Fraction or rounding. Scale
-    # grid indices in place so even the exclusive stop stays in index units.
-    if step_ns.denominator == 1 and step_ns.numerator <= np.iinfo(np.int64).max:
+    numerator, denominator = step_ns.as_integer_ratio()
+    int64 = np.iinfo(np.int64)
+    if denominator == 1 and numerator <= int64.max:
         timestamps = np.arange(first_grid_index, last_grid_index + 1, dtype=np.int64)
-        timestamps *= step_ns.numerator
+        timestamps *= numerator
         return timestamps
-    return np.asarray(
-        [
-            round(grid_index * step_ns)
-            for grid_index in range(first_grid_index, last_grid_index + 1)
-        ],
-        dtype=np.int64,
-    )
+
+    # Split both the epoch and the step before multiplying. At 29.97 Hz even
+    # the step numerator alone exceeds int64, but its remainder fits.
+    whole_ns, remainder = divmod(numerator, denominator)
+    steps = last_grid_index - first_grid_index
+    if (
+        max(denominator, whole_ns, steps * whole_ns) > int64.max
+        or first_timestamp_ns < int64.min
+        or last_timestamp_ns > int64.max
+    ):
+        return np.asarray(
+            [round(index * step_ns) for index in range(first_grid_index, last_grid_index + 1)],
+            dtype=np.int64,
+        )
+
+    # Restart the phase before adding the fractional steps would overflow.
+    # Each block starts at the exact epoch-aligned multiple of the step.
+    block_size = min(steps + 1, int64.max // denominator)
+    offsets = np.arange(block_size, dtype=np.int64)
+    timestamps = np.empty(steps + 1, dtype=np.int64)
+    for start in range(0, steps + 1, block_size):
+        origin_ns, phase = divmod((first_grid_index + start) * numerator, denominator)
+        block = timestamps[start : start + block_size]
+        local_steps = offsets[: len(block)]
+        carry, residual = np.divmod(phase + local_steps * remainder, denominator)
+        np.multiply(local_steps, whole_ns, out=block)
+        block += origin_ns
+        block += carry
+        # Match round(Fraction): exact half nanoseconds round to the even timestamp.
+        block += residual > denominator // 2
+        if denominator % 2 == 0:
+            block += (residual == denominator // 2) & (block % 2 == 1)
+    return timestamps
 
 
 def _source_columns(channel: "ChannelData", field: str | None) -> dict[str, np.ndarray]:
@@ -146,6 +172,38 @@ def _looks_like_quaternion(field: str | None, schema_name: str, column_count: in
     return "quaternion" in schema_name.lower()
 
 
+def _elapsed_ns(later: np.ndarray, earlier: np.ndarray) -> np.ndarray:
+    # Both inputs are ordered int64 clocks. Nonnegative differences fit
+    # uint64 even when a recording starts before zero and spans 2**63 ns.
+    return np.subtract(later, earlier, dtype=np.uint64, casting="unsafe")
+
+
+def _wide_span_interpolation(
+    source: np.ndarray, grid: np.ndarray, columns: dict[str, np.ndarray]
+) -> dict[str, np.ndarray]:
+    """Interpolate on local clocks whose interior samples are exact float64s."""
+    result = {name: np.empty(len(grid), dtype=np.float64) for name in columns}
+    start = 0
+    while start < len(grid):
+        origin = int(grid[start])
+        stop = np.searchsorted(grid, min(origin + 2**52, int(grid[-1])), side="right")
+        # Include just the two bracketing samples. Only these can lie more
+        # than 2**52 ns from the origin or overflow signed subtraction.
+        first = np.searchsorted(source, grid[start], side="right") - 1
+        last = min(np.searchsorted(source, grid[stop - 1], side="right"), len(source) - 1)
+        local_source = np.empty(last - first + 1, dtype=np.float64)
+        local_source[0] = int(source[first]) - origin
+        local_source[-1] = int(source[last]) - origin
+        local_source[1:-1] = source[first + 1 : last] - origin
+        local_grid = grid[start:stop] - origin
+        for name, values in columns.items():
+            result[name][start:stop] = np.interp(
+                local_grid, local_source, values[first : last + 1].astype(np.float64, copy=False)
+            )
+        start = stop
+    return result
+
+
 def _nearest_source_indices(
     source_timestamps_ns: np.ndarray, grid_timestamps_ns: np.ndarray
 ) -> np.ndarray:
@@ -157,8 +215,8 @@ def _nearest_source_indices(
     insertion_points = np.searchsorted(source_timestamps_ns, grid_timestamps_ns)
     earlier = np.clip(insertion_points - 1, 0, last_source_index)
     later = np.clip(insertion_points, 0, last_source_index)
-    distance_to_earlier = grid_timestamps_ns - source_timestamps_ns[earlier]
-    distance_to_later = source_timestamps_ns[later] - grid_timestamps_ns
+    distance_to_earlier = _elapsed_ns(grid_timestamps_ns, source_timestamps_ns[earlier])
+    distance_to_later = _elapsed_ns(source_timestamps_ns[later], grid_timestamps_ns)
     return np.where(distance_to_earlier <= distance_to_later, earlier, later)
 
 
@@ -179,19 +237,25 @@ def _slerp_quaternions(
         raise ValueError("slerp source quaternions must have nonzero norm")
 
     aligned = source_quaternions / source_norms[:, np.newaxis]
-    aligned = aligned.copy()
-    for source_index in range(1, len(aligned)):
-        if np.dot(aligned[source_index - 1], aligned[source_index]) < 0.0:
-            aligned[source_index] *= -1.0
+    adjacent_dots = np.vecdot(aligned[:-1], aligned[1:])
+    # Reduction order can change the sign near zero. Resolve those pairs
+    # with the original scalar dot product before propagating any flips.
+    for index in np.flatnonzero(np.abs(adjacent_dots) <= 16 * np.finfo(aligned.dtype).eps):
+        adjacent_dots[index] = np.dot(aligned[index], aligned[index + 1])
+    # A negative dot toggles the sign. An exactly orthogonal pair keeps the
+    # new sample's original sign, resetting the count of preceding flips.
+    flips = np.cumsum(adjacent_dots < 0.0)
+    resets = np.maximum.accumulate(np.where(adjacent_dots == 0.0, flips, 0))
+    aligned[1:] *= np.where((flips - resets) % 2, -1.0, 1.0)[:, np.newaxis]
 
     later_indices = np.searchsorted(source_timestamps_ns, grid_timestamps_ns, side="left")
     later_indices = np.clip(later_indices, 0, len(source_timestamps_ns) - 1)
     earlier_indices = np.maximum(later_indices - 1, 0)
     earlier_timestamps = source_timestamps_ns[earlier_indices]
     later_timestamps = source_timestamps_ns[later_indices]
-    intervals = later_timestamps - earlier_timestamps
+    intervals = _elapsed_ns(later_timestamps, earlier_timestamps)
     interpolation_fractions = np.divide(
-        grid_timestamps_ns - earlier_timestamps,
+        _elapsed_ns(grid_timestamps_ns, earlier_timestamps),
         intervals,
         out=np.zeros(len(grid_timestamps_ns), dtype=np.float64),
         where=intervals != 0,
@@ -266,6 +330,10 @@ def to_grid(
             f"{len(source_columns)} for field {field!r} of topic {channel.topic!r}"
         )
     match policy:
+        case "interpolate" if int(source_timestamps_ns[-1]) - int(source_timestamps_ns[0]) > 2**53:
+            resampled_columns = _wide_span_interpolation(
+                source_timestamps_ns, grid_timestamps_ns, source_columns
+            )
         case "interpolate":
             # Interpolation times are offsets from the first sample: relative
             # times fit float64 exactly where absolute epoch times do not.

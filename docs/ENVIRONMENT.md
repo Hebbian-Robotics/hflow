@@ -20,6 +20,11 @@ page is a lookup index; follow the linked guides for the surrounding workflow.
 | `HFLOW_HAND_LANDMARKER_MODEL` | Selects an operator-managed MediaPipe Hand Landmarker model. | HFlow downloads and verifies its pinned float16 model in the user cache. | Optional MediaPipe check | `hflow.mediapipe_hands`; see [hand-presence measurement](./how-to/measure-hand-presence-with-mediapipe.md) |
 | `HFLOW_UI_ASSETS` | Points the workspace server at a frontend directory containing `index.html`. | An explicit `ServerSettings.assets_dir` wins; otherwise a packaged `hflow_server/static/` directory is used when present, then the server shows its API placeholder page. | Workspace server | `hflow_server`; see [serving a workspace](./SERVE.md) |
 
+HFlow resolves relative `HFLOW_FFMPEG` and `HFLOW_FFPROBE` paths against
+the working directory when it first selects each executable. It keeps
+those absolute paths for version checks and video processing, including
+jobs that run in temporary directories.
+
 With both a local bundle and `HFLOW_AIRFLOW_URL`, `hflow ingest` and
 `hflow status` prefer the remote URL unless you pass `--bundle-dir`.
 An explicit `--airflow-url` takes precedence over both. The workspace

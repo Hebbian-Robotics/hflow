@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Generate a seeded synthetic corpus and run the local ingest path over it.
 
-The point is a repeatable number. A given ``--episodes``/``--seed`` pair always
-plans the same corpus, so a run today and a run after a change are directly
-comparable. Nothing here is a fixture: the corpus lands under ``--output-dir``
-and the catalog under ``--data-root``, both of which are ignored trees.
+The same episode count and seed reproduce the source corpus in
+``--output-dir``. Choose a fresh ``--data-root`` for a cold ingest run.
 """
 
 import argparse
 import asyncio
 import random
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -51,21 +47,6 @@ class EpisodePlan:
     image_hz: float
     black_segment: tuple[float, float] | None
     joint_jump_at_s: float | None
-
-
-def _require_ffmpeg() -> None:
-    if shutil.which("ffmpeg") is None:
-        print(
-            "ERROR: ffmpeg not found on PATH. Install it (for example "
-            "`sudo apt install ffmpeg`) and run again.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
-    except (subprocess.CalledProcessError, OSError) as exc:
-        print(f"ERROR: ffmpeg is on PATH but not runnable: {exc}", file=sys.stderr)
-        sys.exit(1)
 
 
 def _plan_episodes(num_episodes: int, seed: int) -> list[EpisodePlan]:
@@ -229,8 +210,6 @@ def main() -> None:
     if args.generate_only and args.ingest_only:
         print("ERROR: --generate-only and --ingest-only are mutually exclusive", file=sys.stderr)
         sys.exit(1)
-
-    _require_ffmpeg()
 
     if not args.ingest_only:
         print(f"Generating {args.episodes} episodes in {args.output_dir} (seed={args.seed})")

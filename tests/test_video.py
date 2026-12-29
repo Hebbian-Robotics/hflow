@@ -178,7 +178,7 @@ def test_episode_video_remuxes_batches_without_materializing_a_channel(
 
     with Episode(source, workdir=workdir) as reopened:
         # A fresh handle must recover FPS, but can reuse the completed MP4.
-        monkeypatch.setattr(reopened, "iter_decoded_batches", refuse_cached_read)
+        monkeypatch.setattr(reopened._reader, "iter_batches", refuse_cached_read)
         assert not reopened._video_fps
         assert reopened.video() == output
         assert reopened._video_fps["/camera"] == pytest.approx(FPS)

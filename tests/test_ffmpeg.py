@@ -33,6 +33,7 @@ from media_test_helpers import (
 
 from hflow._video_measurement_toolchain import (
     _frame_statistics_cache_path,
+    measure_camera_summaries,
     measure_video_frame_statistics_for_hflow,
     resolved_video_measurement_toolchain,
 )
@@ -305,6 +306,7 @@ _BINARY_ENV_OVERRIDES = [
 ]
 
 
+@pytest.mark.parametrize("relative", [False, True])
 @pytest.mark.parametrize(
     ("resolve_binary", "environment_variable", "not_found_error", "file_name"),
     _BINARY_ENV_OVERRIDES,
@@ -317,10 +319,12 @@ def test_env_override_wins(
     environment_variable: str,
     not_found_error: type[Exception],
     file_name: str,
+    relative: bool,
 ) -> None:
     override_binary = tmp_path / file_name
     override_binary.write_text("#!/bin/sh\n")
-    monkeypatch.setenv(environment_variable, str(override_binary))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(environment_variable, f"./{file_name}" if relative else str(override_binary))
     assert resolve_binary() == override_binary
 
 
@@ -442,12 +446,19 @@ def test_ffprobe_prefers_sibling_of_ffmpeg_override(
     # that sibling must beat both the pinned cache and PATH.
     user_bin_dir = tmp_path / "user-build" / "bin"
     user_bin_dir.mkdir(parents=True)
-    (user_bin_dir / "ffmpeg").write_text("#!/bin/sh\n")
+    ffmpeg = user_bin_dir / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\necho selected-ffmpeg\n")
+    ffmpeg.chmod(0o755)
     sibling_ffprobe = user_bin_dir / "ffprobe"
-    sibling_ffprobe.write_text("#!/bin/sh\n")
+    sibling_ffprobe.write_text("#!/bin/sh\necho selected-ffprobe\n")
+    sibling_ffprobe.chmod(0o755)
     monkeypatch.delenv(FFPROBE_ENV_VAR, raising=False)
-    monkeypatch.setenv(FFMPEG_ENV_VAR, str(user_bin_dir / "ffmpeg"))
+    monkeypatch.chdir(user_bin_dir)
+    monkeypatch.setenv(FFMPEG_ENV_VAR, "./ffmpeg")
+    assert ffmpeg_version() == "selected-ffmpeg"
+    monkeypatch.chdir(tmp_path)
     assert ffprobe_path() == sibling_ffprobe
+    assert ffprobe_version() == "selected-ffprobe"
 
 
 def test_ffprobe_without_sibling_falls_back_to_path_with_warning(
@@ -461,12 +472,15 @@ def test_ffprobe_without_sibling_falls_back_to_path_with_warning(
     (lone_ffmpeg_dir / "ffmpeg").write_text("#!/bin/sh\n")
     monkeypatch.delenv(FFPROBE_ENV_VAR, raising=False)
     monkeypatch.setenv(FFMPEG_ENV_VAR, str(lone_ffmpeg_dir / "ffmpeg"))
-    system_ffprobe = shutil.which("ffprobe")
-    if system_ffprobe is None:
-        pytest.skip("requires system ffprobe on PATH")
+    system_ffprobe = tmp_path / "bin" / "ffprobe"
+    system_ffprobe.parent.mkdir()
+    system_ffprobe.write_text("#!/bin/sh\n")
+    system_ffprobe.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "bin")
     with caplog.at_level(logging.WARNING, logger="hflow.ffmpeg._binary"):
         resolved = ffprobe_path()
-    assert resolved == Path(system_ffprobe)
+    assert resolved == system_ffprobe
     warning_messages = [record.getMessage() for record in caplog.records]
     assert any(FFPROBE_ENV_VAR in message and "PATH" in message for message in warning_messages)
 
@@ -1473,33 +1487,71 @@ def test_cached_output_reaggregates_without_decoding_again(
     assert cache_path is not None
     assert cache_path.is_file()
 
-    # A cache hit must remain usable even when another decode is impossible.
-    cached_video.write_bytes(b"not a video anymore")
+    initial_cache = cache_path.stat()
     tightened_settings = FrameStatisticsSettings(overexposed_average_luma_threshold=0.0)
     tightened = measure_video_frame_statistics_for_hflow(cached_video, settings=tightened_settings)
     assert tightened.decoded_frame_count == first.decoded_frame_count
     assert tightened.overexposed_frame_count == tightened.decoded_frame_count
     assert _frame_statistics_cache_path(cached_video, tightened_settings, toolchain) == cache_path
+    assert os.path.samestat(initial_cache, cache_path.stat())
+    assert initial_cache.st_mtime_ns == cache_path.stat().st_mtime_ns
     assert not list(tmp_path.glob(".*.tmp"))
 
 
-def test_graph_change_does_not_reuse_an_incompatible_cache(
+def test_explicit_cache_rejects_changed_filter_or_source(
     black_tail_video: Path, tmp_path: Path
 ) -> None:
     cached_video = tmp_path / "cached.mp4"
     shutil.copyfile(black_tail_video, cached_video)
-    measure_video_frame_statistics_for_hflow(cached_video, settings=FrameStatisticsSettings())
-    cached_video.write_bytes(b"not a video anymore")
+    cache_path = tmp_path / "frames.txt"
+    toolchain = resolved_video_measurement_toolchain()
 
-    with pytest.raises(FrameStatisticsExecutionError):
-        measure_video_frame_statistics_for_hflow(
+    def measure(threshold: int) -> VideoFrameStatistics:
+        return measure_video_frame_statistics(
             cached_video,
-            settings=FrameStatisticsSettings(black_pixel_luma_threshold=200),
+            toolchain=toolchain,
+            settings=FrameStatisticsSettings(black_pixel_luma_threshold=threshold),
+            instrument_output_cache_path=cache_path,
         )
 
+    normal = measure(17)
+    all_black = measure(255)
+    assert normal.black_frame_count < all_black.black_frame_count == all_black.decoded_frame_count
+    with pytest.raises(ValueError, match="separate from the video"):
+        measure_video_frame_statistics(
+            cached_video, toolchain=toolchain, instrument_output_cache_path=cached_video
+        )
+    assert cached_video.read_bytes() == black_tail_video.read_bytes()
+    cached_video.write_bytes(b"not a video anymore")
+    with pytest.raises(FrameStatisticsExecutionError):
+        measure(255)
 
+
+def test_camera_summary_reuses_only_current_full_statistics(
+    black_tail_video: Path, bright_tail_video: Path, tmp_path: Path
+) -> None:
+    video = tmp_path / "camera.mp4"
+    settings = FrameStatisticsSettings()
+    shutil.copyfile(black_tail_video, video)
+    full = measure_video_frame_statistics_for_hflow(video, settings=settings)
+    assert measure_camera_summaries({"camera": video}, settings=settings)["camera"] == full
+
+    # Replacing the MP4 invalidates the full instrument. A summary request
+    # must measure the new footage without rebuilding optional signal evidence.
+    full_cache = _frame_statistics_cache_path(
+        video, settings, resolved_video_measurement_toolchain()
+    )
+    assert full_cache is not None
+    original_output = full_cache.read_bytes()
+    shutil.copyfile(bright_tail_video, video)
+    summary = measure_camera_summaries({"camera": video}, settings=settings)["camera"]
+    assert summary.black_frame_count == 0 < full.black_frame_count
+    assert full_cache.read_bytes() == original_output
+
+
+@pytest.mark.parametrize("damage", ["invalid-header", "missing-last-frame"])
 def test_corrupt_cache_is_replaced_from_a_fresh_decode(
-    black_tail_video: Path, tmp_path: Path
+    black_tail_video: Path, tmp_path: Path, damage: str
 ) -> None:
     cached_video = tmp_path / "cached.mp4"
     shutil.copyfile(black_tail_video, cached_video)
@@ -1509,10 +1561,15 @@ def test_corrupt_cache_is_replaced_from_a_fresh_decode(
         cached_video, settings, resolved_video_measurement_toolchain()
     )
     assert cache_path is not None
-    cache_path.write_text("not valid instrument output\n", encoding="utf-8")
+    if damage == "missing-last-frame":
+        # A prefix ending between frames is still valid FFmpeg metadata.
+        complete = cache_path.read_bytes()
+        cache_path.write_bytes(complete[: complete.rindex(b"\nframe:") + 1])
+    else:
+        cache_path.write_text("not valid instrument output\n", encoding="utf-8")
 
     repaired = measure_video_frame_statistics_for_hflow(cached_video, settings=settings)
-    assert repaired.decoded_frame_count == first.decoded_frame_count
+    assert repaired == first
     assert "lavfi.signalstats.YAVG" in cache_path.read_text(encoding="utf-8")
     assert not list(tmp_path.glob(".*.tmp"))
 

@@ -744,7 +744,7 @@ def test_canonical_episode_sparse_selection_past_argument_limit_uses_filter_file
         camera_topic = next(topic for topic in episode.cameras if "overhead_cam" in topic)
 
         monkeypatch.setattr(
-            episode, "_channel_log_times", lambda channel_id: np.arange(40000, dtype=np.int64)
+            episode, "_recorded_log_times", lambda topic: np.arange(40000, dtype=np.int64)
         )
 
         executed_command: list[str] = []

@@ -15,11 +15,14 @@ Guarantees:
 import inspect
 import logging
 import os
+import sys
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Protocol
+from typing import IO, TYPE_CHECKING, Protocol
 
 import numpy as np
 from mcap.reader import McapReader, make_reader
@@ -27,7 +30,11 @@ from mcap.records import Attachment, Metadata
 from mcap.stream_reader import CRCValidationError
 from zstandard import ZstdError
 
+from hflow import _mcap_indexes
 from hflow._mcap_buffers import JointStates, signed_timestamps
+
+if TYPE_CHECKING:
+    from hebbian_mcap import BatchReader
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +53,7 @@ CANONICAL_DECOMPRESSION_FAILED_REASON = "canonical-decompression-failed"
 
 @dataclass(frozen=True)
 class TopicInfo:
-    """Static description of one CHANNEL in an episode.
-
-    The name is historical: MCAP allows several channels per topic, and one
-    ``TopicInfo`` describes exactly one of them (identified by ``channel_id``).
-    """
+    """One MCAP channel, identified by ID even when several share its topic."""
 
     topic: str
     channel_id: int
@@ -158,6 +161,10 @@ def _native_window(start_ns: int | None, end_ns: int | None) -> bool:
     )
 
 
+class _TimestampIndex(Protocol):
+    def log_times(self, channel_id: int, /) -> bytes | np.ndarray | None: ...
+
+
 class PythonMcapEpisodeReader:
     """Read MCAP summaries and use Rust for indexed batches and numeric snapshots."""
 
@@ -174,6 +181,33 @@ class PythonMcapEpisodeReader:
             raise
         self._channels: dict[int, TopicInfo] | None = None
 
+    @cached_property
+    def _timestamp_index(self) -> _TimestampIndex | None:
+        import hebbian_mcap
+
+        open_index = getattr(hebbian_mcap, "open_timestamp_index", None)
+        if open_index is not None:
+            index = self._native_read(lambda: open_index(self.path))
+            # A rejected native index needs a message read. Only a missing
+            # API or a replaced path calls for reading through the original fd.
+            if index is not None or self._same_recording():
+                return index
+        return _mcap_indexes.open_index(self._stream.fileno(), self._reader.get_summary())
+
+    def indexed_log_times(self, info: TopicInfo) -> np.ndarray | None:
+        """Use complete message indexes only for non-validating timing reads."""
+        if self._validate_crcs or self._timestamp_index is None:
+            return None
+        column = self._timestamp_index.log_times(info.channel_id)
+        if column is None:
+            return None
+        # The index sorts unsigned times. An out-of-range value makes
+        # the final element negative when viewed as signed nanoseconds.
+        times = np.frombuffer(column, dtype=np.int64)
+        if times.size != info.message_count or (times.size and times[-1] < 0):
+            return None
+        return times
+
     def joint_states(self, info: TopicInfo) -> JointStates | None:
         """Read an ordered native snapshot when this channel supports one."""
         if (
@@ -188,26 +222,30 @@ class PythonMcapEpisodeReader:
         snapshot = self._native_read(lambda: read_joint_state_channel(self.path, info.channel_id))
         return JointStates(snapshot) if snapshot is not None else None
 
-    def _native_read[Result](self, read: Callable[[], Result | None]) -> Result | None:
+    def file_stat(self) -> os.stat_result:
+        """Identity of the recording held by this reader."""
+        return os.fstat(self._stream.fileno())
+
+    def _same_recording(self) -> bool:
         # Native readers open a second handle. Never mix a replacement file
         # with the summary and metadata from the original open stream.
-        def same_recording() -> bool:
-            try:
-                return os.path.samestat(os.fstat(self._stream.fileno()), self.path.stat())
-            except FileNotFoundError:
-                return False
+        try:
+            return os.path.samestat(self.file_stat(), self.path.stat())
+        except (FileNotFoundError, NotADirectoryError):
+            return False
 
-        if not same_recording():
+    def _native_read[Result](self, read: Callable[[], Result | None]) -> Result | None:
+        if not self._same_recording():
             return None
         try:
             result = read()
         except BufferError:
             return None
         except (OSError, ValueError):
-            if same_recording():
+            if self._same_recording():
                 raise
             return None
-        return result if same_recording() else None
+        return result if self._same_recording() else None
 
     def channels(self) -> dict[int, TopicInfo]:
         if self._channels is not None:
@@ -300,39 +338,121 @@ class PythonMcapEpisodeReader:
             return
         if topics is not None and not topics:
             return
-        # Strict source reads preserve the MCAP library's exact CRC and
-        # decompression exceptions. Once a native stream starts, never replay
-        # it on failure, even when earlier batches have already been consumed.
-        if not self._validate_crcs and _native_window(start_ns, end_ns):
-            from hebbian_mcap import open_batches
-
-            selected_ids = (
-                [identifier for identifier in wanted_channel_ids if 0 <= identifier < 2**16]
-                if wanted_channel_ids is not None
-                else None
-            )
-            batches = self._native_read(
-                lambda: open_batches(
-                    self.path,
-                    channel_ids=selected_ids,
-                    topics=list(topics) if topics is not None else None,
-                    start_ns=start_ns,
-                    end_ns=end_ns,
-                    max_messages=max(1, batch_max_messages),
-                    max_bytes=max(0, batch_max_bytes),
+        batches = self._open_native_batches(
+            topics, wanted_channel_ids, start_ns, end_ns, batch_max_messages, batch_max_bytes
+        )
+        delivered: Counter[int] = Counter()
+        if batches is not None:
+            while True:
+                try:
+                    batch = next(batches, None)
+                except (ValueError, BufferError):
+                    if not self._validate_crcs:
+                        raise
+                    # The original stream supplies the precise exception or
+                    # finishes a layout the native decoder cannot read.
+                    break
+                if batch is None:
+                    return
+                channel_id, topic, log_times, publish_times, payloads = batch
+                if self._validate_crcs:
+                    delivered[channel_id] += 1
+                yield MessageBatch(
+                    topic=topic,
+                    channel_id=channel_id,
+                    log_times=signed_timestamps(log_times),
+                    publish_times=signed_timestamps(publish_times),
+                    data=payloads,
                 )
-            )
-            if batches is not None:
-                for channel_id, topic, log_times, publish_times, payloads in batches:
-                    yield MessageBatch(
-                        topic=topic,
-                        channel_id=channel_id,
-                        log_times=signed_timestamps(log_times),
-                        publish_times=signed_timestamps(publish_times),
-                        data=payloads,
-                    )
-                return
 
+        # Both readers apply the same limits per channel. Their relative
+        # order across channels is unspecified, so skip each prefix separately.
+        for python_batch in self._python_batches(
+            topics, wanted_channel_ids, start_ns, end_ns, batch_max_messages, batch_max_bytes
+        ):
+            if delivered[python_batch.channel_id]:
+                delivered[python_batch.channel_id] -= 1
+            else:
+                yield python_batch
+
+    def _open_native_batches(
+        self,
+        topics: Sequence[str] | None,
+        wanted_channel_ids: frozenset[int] | None,
+        start_ns: int | None,
+        end_ns: int | None,
+        batch_max_messages: int,
+        batch_max_bytes: int,
+    ) -> "BatchReader | None":
+        # Strict selections follow the Python reader's exact chunk coverage,
+        # including shared topics and empty time windows.
+        if self._validate_crcs and any(
+            selection is not None for selection in (topics, wanted_channel_ids, start_ns, end_ns)
+        ):
+            return None
+        if (
+            not _native_window(start_ns, end_ns)
+            or max(batch_max_messages, batch_max_bytes) > sys.maxsize
+        ):
+            return None
+
+        from hebbian_mcap import BatchReader, open_batches, verify_integrity
+
+        def open_selected_batches() -> BatchReader | None:
+            batches = open_batches(
+                self.path,
+                channel_ids=(
+                    [identifier for identifier in wanted_channel_ids if 0 <= identifier < 2**16]
+                    if wanted_channel_ids is not None
+                    else None
+                ),
+                topics=list(topics) if topics is not None else None,
+                start_ns=start_ns,
+                end_ns=end_ns,
+                max_messages=max(1, batch_max_messages),
+                max_bytes=max(0, batch_max_bytes),
+                validate_crcs=self._validate_crcs,
+            )
+            if batches is None or not self._validate_crcs:
+                return batches
+            # CRC checks alone cannot detect malformed schemas or channels.
+            if not getattr(batches, "validates_definitions", False):
+                try:
+                    verify_integrity(self.path)
+                except (ValueError, NotImplementedError):
+                    return None
+            return batches
+
+        return self._native_read(open_selected_batches)
+
+    @cached_property
+    def _can_filter_chunks_by_topic(self) -> bool:
+        """A channel cannot appear in more chunks than it has messages."""
+        summary = self._reader.get_summary()
+        if summary is None or summary.statistics is None or not summary.chunk_indexes:
+            return True
+        counts = summary.statistics.channel_message_counts
+        indexed = Counter(
+            channel_id
+            for chunk in summary.chunk_indexes
+            for channel_id in chunk.message_index_offsets
+        )
+        if any(chunks > counts.get(channel_id, 0) for channel_id, chunks in indexed.items()):
+            return False
+        # An unindexed chunk could contain a channel absent from every index.
+        return any(not chunk.message_index_offsets for chunk in summary.chunk_indexes) or all(
+            count == 0 or channel_id in indexed for channel_id, count in counts.items()
+        )
+
+    def _python_batches(
+        self,
+        topics: Sequence[str] | None,
+        wanted_channel_ids: frozenset[int] | None,
+        start_ns: int | None,
+        end_ns: int | None,
+        batch_max_messages: int,
+        batch_max_bytes: int,
+    ) -> Iterator[MessageBatch]:
         # The Python reader can skip chunks by topic. Keep the exact ID
         # filter too, since a topic may be shared by several channels.
         if topics is None and wanted_channel_ids is not None:
@@ -348,19 +468,6 @@ class PythonMcapEpisodeReader:
                 if not topics:
                     return
 
-        yield from self._python_batches(
-            topics, wanted_channel_ids, start_ns, end_ns, batch_max_messages, batch_max_bytes
-        )
-
-    def _python_batches(
-        self,
-        topics: Sequence[str] | None,
-        wanted_channel_ids: frozenset[int] | None,
-        start_ns: int | None,
-        end_ns: int | None,
-        batch_max_messages: int,
-        batch_max_bytes: int,
-    ) -> Iterator[MessageBatch]:
         topics_by_channel_id: dict[int, str] = {}
         pending_log_times: dict[int, list[int]] = {}
         pending_publish_times: dict[int, list[int]] = {}
@@ -379,6 +486,10 @@ class PythonMcapEpisodeReader:
             return batch
 
         selected_topics = list(topics) if topics is not None else None
+        if selected_topics and not self._can_filter_chunks_by_topic:
+            # The stock reader trusts the index. Filter on the actual records
+            # when the chunk membership disagrees with the summary counts.
+            selected_topics = None
         if _EXPLICIT_BOUNDS:
             messages = self._reader.iter_messages(
                 topics=selected_topics,
@@ -391,6 +502,8 @@ class PythonMcapEpisodeReader:
                 topics=selected_topics, start_time=start_ns, end_time=end_ns, log_time_order=True
             )
         for _schema, channel, message in messages:
+            if selected_topics is None and topics is not None and channel.topic not in topics:
+                continue
             # The stock reader filters by topic only. Channels can share a topic.
             if wanted_channel_ids is not None and channel.id not in wanted_channel_ids:
                 continue
@@ -410,6 +523,7 @@ class PythonMcapEpisodeReader:
             yield flush(channel_id)
 
     def close(self) -> None:
+        self.__dict__.pop("_timestamp_index", None)
         self._stream.close()
 
     def __enter__(self) -> "PythonMcapEpisodeReader":

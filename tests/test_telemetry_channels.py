@@ -95,12 +95,17 @@ def test_odometry_numpy_paths_do_not_flatten_arrow_columns(tmp_path: Path) -> No
 
     with Episode(path) as episode:
         channel = episode.channel("/odom")
-        np.testing.assert_array_equal(channel.to_numpy("pose.pose.position.x"), [2.75])
-        np.testing.assert_array_equal(channel.to_numpy("pose.covariance"), [covariance])
-        assert channel.to_arrow().to_pydict() == {
+        snapshot = channel.to_arrow()
+        assert snapshot.to_pydict() == {
             "log_time_ns": [10],
             "child_frame_id": ["base_link"],
         }
+        np.testing.assert_array_equal(channel.to_numpy("pose.pose.position.x"), [2.75])
+        np.testing.assert_array_equal(channel.to_numpy("pose.covariance"), [covariance])
+        assert channel.to_arrow().equals(snapshot)
+        channel.messages[0].child_frame_id = "edited"
+        assert channel.to_arrow()["child_frame_id"].to_pylist() == ["edited"]
+        assert snapshot["child_frame_id"].to_pylist() == ["base_link"]
 
 
 def test_nonstandard_imu_respects_nested_field_order(tmp_path: Path) -> None:

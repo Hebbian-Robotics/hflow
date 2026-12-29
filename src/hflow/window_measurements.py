@@ -18,13 +18,9 @@ import re
 import subprocess
 import tempfile
 import threading
-from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import IO
-
-import numpy as np
 
 from hflow._frame_budget import ffmpeg_decoder_maximum_pixels
 from hflow._video_measurement_toolchain import resolved_video_measurement_toolchain
@@ -47,6 +43,7 @@ from hflow._video_measurements._motion_stream import (
     iter_frame_motion,
 )
 from hflow._video_measurements._toolchain import VideoMeasurementToolchain
+from hflow._y4m import Y4mLumaFrames
 from hflow.blur import BlurSummary, summarize_blur_scores
 from hflow.camera_motion import CameraShakeSummary, summarize_camera_shake
 from hflow.ffmpeg._process import MediaCommandResult, MediaToolError, media_input_was_rejected
@@ -72,7 +69,6 @@ _MAXIMUM_DIAGNOSTIC_BYTES = 65536
 # Metadata destinations are FFmpeg filter option values; restricting the private
 # temporary path avoids filter-graph escaping rules for ':', ',', ';', '[' and quotes.
 _FILTER_SAFE_PATH = re.compile(r"^[A-Za-z0-9/._-]+$")
-_Y4M_DIMENSIONS = re.compile(rb"\bW(?P<width>\d+) H(?P<height>\d+)\b")
 
 
 @dataclass(frozen=True)
@@ -276,7 +272,7 @@ def _measure_video_window(
             try:
                 if selection.camera_shake is not None:
                     assert decoding_process.stdout is not None
-                    luma_frames = _Y4mLumaFrames(
+                    luma_frames = Y4mLumaFrames(
                         decoding_process.stdout,
                         maximum_frame_pixels=limits.maximum_frame_pixels,
                     )
@@ -441,43 +437,6 @@ def _shared_decode_graph(
         for argument in ("-map", f"[{name}_output]", *muxer_arguments)
     ]
     return filter_graph, output_arguments
-
-
-class _Y4mLumaFrames(Iterator[np.ndarray]):
-    """Read grey YUV4MPEG2 frames; the header carries the rotated output size."""
-
-    def __init__(self, stream: IO[bytes], *, maximum_frame_pixels: int) -> None:
-        self._stream = stream
-        self._maximum_frame_pixels = maximum_frame_pixels
-        self._frame_shape: tuple[int, int] | None = None
-        self.frame_count = 0
-
-    def __next__(self) -> np.ndarray:
-        if self._frame_shape is None:
-            header = self._stream.readline()
-            if not header:
-                raise StopIteration
-            dimensions = _Y4M_DIMENSIONS.search(header)
-            if not header.startswith(b"YUV4MPEG2 ") or dimensions is None:
-                raise MediaToolError("window decode produced an invalid luma stream header")
-            frame_height, frame_width = int(dimensions["height"]), int(dimensions["width"])
-            if frame_height * frame_width > self._maximum_frame_pixels:
-                raise MediaToolError(
-                    f"window decode produced {frame_width}x{frame_height} luma frames, which "
-                    f"exceed the {self._maximum_frame_pixels}-pixel frame budget"
-                )
-            self._frame_shape = (frame_height, frame_width)
-        frame_header = self._stream.readline()
-        if not frame_header:
-            raise StopIteration
-        if not frame_header.startswith(b"FRAME"):
-            raise MediaToolError("window decode produced an invalid luma frame header")
-        frame_byte_count = self._frame_shape[0] * self._frame_shape[1]
-        frame_payload = self._stream.read(frame_byte_count)
-        if len(frame_payload) != frame_byte_count:
-            raise MediaToolError("window decode produced a truncated luma frame")
-        self.frame_count += 1
-        return np.frombuffer(frame_payload, dtype=np.uint8).reshape(self._frame_shape)
 
 
 def _read_blur_summary(blur_path: Path) -> BlurSummary:

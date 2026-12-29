@@ -504,7 +504,7 @@ def _measure_mediapipe_hands(
     measurements: dict[str, MeasurementValue] = {}
     intervals: list[Interval] = []
     for topic in selected_cameras:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         if len(stamps_ns) < 2:
             measurements[f"{topic}/hand_detection_frame_count"] = 0
             continue

@@ -47,8 +47,9 @@ Commands, agent instructions, and evaluation limitations:
 **Use it for:** seeing the complete in-process lifecycle on a small multimodal
 episode.
 
-**Prerequisites:** the normal development environment from the repository root;
-no Docker, scheduler, network service, or API key.
+Run from the repository root. On Linux, HFlow downloads its managed
+FFmpeg build on first use unless you supply `HFLOW_FFMPEG` and
+`HFLOW_FFPROBE`. On macOS, install both binaries on `PATH`.
 
 ```bash
 uv sync --locked
@@ -57,8 +58,9 @@ uv run python examples/quickstart.py
 
 The example synthesizes `data/sample/episode_0001.mcap`, writes a canonical
 episode under `data/test-runs/`, and prints the measurements from timestamp,
-motion, and camera-health checks. Pass an existing MCAP path as the first
-argument to process your own recording.
+motion, and camera-health checks. To use your own MCAP, pass its path as the first
+argument. The checks expect at least two numeric `/joint_states` samples
+at 100 Hz and a camera topic containing `wrist_cam`.
 
 Code: [`quickstart.py`](./quickstart.py)
 
@@ -206,12 +208,10 @@ Guide and expected artifacts: [`egocentric/README.md`](./egocentric/README.md)
 
 ## Synthetic stress corpus
 
-**Use it for:** a repeatable throughput measurement over a corpus large enough
-to be worth timing, with no download.
-
-**Prerequisites:** the normal development environment plus `ffmpeg` on `PATH`;
-no Docker, network, or API key. Two hundred episodes take a few minutes and
-about 1 GB of disk.
+Measure throughput on a seeded synthetic corpus. Two hundred episodes
+use about 1 GB of disk. Linux downloads the managed FFmpeg build on first
+use. To run offline, cache the build first or set `HFLOW_FFMPEG` and
+`HFLOW_FFPROBE`. On macOS, install both binaries on `PATH`.
 
 ```bash
 uv run python examples/stress/synthetic.py --episodes 200 --seed 42
@@ -220,10 +220,10 @@ uv run python examples/stress/synthetic.py --episodes 200 --seed 42
 The example plans a seeded corpus (2 to 10 s, one to three cameras at 10, 15,
 or 30 Hz, with black segments and joint jumps injected at a fixed rate), writes
 it to `./stress_corpus`, runs `App.process` over every episode, and prints the
-per-episode wall time and the distribution of check statuses. The same
-`--episodes` and `--seed` always plan the same corpus, so runs before and after
-a change are comparable. Use `--generate-only` to build a corpus without
-ingesting it, and `--ingest-only` to re-run against one you already have.
+per-episode wall time and the distribution of check statuses. Use the same `--episodes` and `--seed` to reproduce
+the corpus. Choose a fresh `--data-root` for each cold ingest measurement
+so cached results cannot affect the comparison. Use `--generate-only` to
+build the corpus and `--ingest-only` to process an existing one.
 
 Code: [`stress/synthetic.py`](./stress/synthetic.py)
 
@@ -287,9 +287,8 @@ Exporter v4 writes the official `codebase_version: v3.0`, task count, range-form
 training split, and pandas-indexed `meta/tasks.parquet`. Task strings resolve
 through the official loader, including sources with sparse task IDs or a JSONL
 task registry. `meta/tasks.parquet` is positional, so source task IDs above
-1,000,000 are refused. It retains the source schemas and complete feature
-registry from v3. Regenerate earlier exports for official loader compatibility. This does not
-change HFlow's canonical episode format or transform behavior version.
+1,000,000 are refused. The export preserves the source schemas
+and complete feature registry.
 
 The opt-in compatibility test exports real tiny MP4s and reads metadata, camera
 tensors, and a complete episode with LeRobot 0.4.4 (dataset format v3.0) using its

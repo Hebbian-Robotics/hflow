@@ -16,11 +16,14 @@ rather than a shared ``message_count``.
 """
 
 import hashlib
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
+from hebbian_mcap import CompressedVideoCodec
 
+from hflow._content_digest import compute_content_digest
 from hflow._field_guards import (
     require_finite_float,
     require_int_in_range,
@@ -33,7 +36,8 @@ from hflow._trajectory_checks import (
     _measure_trajectory_segments,
 )
 from hflow._video_measurement_toolchain import (
-    measure_video_frame_statistics_for_hflow,
+    measure_camera_summaries,
+    measure_camera_videos,
     resolved_video_measurement_toolchain,
 )
 from hflow._video_measurements import (
@@ -48,8 +52,10 @@ from hflow._video_measurements import (
     VideoFrameStatistics,
     measure_camera_motion,
 )
+from hflow._video_measurements._frame_statistics import CameraFrameSummary
 from hflow.asyncio_utils import run_blocking
-from hflow.episode import ChannelData, Episode
+from hflow.episode import Episode
+from hflow.format import PASSTHROUGH_VIDEO_SCHEMA_NAMES
 from hflow.steps import (
     CheckFunction,
     CheckResult,
@@ -59,7 +65,7 @@ from hflow.steps import (
     MeasurementValue,
     Threshold,
 )
-from hflow.video import split_annex_b_stream
+from hflow.video import inspect_video_picture
 
 # Recommended camera-integrity thresholds over the keys `camera_frame_stats`
 # emits. Shipped as a VALUE, not a default: nothing gates until a pipeline
@@ -191,7 +197,7 @@ def _timestamp_regularity_keys(
     selected, state_topics = _timestamp_regularity_resolve_selected(episode, topics)
     keys: set[str] = set()
     for topic in selected:
-        if episode.channel(topic).timestamps.size < 2:
+        if episode.timestamps(topic).size < 2:
             keys.add(f"{topic}/period_sample_count")
             continue
         keys.add(f"{topic}/median_dt_s")
@@ -200,9 +206,9 @@ def _timestamp_regularity_keys(
     camera_topics = [
         topic
         for topic in episode.cameras
-        if topic in selected and episode.channel(topic).timestamps.size > 0
+        if topic in selected and episode.timestamps(topic).size > 0
     ]
-    state_topics = [topic for topic in state_topics if episode.channel(topic).timestamps.size > 0]
+    state_topics = [topic for topic in state_topics if episode.timestamps(topic).size > 0]
     if camera_topics and state_topics:
         reference = max(state_topics, key=lambda topic: episode.topics[topic].message_count)
         for camera in camera_topics:
@@ -245,7 +251,7 @@ def _timestamp_regularity_value(
             raise ValueError(f"timestamp_regularity has no branch for the key {key!r}")
         if ref_in_key != sync.reference_topic or cam_topic not in sync.camera_topics:
             raise ValueError(f"timestamp_regularity has no branch for the key {key!r}")
-        cam_stamps = episode.channel(cam_topic).timestamps
+        cam_stamps = episode.timestamps(cam_topic)
         ref_stamps = sync.reference_stamps_ns
         match name:
             case "start_offset_s":
@@ -327,7 +333,7 @@ def _measure_timestamp_regularity(
     per_topic: dict[str, _TimestampRegularityPerTopic] = {}
     gap_indices_by_topic: dict[str, list[int]] = {}
     for topic in selected:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         if len(stamps_ns) < 2:
             per_topic[topic] = _TimestampRegularityPerTopic(
                 stamps_ns=stamps_ns, deltas_s=None, expected_period_s=0.0, sparse=True
@@ -357,7 +363,7 @@ def _measure_timestamp_regularity(
         sync = _TimestampRegularitySync(
             camera_topics=tuple(camera_topics),
             reference_topic=reference,
-            reference_stamps_ns=episode.channel(reference).timestamps,
+            reference_stamps_ns=per_topic[reference].stamps_ns,
         )
     else:
         sync = _TimestampRegularitySync(
@@ -486,7 +492,7 @@ def _camera_frame_stats_keys(episode: Episode, *, cameras: Sequence[str] | None 
     keys: set[str] = set()
     has_nonempty_camera = False
     for topic in selected:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         keys.add(f"{topic}/message_count")
         if stamps_ns.size == 0:
             continue
@@ -523,37 +529,19 @@ class _CameraIntermediates:
     """
 
     stamps_ns: np.ndarray
-    stats: VideoFrameStatistics
+    stats: CameraFrameSummary | VideoFrameStatistics
     # None below two messages or on non-advancing timestamps, mirroring the branches that need a rate.
     expected_frame_count: int | None
 
 
 def _camera_intermediates(
-    episode: Episode,
-    topic: str,
-    *,
-    expected_hz: dict[str, float] | None = None,
-    black_frame_amount_pct: int = 98,
-    black_pixel_threshold: int = 17,
-    freeze_noise_db: float = -60.0,
-    freeze_min_duration_s: float = 2.0,
-    bright_luma_threshold: float = 235.0,
+    stamps_ns: np.ndarray,
+    stats: CameraFrameSummary | VideoFrameStatistics,
+    declared_hz: float | None,
 ) -> _CameraIntermediates:
-    stamps_ns = episode.channel(topic).timestamps
-    stats = measure_video_frame_statistics_for_hflow(
-        episode.video(topic),
-        settings=FrameStatisticsSettings(
-            black_frame_minimum_pixel_share_percent=black_frame_amount_pct,
-            black_pixel_luma_threshold=black_pixel_threshold,
-            freeze_noise_tolerance_decibels=freeze_noise_db,
-            freeze_minimum_duration_seconds=freeze_min_duration_s,
-            overexposed_average_luma_threshold=bright_luma_threshold,
-        ),
-    )
     expected_frame_count = None
     if stamps_ns.size >= 2:
         deltas_s = np.diff(stamps_ns) / 1e9
-        declared_hz = (expected_hz or {}).get(topic)
         if declared_hz and declared_hz > 0:
             expected_period_s = 1.0 / declared_hz
         else:
@@ -657,15 +645,15 @@ async def camera_frame_stats(
 ) -> CheckResult:
     """Camera blackout, freeze, exposure, and frame-count evidence per camera.
 
-    Wraps the incubating single-decode video measurement instrument
-    (blackframe + freezedetect + signalstats in one filter graph, one shared
-    frame denominator) over each camera's lossless MP4 remux, and compares
-    the stored frame count against the rate the stream claims (declared
-    ``expected_hz`` when given, else the stream's median delta), and compares
-    messages present with frames decoded. Runs of black frames and freeze
-    spans become labeled ``black:<topic>`` and ``freeze:<topic>`` intervals
-    in log time. Requires a canonical episode
-    (``Episode.video`` remuxes in-band H.264 only).
+    Measures every decoded frame of each camera's lossless MP4 remux. Direct
+    calls use the full FFmpeg graph shared with :func:`camera_signal_quality`.
+    When only automatic checks run, HFlow can compute mean luma from the
+    decoded pixels and skip the signal-quality filters.
+
+    Compares stored messages with decoded frames and with the count expected
+    from ``expected_hz`` or the stream's median timestamp delta. Black runs and
+    freezes become ``black:<topic>`` and ``freeze:<topic>`` intervals in log time.
+    Requires a canonical episode with in-band H.264 for ``Episode.video``.
 
     Evidence only, as always: blackout/exposure thresholds (including
     ``bright_luma_threshold``) and any verdict stay user-owned.
@@ -696,9 +684,20 @@ async def camera_frame_stats(
     )
 
 
+async def _automatic_camera_frame_stats(
+    episode: Episode, *, sample_fps: float | None
+) -> CheckResult:
+    """Use just the default evidence when the execution plan needs no signal metrics."""
+    return await run_blocking(
+        _measure_camera_frame_stats, episode, summary_only=True, sample_fps=sample_fps
+    )
+
+
 def _measure_camera_frame_stats(
     episode: Episode,
     *,
+    summary_only: bool = False,
+    sample_fps: float | None = None,
     cameras: Sequence[str] | None = None,
     expected_hz: dict[str, float] | None = None,
     black_frame_amount_pct: int = 98,
@@ -722,24 +721,27 @@ def _measure_camera_frame_stats(
         raise ValueError(f"bright_luma_threshold must be in [0, 255], got {bright_luma_threshold}")
 
     selected_cameras = _resolve_selected_cameras(episode, cameras)
-    empty_cameras = {
-        topic for topic in selected_cameras if episode.channel(topic).timestamps.size == 0
-    }
+    timestamps = {topic: episode.timestamps(topic) for topic in dict.fromkeys(selected_cameras)}
+    videos = {topic: episode.video(topic) for topic, times in timestamps.items() if times.size}
+    settings = FrameStatisticsSettings(
+        black_frame_minimum_pixel_share_percent=black_frame_amount_pct,
+        black_pixel_luma_threshold=black_pixel_threshold,
+        freeze_noise_tolerance_decibels=freeze_noise_db,
+        freeze_minimum_duration_seconds=freeze_min_duration_s,
+        overexposed_average_luma_threshold=bright_luma_threshold,
+    )
+    if summary_only:
+        with episode._stage_frame_samples(videos, sample_fps) as staged:
+            statistics = measure_camera_summaries(videos, settings=settings, staged=staged)
+    else:
+        statistics = measure_camera_videos(videos, settings=settings)
     intermediates_by_topic = {
-        topic: _camera_intermediates(
-            episode,
-            topic,
-            expected_hz=expected_hz,
-            black_frame_amount_pct=black_frame_amount_pct,
-            black_pixel_threshold=black_pixel_threshold,
-            freeze_noise_db=freeze_noise_db,
-            freeze_min_duration_s=freeze_min_duration_s,
-            bright_luma_threshold=bright_luma_threshold,
-        )
-        for topic in selected_cameras
-        if topic not in empty_cameras
+        topic: _camera_intermediates(timestamps[topic], stats, (expected_hz or {}).get(topic))
+        for topic, stats in statistics.items()
     }
-    empty_count_keys = {f"{topic}/message_count" for topic in empty_cameras}
+    empty_count_keys = {
+        f"{topic}/message_count" for topic, times in timestamps.items() if not times.size
+    }
     measurements: dict[str, MeasurementValue] = {
         key: 0 if key in empty_count_keys else _camera_value(key, intermediates_by_topic)
         for key in sorted(_camera_frame_stats_keys(episode, cameras=selected_cameras))
@@ -865,16 +867,6 @@ def _timestamp_regularity_resolve_selected(
     return selected, state_topics
 
 
-def _camera_has_messages(episode: Episode, topic: str) -> bool:
-    """Whether a camera topic recorded anything, from the summary statistics.
-
-    A declared camera channel can be empty (#528), and there is no video to
-    remux for it. Read from the channel summary so asking costs no payload
-    read for the populated cameras that are about to be decoded anyway.
-    """
-    return any(info.message_count > 0 for info in episode.channels.values() if info.topic == topic)
-
-
 def _resolve_selected_cameras(episode: Episode, cameras: Sequence[str] | None) -> list[str]:
     """The cameras a check ran over: the caller's list, or every camera.
 
@@ -900,69 +892,31 @@ def _episode_duration_intermediates(
     episode: Episode,
     topics: Sequence[str] | None,
 ) -> _EpisodeDurationIntermediates:
-    """Explicit ``topics`` select as given; otherwise stream nonempty topics
-    without retaining their payloads in the episode's channel cache."""
+    """Statistics select default topics. Actual log times supply all measurements."""
     infos = episode.topics
-    selected = (
-        list(topics)
+    multiplicities = Counter(
+        topics
         if topics is not None
-        else sorted(topic for topic, info in infos.items() if info.message_count >= 1)
+        else (topic for topic, info in infos.items() if info.message_count > 0)
     )
-    if topics is None:
-        # Statistics select topics, but need not agree with the messages.
-        # Keep measuring actual timestamps/counts rather than summary values.
-        #
-        # Reaching past Episode to its reader is the point rather than an
-        # oversight: episode.channel() caches every payload it decodes, and
-        # this check wants only the timestamps (#499). Going through the
-        # public accessor would populate the cache, which is the cost being
-        # removed. Batches arrive per channel in log-time order, so the first
-        # and last stamps of a batch are its bounds.
-        #
-        # The explicit-topics path below stays on episode.channel(), which
-        # refuses an unknown topic with a message naming it; indexing `infos`
-        # here would raise a bare KeyError instead. The two must agree on
-        # measurements for the same selection, which
-        # test_episode_duration_paths_agree_on_the_same_selection pins.
-        start_ns: int | None = None
-        end_ns: int | None = None
-        message_count_total = 0
-        if selected:
-            for batch in episode._reader.iter_batches(
-                topics=selected,
-                channel_ids=[infos[topic].channel_id for topic in selected],
-            ):
-                stamps_ns = batch.log_times
-                if len(stamps_ns) == 0:
-                    continue
-                message_count_total += len(stamps_ns)
-                first_ns, last_ns = int(stamps_ns[0]), int(stamps_ns[-1])
-                start_ns = first_ns if start_ns is None else min(start_ns, first_ns)
-                end_ns = last_ns if end_ns is None else max(end_ns, last_ns)
-        return _EpisodeDurationIntermediates(
-            duration_s=(end_ns - start_ns) / 1e9
-            if start_ns is not None and end_ns is not None
-            else 0.0,
-            message_count_total=message_count_total,
-            topic_count=len(selected),
-        )
-    start_candidates_ns: list[int] = []
-    end_candidates_ns: list[int] = []
+    start_ns: int | None = None
+    end_ns: int | None = None
     message_count_total = 0
-    for topic in selected:
-        stamps_ns = episode.channel(topic).timestamps
+    for topic, stamps_ns in episode._iter_topic_log_times(
+        multiplicities, include_edits=topics is not None
+    ):
         if len(stamps_ns) == 0:
             continue
-        message_count_total += len(stamps_ns)
-        start_candidates_ns.append(int(stamps_ns[0]))
-        end_candidates_ns.append(int(stamps_ns[-1]))
-    duration_s = (
-        (max(end_candidates_ns) - min(start_candidates_ns)) / 1e9 if start_candidates_ns else 0.0
-    )
+        message_count_total += len(stamps_ns) * multiplicities[topic]
+        first_ns, last_ns = int(stamps_ns[0]), int(stamps_ns[-1])
+        start_ns = first_ns if start_ns is None else min(start_ns, first_ns)
+        end_ns = last_ns if end_ns is None else max(end_ns, last_ns)
     return _EpisodeDurationIntermediates(
-        duration_s=duration_s,
+        duration_s=(end_ns - start_ns) / 1e9
+        if start_ns is not None and end_ns is not None
+        else 0.0,
         message_count_total=message_count_total,
-        topic_count=len(selected),
+        topic_count=multiplicities.total(),
     )
 
 
@@ -1089,7 +1043,7 @@ def _measure_action_rate(episode: Episode, *, topics: Sequence[str]) -> CheckRes
     end_candidates_ns: list[int] = []
     interval_count_total = 0
     for topic in topics:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         if len(stamps_ns) == 0:
             measurements[f"{topic}/message_rate_hz"] = 0.0
             continue
@@ -1118,22 +1072,6 @@ def _content_digest_keys(_episode: Episode) -> set[str]:
     return {_CONTENT_DIGEST_KEY}
 
 
-def _content_digest(episode: Episode) -> str:
-    digest = hashlib.sha256()
-    ordered_channels = sorted(
-        episode.channels.values(), key=lambda info: (info.topic, info.channel_id)
-    )
-    for info in ordered_channels:
-        channel = episode.channel(info.channel_id)
-        digest.update(info.topic.encode())
-        digest.update(len(channel.raw).to_bytes(8, "big"))
-        for log_time_ns, payload in zip(channel.timestamps, channel.raw, strict=True):
-            digest.update(int(log_time_ns).to_bytes(8, "big", signed=True))
-            digest.update(len(payload).to_bytes(8, "big"))
-            digest.update(payload)
-    return digest.hexdigest()
-
-
 async def content_digest(episode: Episode) -> CheckResult:
     """A stable digest of the episode's message content, for duplicate hunts.
 
@@ -1155,7 +1093,7 @@ async def content_digest(episode: Episode) -> CheckResult:
 
 
 def _measure_content_digest(episode: Episode) -> CheckResult:
-    return CheckResult(measurements={_CONTENT_DIGEST_KEY: _content_digest(episode)})
+    return CheckResult(measurements={_CONTENT_DIGEST_KEY: compute_content_digest(episode)})
 
 
 async def camera_stability(
@@ -1236,7 +1174,7 @@ def _measure_camera_stability(
     measurements: dict[str, MeasurementValue] = {}
     intervals: list[Interval] = []
     for topic in selected_cameras:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         if len(stamps_ns) < 2:
             measurements[f"{topic}/stability_sample_count"] = len(stamps_ns)
             continue
@@ -1451,22 +1389,25 @@ def _measure_camera_signal_quality(
     require_finite_float(freeze_noise_db, "freeze_noise_db")
     require_positive_float(freeze_min_duration_s, "freeze_min_duration_s")
 
-    selected_cameras = _resolve_selected_cameras(episode, cameras)
+    selected_cameras = dict.fromkeys(_resolve_selected_cameras(episode, cameras))
+    statistics = measure_camera_videos(
+        {
+            topic: episode.video(topic)
+            for topic in selected_cameras
+            if episode._recorded_log_times(topic).size
+        },
+        settings=FrameStatisticsSettings(
+            black_pixel_luma_threshold=black_pixel_threshold,
+            freeze_noise_tolerance_decibels=freeze_noise_db,
+            freeze_minimum_duration_seconds=freeze_min_duration_s,
+        ),
+    )
     measurements: dict[str, MeasurementValue] = {}
     for topic in selected_cameras:
-        if not _camera_has_messages(episode, topic):
-            # A declared camera with no messages has no video to decode, so
-            # it reports the zero count and withholds the readings (#528).
+        if topic not in statistics:
             measurements[f"{topic}/signal_frame_count"] = 0
             continue
-        frame_statistics = measure_video_frame_statistics_for_hflow(
-            episode.video(topic),
-            settings=FrameStatisticsSettings(
-                black_pixel_luma_threshold=black_pixel_threshold,
-                freeze_noise_tolerance_decibels=freeze_noise_db,
-                freeze_minimum_duration_seconds=freeze_min_duration_s,
-            ),
-        )
+        frame_statistics = statistics[topic]
         measurements.update(
             {
                 f"{topic}/signal_frame_count": frame_statistics.decoded_frame_count,
@@ -1685,7 +1626,7 @@ def _measure_camera_fps_conformance(
     selected_cameras = _resolve_selected_cameras(episode, cameras)
     measurements: dict[str, MeasurementValue] = {}
     for topic in selected_cameras:
-        stamps_ns = episode.channel(topic).timestamps
+        stamps_ns = episode.timestamps(topic)
         measurements[f"{topic}/fps_sample_count"] = len(stamps_ns)
         declared_fps = (nominal_fps or {}).get(topic)
         if declared_fps is not None:
@@ -1738,68 +1679,37 @@ def _classify_derived_fps(
     return "unrecoverable"
 
 
-def _payload_starts_a_keyframe(payload: bytes) -> bool:
-    """Whether one canonical video message carries an IDR access unit.
-
-    Reuses the encoder's own Annex B scan rather than re-deriving keyframe
-    syntax here, so the check and the writer can never disagree about what a
-    keyframe is. A payload that is not a single decodable access unit (a
-    non-canonical episode, or a codec this scan does not parse) is not counted:
-    conservative in the same direction as reporting no keyframes at all.
-    """
+def _video_codec(episode: Episode, topic: str) -> CompressedVideoCodec | None:
+    info = episode._resolve_channel_info(topic)
+    if info.schema_name not in PASSTHROUGH_VIDEO_SCHEMA_NAMES:
+        return None
     try:
-        access_units = split_annex_b_stream(payload)
+        return CompressedVideoCodec(
+            info.message_encoding, info.schema_encoding, info.schema_name, info.schema_data
+        )
+    except ValueError:
+        return None
+
+
+def _payload_starts_a_keyframe(codec: CompressedVideoCodec, message: bytes) -> bool:
+    """Count only a single, already-delimited IDR picture in the video field."""
+    try:
+        picture = inspect_video_picture(codec, message)
     except ValueError:
         return False
-    return len(access_units) == 1 and access_units[0].is_keyframe
+    return picture.is_keyframe and picture.repaired_message is None
 
 
-@dataclass(frozen=True)
-class _MediaDigestPerCamera:
-    """One camera channel's footage digest and byte count, computed once.
-
-    Reads no pixels and runs no decode; the body just walks the length-
-    framed payload bytes once and the dispatcher hands both numbers out
-    for the two keys the fact advertises.
-    """
-
-    digest_hex: str
-    total_bytes: int
-
-
-def _media_digest_intermediates(episode: Episode, topic: str) -> _MediaDigestPerCamera:
-    payloads = episode.channel(topic).raw
-    digest = hashlib.sha256()
-    total_bytes = 0
-    for payload in payloads:
-        digest.update(len(payload).to_bytes(8, "big"))
-        digest.update(payload)
-        total_bytes += len(payload)
-    return _MediaDigestPerCamera(digest_hex=digest.hexdigest(), total_bytes=total_bytes)
+def _media_keys_for_topic(topic: str) -> tuple[str, str]:
+    return f"{topic}/media_bytes", f"{topic}/media_digest"
 
 
 def _media_digest_keys(episode: Episode, *, cameras: Sequence[str] | None = None) -> set[str]:
-    """The one statement of ``media_digest``'s measurement key set.
-
-    Per selected camera: ``media_digest`` and ``media_bytes`` always --
-    both are produced in the same byte walk, so the fact's two-key claim
-    holds for every camera the default runs over.
-    """
-    selected_cameras = _resolve_selected_cameras(episode, cameras)
-    keys: set[str] = set()
-    for topic in selected_cameras:
-        keys.add(f"{topic}/media_digest")
-        keys.add(f"{topic}/media_bytes")
-    return keys
-
-
-def _media_digest_value(topic: str, name: str, inter: _MediaDigestPerCamera) -> MeasurementValue:
-    """Dispatcher for one ``media_digest`` key."""
-    if name == "media_digest":
-        return inter.digest_hex
-    if name == "media_bytes":
-        return inter.total_bytes
-    raise ValueError(f"media_digest has no branch for the key {topic}/{name}")
+    return {
+        key
+        for topic in _resolve_selected_cameras(episode, cameras)
+        for key in _media_keys_for_topic(topic)
+    }
 
 
 async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
@@ -1828,62 +1738,51 @@ async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None
 
 
 def _measure_media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
-    selected_cameras = _resolve_selected_cameras(episode, cameras)
+    digests = {topic: hashlib.sha256() for topic in _resolve_selected_cameras(episode, cameras)}
+    sizes: Counter[str] = Counter()
+    for info, _, payloads in episode._iter_raw_batches(digests):
+        topic = info.topic
+        digest = digests[topic]
+        for payload in payloads:
+            digest.update(len(payload).to_bytes(8, "big"))
+            digest.update(payload)
+            sizes[topic] += len(payload)
     measurements: dict[str, MeasurementValue] = {}
-    keys = sorted(_media_digest_keys(episode, cameras=selected_cameras))
-    for topic in selected_cameras:
-        inter = _media_digest_intermediates(episode, topic)
-        for key in keys:
-            # Split from the right: topics are paths, so one can be a
-            # ``/``-delimited prefix of another (``/cam``, ``/cam/depth``) and a
-            # ``startswith`` match would hand the child's keys to the parent.
-            # Measurement names never contain ``/``.
-            key_topic, _, name = key.rpartition("/")
-            if key_topic != topic:
-                continue
-            measurements[key] = _media_digest_value(topic, name, inter)
+    for topic, digest in digests.items():
+        bytes_key, digest_key = _media_keys_for_topic(topic)
+        measurements[bytes_key] = sizes[topic]
+        measurements[digest_key] = digest.hexdigest()
     return CheckResult(measurements=measurements)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _KeyframeIntervalPerCamera:
-    """One camera channel's keyframe walk, computed once.
-
-    The shared scan over ``channel.raw`` is the only fact the
-    ``keyframe_interval`` key set depends on that the body would not
-    already pay for; the body needs the index list to compute the
-    measurements, and the key set needs the count (zero / one / many)
-    to decide whether ``max_keyframe_gap_s`` and
-    ``median_keyframe_interval_s`` apply. ``_keyframe_indices`` runs
-    the scan and is the one source of that count.
-    """
-
-    frame_count: int
-    keyframe_indices: tuple[int, ...]
+    frame_count: int = 0
+    first_frame_is_keyframe: bool = False
+    last_timestamp_ns: int = 0
+    keyframe_times_ns: list[int] = field(default_factory=list)
 
 
-def _keyframe_indices(channel: ChannelData) -> tuple[int, ...]:
-    """Shared payload-scan helper for ``keyframe_interval``: which message
-    indices in ``channel.raw`` are keyframes. The body shares the result
-    with the key-set fact so each camera's payloads are scanned once.
-    """
-    return tuple(
-        index for index, payload in enumerate(channel.raw) if _payload_starts_a_keyframe(payload)
-    )
-
-
-def _keyframe_interval_intermediates(channel: ChannelData) -> _KeyframeIntervalPerCamera:
-    """One camera's keyframe scan, computed once and shared by the body and
-    the key-set fact (#480).
-
-    No empty-channel shortcut: ``_keyframe_indices`` on a channel with no
-    messages already returns ``()`` without inspecting a payload, so guarding
-    it would only add a branch that reads as if it saved something.
-    """
-    return _KeyframeIntervalPerCamera(
-        frame_count=channel.timestamps.size,
-        keyframe_indices=_keyframe_indices(channel),
-    )
+def _keyframe_interval_intermediates(
+    episode: Episode, cameras: Sequence[str]
+) -> dict[str, _KeyframeIntervalPerCamera]:
+    """Retain only keyframe times and the last timestamp across batches."""
+    by_topic = {topic: _KeyframeIntervalPerCamera() for topic in cameras}
+    codecs = {topic: _video_codec(episode, topic) for topic in by_topic}
+    for info, timestamps, payloads in episode._iter_raw_batches(by_topic):
+        topic = info.topic
+        if not len(timestamps):
+            continue
+        camera = by_topic[topic]
+        codec = codecs[topic]
+        for index, payload in enumerate(payloads):
+            if codec is not None and _payload_starts_a_keyframe(codec, payload):
+                if camera.frame_count == 0 and index == 0:
+                    camera.first_frame_is_keyframe = True
+                camera.keyframe_times_ns.append(int(timestamps[index]))
+        camera.frame_count += len(timestamps)
+        camera.last_timestamp_ns = int(timestamps[-1])
+    return by_topic
 
 
 def _keyframe_interval_keys(
@@ -1903,23 +1802,21 @@ def _keyframe_interval_keys(
     registration. The body supplies its already-computed intermediates;
     standalone callers compute them here.
     """
-    selected_cameras = _resolve_selected_cameras(episode, cameras)
-    keys: set[str] = set()
-    for topic in selected_cameras:
-        inter = (
-            _keyframe_interval_intermediates(episode.channel(topic))
-            if intermediates_by_camera is None
-            else intermediates_by_camera[topic]
+    if intermediates_by_camera is None:
+        intermediates_by_camera = _keyframe_interval_intermediates(
+            episode, _resolve_selected_cameras(episode, cameras)
         )
+    keys: set[str] = set()
+    for topic, inter in intermediates_by_camera.items():
         keys.add(f"{topic}/scanned_frame_count")
         if inter.frame_count == 0:
             continue
         keys.add(f"{topic}/keyframe_count")
         keys.add(f"{topic}/first_frame_is_keyframe")
-        if not inter.keyframe_indices:
+        if not inter.keyframe_times_ns:
             continue
         keys.add(f"{topic}/max_keyframe_gap_s")
-        if len(inter.keyframe_indices) >= 2:
+        if len(inter.keyframe_times_ns) >= 2:
             keys.add(f"{topic}/median_keyframe_interval_s")
     return keys
 
@@ -1928,7 +1825,6 @@ def _keyframe_interval_value(
     topic: str,
     name: str,
     inter: _KeyframeIntervalPerCamera,
-    stamps_ns: np.ndarray,
 ) -> MeasurementValue:
     """Dispatcher for one ``keyframe_interval`` key. The body builds the
     intermediates struct once per camera and iterates the fact's keys
@@ -1937,21 +1833,19 @@ def _keyframe_interval_value(
     if name == "scanned_frame_count":
         return inter.frame_count
     if name == "keyframe_count":
-        return len(inter.keyframe_indices)
+        return len(inter.keyframe_times_ns)
     if name == "first_frame_is_keyframe":
-        return int(bool(inter.keyframe_indices) and inter.keyframe_indices[0] == 0)
+        return int(inter.first_frame_is_keyframe)
     if name == "max_keyframe_gap_s":
-        if not inter.keyframe_indices:
+        if not inter.keyframe_times_ns:
             raise ValueError(f"{name!r}: fact named for a keyframe-less camera")
-        keyframe_stamps_ns = stamps_ns[list(inter.keyframe_indices)]
-        gaps_ns = np.diff(np.append(keyframe_stamps_ns, stamps_ns[-1]))
+        gaps_ns = np.diff([*inter.keyframe_times_ns, inter.last_timestamp_ns])
         positive_gaps_ns = gaps_ns[gaps_ns > 0]
         return float(np.max(positive_gaps_ns) / 1e9) if len(positive_gaps_ns) else 0.0
     if name == "median_keyframe_interval_s":
-        if len(inter.keyframe_indices) < 2:
+        if len(inter.keyframe_times_ns) < 2:
             raise ValueError(f"{name!r}: fact named for a camera with fewer than two keyframes")
-        keyframe_stamps_ns = stamps_ns[list(inter.keyframe_indices)]
-        intervals_ns = np.diff(keyframe_stamps_ns)
+        intervals_ns = np.diff(inter.keyframe_times_ns)
         return float(np.median(intervals_ns) / 1e9)
     raise ValueError(f"keyframe_interval has no branch for the key {topic}/{name}")
 
@@ -1988,35 +1882,12 @@ def _measure_keyframe_interval(
     episode: Episode, *, cameras: Sequence[str] | None = None
 ) -> CheckResult:
     selected_cameras = _resolve_selected_cameras(episode, cameras)
-    timestamps_by_camera: dict[str, np.ndarray] = {}
-    intermediates_by_camera: dict[str, _KeyframeIntervalPerCamera] = {}
-    # dict.fromkeys, not set: a repeated camera is loaded once but the
-    # measurement loop below still walks selected_cameras in the order the
-    # caller gave. Only the timestamps and the small keyframe struct are kept,
-    # so the channel's raw payloads are released as the loop moves on rather
-    # than all C being held at once.
-    for topic in dict.fromkeys(selected_cameras):
-        channel = episode.channel(topic)
-        timestamps_by_camera[topic] = channel.timestamps
-        intermediates_by_camera[topic] = _keyframe_interval_intermediates(channel)
-    keys = sorted(
-        _keyframe_interval_keys(
-            episode,
-            cameras=selected_cameras,
-            intermediates_by_camera=intermediates_by_camera,
-        )
-    )
+    intermediates = _keyframe_interval_intermediates(episode, selected_cameras)
+    keys = _keyframe_interval_keys(episode, intermediates_by_camera=intermediates)
     measurements: dict[str, MeasurementValue] = {}
-    for topic in selected_cameras:
-        stamps_ns = timestamps_by_camera[topic]
-        inter = intermediates_by_camera[topic]
-        for key in keys:
-            # Split from the right: a topic can be a path prefix of another
-            # (``/cam``, ``/cam/depth``); measurement names never contain ``/``.
-            key_topic, _, name = key.rpartition("/")
-            if key_topic != topic:
-                continue
-            measurements[key] = _keyframe_interval_value(topic, name, inter, stamps_ns)
+    for key in sorted(keys):
+        topic, _, name = key.rpartition("/")
+        measurements[key] = _keyframe_interval_value(topic, name, intermediates[topic])
     return CheckResult(measurements=measurements)
 
 
@@ -2034,12 +1905,9 @@ def _measure_keyframe_interval(
 #   state stream; on human egocentric video there is none, and a default that
 #   records nothing on a whole class of corpora is noise. A camera-less or
 #   camera-only recording simply gets fewer keys from the checks below.
-# - **Cheap enough to never think about.** `camera_frame_stats` costs one
-#   ffmpeg decode per camera and earns it (blackout, freeze, exposure, and
-#   the stored-versus-claimed frame count all come from that one pass).
-#   `camera_signal_quality` would cost a SECOND decode for a deeper reading of
-#   the same footage, so it stays opt-in, as does `camera_stability`, which
-#   needs the `motion` extra the core install does not carry.
+# - **Bounded default cost.** Frame statistics measure each camera once.
+#   Signal quality shares that decode with matching settings and adds optional
+#   diagnostics. Camera stability requires the motion extra.
 #
 # Automatic defaults are still explicitly versioned; HFlow is their author,
 # so it owns these promises on behalf of pipelines that accept the baseline.
@@ -2056,7 +1924,7 @@ _DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
     _AutomaticCheckDefinition(timestamp_regularity, "1", _timestamp_regularity_keys),
     # 3: black-frame runs join the freeze spans as black:<topic> intervals.
     _AutomaticCheckDefinition(camera_frame_stats, "3", _camera_frame_stats_keys),
-    _AutomaticCheckDefinition(keyframe_interval, "1", _keyframe_interval_keys),
+    _AutomaticCheckDefinition(keyframe_interval, "2", _keyframe_interval_keys),
     _AutomaticCheckDefinition(content_digest, "1", _content_digest_keys),
     _AutomaticCheckDefinition(media_digest, "1", _media_digest_keys),
 )

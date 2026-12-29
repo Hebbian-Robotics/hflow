@@ -307,30 +307,35 @@ def test_episode_reader_iter_metadata_yields_all_records(tmp_path: Path) -> None
     assert reader.metadata()["episode/v1"]["task"] == "second"
 
 
-def test_transcode_offsets_container_times_only(source_episode: Path, tmp_path: Path) -> None:
+def test_transcode_offsets_container_times_only(
+    source_episode: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from foxglove_schemas_protobuf.CompressedVideo_pb2 import CompressedVideo
 
     from hflow import McapSource
 
-    topic = f"/{SMALL_SPEC.cameras[0]}/compressed"
+    topics = [f"/{camera}/compressed" for camera in SMALL_SPEC.cameras]
     offset = 1_000_000_000
     output = tmp_path / "aligned.mcap"
+    # The first camera's encoded output shares storage with the second camera's input.
+    monkeypatch.setattr("hflow.transform._PAYLOAD_MEMORY_LIMIT_BYTES", 1)
     write_canonical_episode(
-        sources=[McapSource(source_episode, topics=[topic], offset_ns=offset)], output=output
+        sources=[McapSource(source_episode, topics=topics, offset_ns=offset)], output=output
     )
     with source_episode.open("rb") as stream:
-        expected = [
-            (m.log_time + offset, m.publish_time + offset, m.log_time)
-            for _, _, m in make_reader(stream).iter_messages(topics=[topic])
-        ]
+        expected = sorted(
+            (channel.topic, m.log_time + offset, m.publish_time + offset, m.log_time)
+            for _, channel, m in make_reader(stream).iter_messages(topics=topics)
+        )
     with output.open("rb") as stream:
-        actual = [
+        actual = sorted(
             (
+                channel.topic,
                 m.log_time,
                 m.publish_time,
                 CompressedVideo.FromString(m.data).timestamp.ToNanoseconds(),
             )
-            for _, _, m in make_reader(stream).iter_messages(topics=[topic])
-        ]
+            for _, channel, m in make_reader(stream).iter_messages(topics=topics)
+        )
     assert expected
     assert expected == actual

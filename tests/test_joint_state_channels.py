@@ -1,5 +1,6 @@
 """JointState channel access on independently encoded ROS 2 recordings."""
 
+import asyncio
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ from mcap.writer import Writer
 from mcap_ros2.writer import serialize_dynamic
 
 from hflow import Episode
+from hflow.checks import content_digest
 from hflow.resample import to_grid
 from hflow.testing import _JOINT_STATE_SCHEMA_TEXT, JOINT_STATE_SCHEMA_NAME
 
@@ -61,6 +63,8 @@ def test_joint_state_views_preserve_sample_identity_after_close(tmp_path: Path) 
         ],
     )
     with Episode(path) as episode:
+        # Hashing the recording must leave later numeric reads lazy.
+        asyncio.run(content_digest(episode))
         channel = episode.channel(_TOPIC)
 
     # For equal log times, preserve recording order even when publish times regress.

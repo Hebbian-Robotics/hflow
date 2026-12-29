@@ -1,8 +1,9 @@
 """The vertical slice in one file: one episode in, measurements out, zero
 infrastructure.
 
-Run it on your own recording (any standard MCAP, e.g. a rosbag2 file with
-compressed images), or with no argument to generate a synthetic sample::
+Run without arguments to generate a sample. For your own MCAP the checks
+expect at least two numeric ``/joint_states`` samples at 100 Hz and a
+camera topic containing ``wrist_cam``. Adjust the checks as needed::
 
     uv run python examples/quickstart.py [episode.mcap]
 

@@ -829,12 +829,7 @@ def write_bundle_manifest(
     venv_python: str,
     passthrough_environment_variables: tuple[str, ...],
 ) -> Path:
-    """Emit ``hflow-bundle.json``: the bundle described as data, not prose.
-
-    The artifact a provisioning service reads (and a future control plane
-    accepts as an upload's description) instead of regexing generated DAG
-    source or parsing DEPLOY.md. ``load_bundle`` prefers it too.
-    """
+    """Write ``hflow-bundle.json`` for provisioning tools and ``load_bundle``."""
     manifest_payload = {
         "manifest_version": BUNDLE_MANIFEST_VERSION,
         "kind": kind.value,  # serialized as its string value (JSON boundary)

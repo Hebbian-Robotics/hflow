@@ -1,20 +1,10 @@
 # Hosting HFlow: the data-plane contract
 
-This page is for whoever operates HFlow for other people -- a platform team
-running per-team workspaces, or the future managed offering README.md
-gestures at. It names the contract this repository provides toward that
-service: which seams exist, what crosses the control boundary, what the
-trust model is, and where the current limits are. The control
-plane itself (accounts, sign-up, billing, request authentication) is **not
-in this repository** and is not a pre-v1 commitment; everything below is
-about making that control plane an *addition*, never a rearchitecture.
-
-The topology is the one [ARCHITECTURE.md](./ARCHITECTURE.md#tenancy)
-commits to: a multi-tenant **control plane** over isolated per-customer
-**workspaces**, where the open-source single-tenant engine is the
-data-plane unit (the Dagster+/Prefect hybrid pattern). The design
-consequence taken throughout: **only metadata, states, and pointers cross
-the control boundary -- never episode bytes.**
+HFlow operates one [single-tenant workspace](./ARCHITECTURE.md#tenancy)
+per data root. Operators hosting multiple teams provide authentication,
+access controls and isolation between workspaces. An external service can
+submit work and track results using manifests, states and references.
+Episode bytes stay in the workspace and its workers.
 
 For stateless containers or batch workers without a durable catalog, use the
 [embedded worker workflow](./how-to/run-embedded-workers.md):
@@ -168,10 +158,6 @@ Consequences for a hosted deployment:
 
 ## Current limits
 
-Stated plainly, in the spirit of [ARCHITECTURE.md](./ARCHITECTURE.md)'s
-implemented/simplified/deferred matrix, so an operator sizes their
-deployment against facts:
-
 - **No metering or quotas.** `check_runs.duration_s` records per-step wall
   time, but everything in the catalog is written by the pipeline's own code
   -- treat it as informational, and meter from your orchestrator and storage
@@ -202,18 +188,11 @@ deployment against facts:
 - **A workspace's Airflow stack idles at several GB of RAM** across five
   long-running services (the compose file defines seven; two are one-shot
   init containers).
-- **Engine upgrades re-version a corpus only when processing changed.** An
-  hflow release no longer moves any identity by itself: `pipeline_version`
-  folds in `hflow.behavior.TRANSFORM_BEHAVIOR_VERSION` (bumped deliberately,
-  only when the transform would write different bytes) instead of the release
-  number, the canonical file's header carries no release number, and step
-  versions change only when their authors bump them.
-  A byte-identical input therefore keeps its `episode_id` across upgrades, so
-  content-addressed dedupe holds. The flip side is a real one: an engine
-  change that alters processing without a behavior bump is invisible to
-  `hflow stale`, so operators upgrading across a behavior bump should expect
-  exactly one corpus-wide re-version and plan reprocessing then. The corpus is
-  designed to be permanently mixed-version, so curation pins keep working.
+- **Reprocessing after upgrades.** `pipeline_version` incorporates
+  `hflow.behavior.TRANSFORM_BEHAVIOR_VERSION`. A package release alone
+  leaves this identity unchanged. After a behavior version change, use
+  `hflow stale` to identify sources for reprocessing. Curation queries
+  can pin exact versions while the catalog contains mixed results.
 - **ffmpeg licensing**: the pinned build is BtbN's **GPL** variant (it
   carries the H.264 encoder the canonical transform needs). GPL source
   obligations attach to **redistribution** -- shipping worker images or
@@ -224,8 +203,7 @@ deployment against facts:
 
 ## See also
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md#tenancy) -- the tenancy decision this
-  page implements the consequences of
+- [Workspace tenancy](./ARCHITECTURE.md#tenancy)
 - [RUNTIME.md](./RUNTIME.md) -- the Compose runtime, bucket data roots, and
   remote runtime addressing
 - [CATALOG.md](./CATALOG.md) -- the catalog's tables, views, and concurrency

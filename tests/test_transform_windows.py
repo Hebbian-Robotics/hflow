@@ -85,13 +85,19 @@ def test_dataset_can_split_encoder_restarts_without_events(tmp_path: Path) -> No
         ]
 
 
-def test_restart_cannot_borrow_keyframe_from_previous_stream(tmp_path: Path) -> None:
+def test_restart_cannot_borrow_keyframe_from_previous_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "capture.mcap"
     _recording(source)
+    output = tmp_path / "episode.mcap"
+    output.write_bytes(b"previous")
+    # Ordinary messages spill before the camera's missing keyframe is detected.
+    monkeypatch.setattr("hflow.transform._PAYLOAD_MEMORY_LIMIT_BYTES", 1)
     with pytest.raises(SourceNotConforming, match="no keyframe"):
-        write_canonical_episode(
-            source, tmp_path / "bad.mcap", start_ns=1800, camera_restarts={"/optics": [1500]}
-        )
+        write_canonical_episode(source, output, start_ns=1800, camera_restarts={"/optics": [1500]})
+    assert output.read_bytes() == b"previous"
+    assert set(tmp_path.iterdir()) == {source, output}
 
 
 def test_window_without_video_frames_does_not_pull_in_earlier_gop(tmp_path: Path) -> None:
@@ -316,28 +322,40 @@ def test_batch_rejects_existing_hard_link_aliases_before_publication(tmp_path: P
     assert first.read_bytes() == second.read_bytes() == b"existing"
 
 
-def test_merge_orders_unsorted_sources_by_log_time_and_mapped_topic(tmp_path: Path) -> None:
+def test_spilling_preserves_canonical_bytes_and_merge_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "input.mcap"
-    _recording(source)
+    with source.open("wb") as stream:
+        writer = Writer(stream)
+        writer.start()
+        samples = writer.register_channel("/sense", "raw", 0)
+        actions = writer.register_channel("/actuator", "raw", 0)
+        writer.add_message(samples, 1000, b"first", 900)
+        writer.add_message(samples, 1000, b"second", 800)
+        writer.add_message(samples, 2000, b"", 1900)
+        writer.add_message(actions, 1000, b"action", 950)
+        writer.add_message(actions, 1500, b"next", 1400)
+        writer.finish()
     sources = [
         McapSource(source, topics={"/sense": "/z"}),
         McapSource(source, topics={"/actuator": "/a"}),
     ]
-    output = tmp_path / "ordered.mcap"
-    write_canonical_episode(sources=sources, output=output)
-    with output.open("rb") as stream:
-        keys = [
-            (message.log_time, channel.topic)
+    normal = tmp_path / "normal.mcap"
+    spilled = tmp_path / "spilled.mcap"
+    write_canonical_episode(sources=sources, output=normal)
+    monkeypatch.setattr("hflow.transform._PAYLOAD_MEMORY_LIMIT_BYTES", 5)
+    write_canonical_episode(sources=sources, output=spilled)
+    assert spilled.read_bytes() == normal.read_bytes()
+    with spilled.open("rb") as stream:
+        messages = [
+            (message.log_time, channel.topic, message.publish_time, message.data)
             for _, channel, message in make_reader(stream).iter_messages(log_time_order=False)
         ]
-    assert keys == [
-        (1000, "/a"),
-        (1000, "/z"),
-        (1500, "/a"),
-        (1500, "/z"),
-        (2000, "/z"),
-        (3000, "/a"),
-        (3000, "/z"),
-        (3001, "/a"),
-        (3001, "/z"),
+    assert messages == [
+        (1000, "/a", 950, b"action"),
+        (1000, "/z", 900, b"first"),
+        (1000, "/z", 800, b"second"),
+        (1500, "/a", 1400, b"next"),
+        (2000, "/z", 1900, b""),
     ]

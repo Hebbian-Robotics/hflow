@@ -4,13 +4,9 @@
 reading the whole file into RAM. Download it once, memory-map it, and assign
 each rank its own shard.
 
-At small scale you do not need this: a manifest of thousands of episodes loads
-instantly with `pandas.read_parquet`. The pattern matters when the manifest has
-tens of millions of rows and many ranks per node, where per-rank in-memory
-reads exceed the node's RAM and a network-mounted columnar read pays a request
-per scattered seek. HFlow deliberately ships no training dataloader (see
-[the architecture](../ARCHITECTURE.md#the-scale-path)); this page is the recipe
-for wiring the pattern into your own.
+Use this pattern when loading a full copy per rank would exceed node memory
+or cause repeated network reads. For small manifests, load the Parquet file
+directly in your training code.
 
 **Prerequisites:** `pyarrow` (the `arrow` extra: `uv sync --extra arrow`), a
 manifest produced by `hflow curate` / `hflow.curate()`, and a writable
@@ -103,5 +99,3 @@ afterwards starts in seconds.
 ## See also
 
 - [Catalog and curation](../CATALOG.md): producing the manifest this page loads
-- [Architecture: the scale path](../ARCHITECTURE.md#the-scale-path): where this
-  sits among the deliberately deferred scale mechanisms

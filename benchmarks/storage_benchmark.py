@@ -1,15 +1,11 @@
-"""Benchmark (issue #26): per-frame JPEG storage vs canonical MCAP by GOP preset.
+"""Compare video payload sizes for source JPEG and canonical H.264.
 
-Measures the per-frame-JPEG vs canonical-MCAP storage effect at honest
-small scale. The sum of the recording's JPEG payload bytes is the
-per-frame-JPEG baseline (the storage floor of an H5-of-JPEGs layout),
-compared against the canonical MCAP file size under each GOP preset.
+The table also reports whole-file sizes, including the other channels.
 
 Run: ``uv run python benchmarks/storage_benchmark.py`` on the synthetic
 fixture (``--quick`` for a shorter one), or ``--input <recording.mcap>`` to
-measure a real recording (see ``benchmarks/_real_input.py`` for the reference
-nuScenes sample and its provenance). Deterministic content; results print as
-a markdown table.
+measure a real recording (see ``docs/BENCHMARKS.md`` for
+the nuScenes sample and its provenance). Results print as a markdown table.
 """
 
 import argparse
@@ -156,7 +152,6 @@ def main() -> None:
     print(
         "\nreduction compares video PAYLOAD bytes (the codec effect); file sizes also"
         "\ncarry every non-camera channel passed through byte-for-byte."
-        "\nDyna's at-scale measurement for comparison: ~68% reduction (real footage, tuned GOPs)."
     )
 
 

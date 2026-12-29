@@ -2,14 +2,12 @@
 
 import asyncio
 import re
-import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
-from mcap_test_helpers import write_compressed_video_mcap
+from mcap_test_helpers import encode_camera_frames, write_compressed_video_mcap
 
 import hflow
 from hflow._video_measurements import (
@@ -21,11 +19,10 @@ from hflow.checks import (
     DEFAULT_CHECKS,
     _camera_frame_stats_keys,
     camera_frame_stats,
+    camera_signal_quality,
     episode_duration,
 )
-from hflow.ffmpeg import ffmpeg_path
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-from hflow.video import split_annex_b_stream
 
 DefaultChecksReportFor = Callable[[SyntheticEpisodeSpec], hflow.TestReport]
 
@@ -79,7 +76,7 @@ def test_a_pipeline_that_registers_nothing_still_records_evidence(
         "episode_duration": "1",
         "timestamp_regularity": "1",
         "camera_frame_stats": "3",
-        "keyframe_interval": "1",
+        "keyframe_interval": "2",
         "content_digest": "1",
         "media_digest": "1",
     }
@@ -767,50 +764,38 @@ def test_empty_camera_does_not_supersede_a_disjoint_default(tmp_path: Path) -> N
 
 def test_empty_camera_does_not_prevent_measuring_populated_camera(
     default_checks_report_for: DefaultChecksReportFor,
+    tmp_path: Path,
 ) -> None:
     """The empty topic adds only a count, without losing the real decoder's results."""
-    from unittest.mock import MagicMock
-
     canonical = default_checks_report_for(
         SyntheticEpisodeSpec(duration_s=1.0, cameras=("wrist_cam",))
     ).canonical_path
+    mixed_path = tmp_path / "mixed.mcap"
+    empty_topic = "/empty/compressed"
     with hflow.Episode(canonical) as episode:
         (populated_topic,) = episode.cameras
         baseline = asyncio.run(camera_frame_stats(episode))
-        empty_topic = "/empty/compressed"
-        empty_channel = MagicMock()
-        empty_channel.timestamps = np.empty(0, dtype=np.int64)
-        mixed = MagicMock(spec=hflow.Episode)
-        mixed.cameras = [empty_topic, populated_topic]
-        mixed.channel.side_effect = lambda topic: (
-            empty_channel if topic == empty_topic else episode.channel(topic)
+        channel = episode.channel(populated_topic)
+        write_compressed_video_mcap(
+            mixed_path,
+            [
+                (populated_topic, int(timestamp), message.data)
+                for timestamp, message in zip(channel.timestamps, channel.messages, strict=True)
+            ],
+            empty_topics=[empty_topic],
         )
-
-        def video_for(topic: str) -> Path:
-            assert topic == populated_topic, "the empty topic must not invoke Episode.video"
-            return episode.video(topic)
-
-        mixed.video.side_effect = video_for
+    with hflow.Episode(mixed_path) as mixed:
         result = asyncio.run(camera_frame_stats(mixed))
         expected = {**baseline.measurements, f"{empty_topic}/message_count": 0}
         assert dict(result.measurements) == expected
         assert result.intervals == baseline.intervals
         assert _DEFAULT_KEY_FACTS[camera_frame_stats](mixed) == set(expected)
-        assert "camera_instrument" in result.measurements
-        assert "camera_measurement_definition" in result.measurements
-        assert not any(
-            key.startswith(f"{empty_topic}/") and key != f"{empty_topic}/message_count"
-            for key in result.measurements
-        )
-        mixed.video.assert_called_once_with(populated_topic)
-
         empty_only = asyncio.run(camera_frame_stats(mixed, cameras=[empty_topic]))
         assert dict(empty_only.measurements) == {f"{empty_topic}/message_count": 0}
         assert empty_only.intervals == []
         assert _camera_frame_stats_keys(mixed, cameras=[empty_topic]) == set(
             empty_only.measurements
         )
-        mixed.video.assert_called_once_with(populated_topic)
 
 
 def test_declared_expected_hz_wins_and_median_delta_fills_in(tmp_path: Path) -> None:
@@ -859,6 +844,83 @@ def test_declared_expected_hz_wins_and_median_delta_fills_in(tmp_path: Path) -> 
     )
 
 
+def _write_camera_at_30_hz(source: Path, topic: str, payloads: list[bytes]) -> None:
+    start_time_ns = 1_000_000_000
+    write_compressed_video_mcap(
+        source,
+        [
+            (topic, start_time_ns + round(index * 1_000_000_000 / 30), payload)
+            for index, payload in enumerate(payloads)
+        ],
+        frame_id_by_topic={topic: "camera"},
+        number_messages_per_topic=True,
+    )
+
+
+def test_automatic_camera_stats_match_direct_measurements_and_intervals(tmp_path: Path) -> None:
+    source = tmp_path / "freeze.mcap"
+    topic = "/camera/compressed"
+    payloads = encode_camera_frames(
+        "testsrc2=size=160x120:rate=30:duration=0.3[moving];"
+        "color=black:size=160x120:rate=30:duration=2.4[black];"
+        "color=white:size=160x120:rate=30:duration=0.3[white];"
+        "[moving][black][white]concat=n=3:v=1:a=0"
+    )
+    _write_camera_at_30_hz(source, topic, payloads)
+    app = hflow.App("camera", data_root=tmp_path / "data", default_checks=(camera_frame_stats,))
+    cold = asyncio.run(app.test(source, verbose=False))
+    with hflow.Episode(cold.canonical_path) as episode:
+        direct = asyncio.run(camera_frame_stats(episode))
+        direct_signal = asyncio.run(camera_signal_quality(episode))
+    assert direct.measurements[f"{topic}/overexposed_frame_pct"] == pytest.approx(10)
+    assert {interval.label for interval in direct.intervals} == {
+        f"black:{topic}",
+        f"freeze:{topic}",
+    }
+    assert cold.check("camera_frame_stats").result == direct
+
+    warm = asyncio.run(app.test(source, stages={hflow.Stage.META}, verbose=False))
+    assert warm.check("camera_frame_stats").result == direct
+
+    # Adding signal quality to a warm run must yield all its evidence, even
+    # when earlier runs only needed frame statistics.
+    app.check(version="1")(camera_signal_quality)
+    combined = asyncio.run(app.test(source, stages={hflow.Stage.META}, verbose=False))
+    assert combined.check("camera_signal_quality").result == direct_signal
+    assert combined.check("camera_frame_stats").result == direct
+
+
+def test_automatic_camera_stats_match_direct_recovery_of_damaged_video(tmp_path: Path) -> None:
+    source = tmp_path / "damaged.mcap"
+    topic = "/camera/compressed"
+    payloads = encode_camera_frames("testsrc2=size=320x240:rate=30:duration=1")
+    # A decoder can recover the truncated final picture. Both checks must
+    # count the same frames or curation can exclude a usable recording.
+    payloads[-1] = payloads[-1][: len(payloads[-1]) // 2]
+    _write_camera_at_30_hz(source, topic, payloads)
+    app = hflow.App("camera", data_root=tmp_path / "data", default_checks=(camera_frame_stats,))
+    report = asyncio.run(app.test(source, verbose=False))
+    with hflow.Episode(report.canonical_path) as episode:
+        direct = asyncio.run(camera_frame_stats(episode))
+    assert report.check("camera_frame_stats").result == direct
+
+
+def test_automatic_camera_stats_keep_frames_across_resolution_changes(tmp_path: Path) -> None:
+    source = tmp_path / "resize.mcap"
+    topic = "/camera/compressed"
+    # Reinitializing the filter graph can discard the first segment's metadata.
+    dark = encode_camera_frames("color=black:size=160x120:rate=30:duration=0.1")
+    bright = encode_camera_frames("color=white:size=320x240:rate=30:duration=0.1")
+    _write_camera_at_30_hz(source, topic, dark + bright)
+    app = hflow.App("camera", data_root=tmp_path / "data", default_checks=(camera_frame_stats,))
+    report = asyncio.run(app.test(source, verbose=False))
+    result = report.check("camera_frame_stats").result
+    assert result is not None
+    assert result.measurements[f"{topic}/decoded_frame_count"] == 6
+    assert result.measurements[f"{topic}/black_frame_pct"] == 50
+    assert result.measurements[f"{topic}/overexposed_frame_pct"] == 50
+
+
 @pytest.mark.parametrize(
     ("combine_last_two", "expected_messages", "expected_frames", "expected_deficit_pct"),
     [
@@ -874,39 +936,8 @@ def test_camera_frame_stats_reports_signed_decode_deficit(
     expected_deficit_pct: float,
 ) -> None:
     """An MCAP message can contain no coded picture or more than one."""
-    encoded = subprocess.run(
-        [
-            str(ffmpeg_path()),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x120:rate=30:duration=3,format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-g",
-            "30",
-            "-keyint_min",
-            "30",
-            "-sc_threshold",
-            "0",
-            "-x264-params",
-            "aud=1:bframes=0:repeat-headers=1",
-            "-f",
-            "h264",
-            "pipe:1",
-        ],
-        capture_output=True,
-        check=True,
-    )
-    access_units = split_annex_b_stream(encoded.stdout)
-    assert len(access_units) == 90
-
-    payloads = [unit.data for unit in access_units]
+    payloads = encode_camera_frames("testsrc2=size=160x120:rate=30:duration=3,format=yuv420p")
+    assert len(payloads) == 90
     if combine_last_two:
         payloads[-2:] = [payloads[-2] + payloads[-1]]
     else:
@@ -914,17 +945,7 @@ def test_camera_frame_stats_reports_signed_decode_deficit(
 
     source = tmp_path / "decode-deficit.mcap"
     topic = "/camera/compressed"
-    start_time_ns = 1_000_000_000
-    write_compressed_video_mcap(
-        source,
-        [
-            (topic, start_time_ns + round(index * 1_000_000_000 / 30), payload)
-            for index, payload in enumerate(payloads)
-        ],
-        frame_id_by_topic={topic: "camera"},
-        number_messages_per_topic=True,
-    )
-
+    _write_camera_at_30_hz(source, topic, payloads)
     with hflow.Episode(source) as episode:
         result = asyncio.run(camera_frame_stats(episode))
 
@@ -1207,6 +1228,7 @@ class TestContentDigestIsAPropertyOfTheContent:
         chunk_size: int = 1 << 20,
         compress: bool = True,
         metadata: bool = False,
+        statistics: bool = True,
     ) -> Path:
         """One episode, with the container knobs the docstring says do not count."""
         from mcap.writer import CompressionType, Writer
@@ -1215,6 +1237,7 @@ class TestContentDigestIsAPropertyOfTheContent:
             writer = Writer(
                 handle,
                 chunk_size=chunk_size,
+                use_statistics=statistics,
                 compression=CompressionType.ZSTD if compress else CompressionType.NONE,
             )
             writer.start()
@@ -1269,7 +1292,11 @@ class TestContentDigestIsAPropertyOfTheContent:
         compression and an extra metadata record all differ here, and the files
         differ in size because of it."""
         spread = self._write(
-            tmp_path / "spread.mcap", chunk_size=1024, compress=False, metadata=False
+            tmp_path / "spread.mcap",
+            chunk_size=1024,
+            compress=False,
+            metadata=False,
+            statistics=False,
         )
         packed = self._write(
             tmp_path / "packed.mcap", chunk_size=1 << 20, compress=True, metadata=True

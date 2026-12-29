@@ -13,12 +13,13 @@ protobuf and the standard library for JSON.
 
 import hashlib
 import json
-import math
+import logging
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property
@@ -29,6 +30,7 @@ import numpy as np
 from mcap.records import Attachment, Schema
 
 from hflow import video as video_module
+from hflow._frame_sampling import DECODED_TIMESTAMP_OUTPUT_ARGS, FrameSampling, StagedFrameSamples
 from hflow._mcap_buffers import JointStates, Telemetry, ragged_field_error
 from hflow._video_measurements._frame_integrity import cleanly_decoded_frame_indices
 from hflow.ffmpeg import ffmpeg_path, ffprobe_path
@@ -44,6 +46,7 @@ from hflow.reader import (
     DEFAULT_BATCH_MAX_MESSAGES,
     EpisodeReader,
     EpisodeTimeBounds,
+    MessageBatch,
     PythonMcapEpisodeReader,
     TopicInfo,
     open_reader,
@@ -51,6 +54,8 @@ from hflow.reader import (
 
 if TYPE_CHECKING:
     import pyarrow
+
+logger = logging.getLogger(__name__)
 
 RawDecoder = Callable[[bytes], Any]
 
@@ -77,7 +82,7 @@ class DecodedMessageBatch:
         return len(self.messages)
 
 
-def _sanitize_topic(topic: str) -> str:
+def _sanitize_topic(topic: str, *, recording: bytes = b"") -> str:
     """A readable, collision-resistant cache name for one topic (#535).
 
     Sanitizing is not identifying: ``/cam/front`` and ``/cam_front`` both
@@ -89,7 +94,7 @@ def _sanitize_topic(topic: str) -> str:
     first twelve hex characters of the sha256.
     """
     readable = re.sub(r"[^A-Za-z0-9_.-]+", "_", topic.strip("/")) or "root"
-    digest = hashlib.sha256(topic.encode()).hexdigest()[:12]
+    digest = hashlib.sha256(recording + topic.encode()).hexdigest()[:12]
     return f"{readable}-{digest}"
 
 
@@ -141,6 +146,18 @@ def _frame_selection_expression(frame_indices: Sequence[int], *, fps: float) -> 
     )
 
 
+@contextmanager
+def _frame_staging_directory(output_dir: Path) -> Generator[Path]:
+    staging_dir = Path(
+        tempfile.mkdtemp(dir=output_dir.parent, prefix=f"{output_dir.name}.", suffix=".tmp")
+    )
+    try:
+        yield staging_dir
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def _decoded_frame_indices(framecrc_path: Path, *, source_fps: float) -> set[int]:
     """Recover remuxed source-frame positions from decoded PTS, not decoder output order.
 
@@ -148,23 +165,25 @@ def _decoded_frame_indices(framecrc_path: Path, *, source_fps: float) -> set[int
     holes in its decoded PTS sequence. The trace preserves timestamps at
     microsecond precision, independently of the decoder's nominal frame rate.
     """
-    time_base: Fraction | None = None
-    timestamps: list[Fraction] = []
+    frames_per_tick: Fraction | None = None
+    indices: set[int] = set()
     try:
         with framecrc_path.open(encoding="utf-8") as source:
             for line in source:
                 if line.startswith("#tb 0:"):
-                    time_base = Fraction(line.partition(":")[2].strip())
+                    frames_per_tick = Fraction(line.partition(":")[2].strip()) * Fraction(
+                        str(source_fps)
+                    )
                 elif not line.startswith("#") and line.strip():
                     fields = line.split(",", 4)
-                    if time_base is None or len(fields) < 3 or fields[0].strip() != "0":
+                    if frames_per_tick is None or len(fields) < 3 or fields[0].strip() != "0":
                         raise RuntimeError(f"Invalid decoded frame timestamps in {framecrc_path}")
-                    timestamps.append(int(fields[2]) * time_base)
+                    indices.add(round(int(fields[2]) * frames_per_tick))
     except (OSError, ValueError) as error:
         raise RuntimeError(f"Invalid decoded frame timestamps in {framecrc_path}") from error
-    if not timestamps:
+    if not indices:
         raise RuntimeError(f"No decoded frame timestamps in {framecrc_path}")
-    return {round(timestamp * Fraction(str(source_fps))) for timestamp in timestamps}
+    return indices
 
 
 def _message_field_names(message: Any) -> list[str]:
@@ -358,6 +377,10 @@ class ChannelData:
             self._raw = self._raw.raw()
         return self._raw
 
+    def _iter_raw(self) -> Iterator[bytes]:
+        """Visit immutable payloads without exposing the list or dropping native columns."""
+        return iter(self._raw if isinstance(self._raw, list) else self._raw.raw())
+
     def iter_decoded(self) -> Iterator[Any]:
         """Decode messages one at a time WITHOUT caching the decoded objects.
 
@@ -516,11 +539,35 @@ class Episode:
     def __init__(self, path: Path | str, workdir: Path | str | None = None) -> None:
         self.path = Path(path)
         self._explicit_workdir = Path(workdir) if workdir is not None else None
+        self._media_scope: bytes | None = None if workdir is not None else b""
         self._temp_workdir: tempfile.TemporaryDirectory[str] | None = None
         self._channel_data_by_id: dict[int, ChannelData] = {}
-        self._channel_log_times_by_id: dict[int, np.ndarray] = {}
+        self._recorded_log_times_by_id: dict[int, np.ndarray] = {}
         self._video_fps: dict[str, float] = {}
         self._keyframe_indices: dict[str, frozenset[int]] = {}
+
+    @classmethod
+    def _for_canonical(cls, path: Path, *, workdir: Path) -> "Episode":
+        """App already keys its scratch directory by the canonical content hash."""
+        episode = cls(path, workdir=workdir)
+        episode._media_scope = b""
+        return episode
+
+    def _media_stem(self, topic: str) -> str:
+        if self._media_scope is None:
+            # A caller-selected directory can serve multiple recordings.
+            # Use the open file, even if its path has since been replaced.
+            reader = self._reader
+            state = (
+                reader.file_stat()
+                if isinstance(reader, PythonMcapEpisodeReader)
+                else self.path.stat()
+            )
+            self._media_scope = (
+                f"{state.st_dev}:{state.st_ino}:{state.st_size}:"
+                f"{state.st_mtime_ns}:{state.st_ctime_ns}:"
+            ).encode()
+        return _sanitize_topic(topic, recording=self._media_scope)
 
     @property
     def workdir(self) -> Path:
@@ -674,13 +721,42 @@ class Episode:
         self._channel_data_by_id[info.channel_id] = data
         return data
 
+    def _joint_state_snapshot(self, info: TopicInfo) -> JointStates | None:
+        if isinstance(self._reader, PythonMcapEpisodeReader):
+            return self._reader.joint_states(info)
+        return None
+
+    def _iter_raw_batches(
+        self, keys: Iterable[str | int], *, batch_max_bytes: int = 8 * 1024 * 1024
+    ) -> Iterator[tuple[TopicInfo, np.ndarray, Iterable[bytes]]]:
+        """Visit loaded edits and stream cold channels without filling the channel cache."""
+        pending_ids: list[int] = []
+        for key in keys:
+            info = self._resolve_channel_info(key)
+            loaded = self._channel_data_by_id.get(info.channel_id)
+            if loaded is not None:
+                yield info, loaded.timestamps, loaded._iter_raw()
+                continue
+            # Preserve channel schema checks and native JointState CRC validation.
+            self._decoder_for(info)
+            joints = self._joint_state_snapshot(info)
+            if joints is not None:
+                yield info, joints.log_times, joints.raw()
+            else:
+                pending_ids.append(info.channel_id)
+        # Decompress chunks shared by several selected channels once.
+        if pending_ids:
+            for batch in self._reader.iter_batches(
+                channel_ids=pending_ids, batch_max_bytes=batch_max_bytes
+            ):
+                yield self.channels[batch.channel_id], batch.log_times, batch.data
+
     def _load_channel(
         self, info: TopicInfo
     ) -> tuple[np.ndarray, np.ndarray, list[bytes] | JointStates | Telemetry]:
-        if isinstance(self._reader, PythonMcapEpisodeReader):
-            joints = self._reader.joint_states(info)
-            if joints is not None:
-                return joints.log_times, joints.publish_times, joints
+        joints = self._joint_state_snapshot(info)
+        if joints is not None:
+            return joints.log_times, joints.publish_times, joints
         log_time_parts: list[np.ndarray] = []
         publish_time_parts: list[np.ndarray] = []
         raw: list[bytes] = []
@@ -711,18 +787,64 @@ class Episode:
             payloads,
         )
 
-    def _channel_log_times(self, channel_id: int) -> np.ndarray:
-        """Cache log times without retaining the channel's encoded payloads."""
-        cached = self._channel_data_by_id.get(channel_id)
-        if cached is not None:
-            return cached.timestamps
-        cached_log_times = self._channel_log_times_by_id.get(channel_id)
-        if cached_log_times is not None:
-            return cached_log_times
-        parts = [batch.log_times for batch in self._reader.iter_batches(channel_ids=[channel_id])]
+    def timestamps(self, key: str | int) -> np.ndarray:
+        """Read-only log times in nanoseconds, including edits to a loaded channel.
+
+        Otherwise reads the recorded times in ascending order, using MCAP message
+        indexes when available without checking payloads or chunk CRCs.
+        """
+        channel_id = self._resolve_channel_info(key).channel_id
+        loaded = self._channel_data_by_id.get(channel_id)
+        times = loaded.timestamps if loaded is not None else self._recorded_log_times(channel_id)
+        return np.asarray(memoryview(times).toreadonly())
+
+    def _recorded_log_times_if_available(
+        self, info: TopicInfo, *, cache: bool = True
+    ) -> np.ndarray | None:
+        """Return recorded timestamps from the cache or a complete message index."""
+        times = self._recorded_log_times_by_id.get(info.channel_id)
+        if times is None and isinstance(self._reader, PythonMcapEpisodeReader):
+            times = self._reader.indexed_log_times(info)
+            if times is not None and cache:
+                times.flags.writeable = False
+                self._recorded_log_times_by_id[info.channel_id] = times
+        return times
+
+    def _recorded_log_times(self, key: str | int) -> np.ndarray:
+        """Recorded times for source video and frames, independent of channel edits."""
+        info = self._resolve_channel_info(key)
+        times = self._recorded_log_times_if_available(info)
+        if times is not None:
+            return times
+        parts = [
+            batch.log_times for batch in self._reader.iter_batches(channel_ids=[info.channel_id])
+        ]
         log_times = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-        self._channel_log_times_by_id[channel_id] = log_times
+        log_times.flags.writeable = False
+        self._recorded_log_times_by_id[info.channel_id] = log_times
         return log_times
+
+    def _iter_topic_log_times(
+        self, topics: Iterable[str], *, include_edits: bool
+    ) -> Iterator[tuple[str, np.ndarray]]:
+        """Read each selected clock without caching a whole episode's timestamps."""
+        pending_ids: list[int] = []
+        for topic in topics:
+            info = self._resolve_channel_info(topic)
+            loaded = self._channel_data_by_id.get(info.channel_id) if include_edits else None
+            times = (
+                loaded.timestamps
+                if loaded is not None
+                else self._recorded_log_times_if_available(info, cache=False)
+            )
+            if times is None:
+                pending_ids.append(info.channel_id)
+            else:
+                yield topic, times
+        # Scan shared chunks just once for channels without usable indexes.
+        if pending_ids:
+            for batch in self._reader.iter_batches(channel_ids=pending_ids):
+                yield batch.topic, batch.log_times
 
     def iter_decoded_batches(
         self,
@@ -743,18 +865,32 @@ class Episode:
         several complete :meth:`channel` results.
         """
 
-        decoder_by_channel_id: dict[int, RawDecoder] = {}
-        for batch in self._reader.iter_batches(
+        batches = self._reader.iter_batches(
             topics=topics,
             start_ns=start_ns,
             end_ns=end_ns,
             channel_ids=channel_ids,
             batch_max_messages=batch_max_messages,
             batch_max_bytes=batch_max_bytes,
-        ):
-            channel_info = self.channels[batch.channel_id]
+        )
+        for batch, decoder in self._batches_with_decoders(batches):
+            yield DecodedMessageBatch(
+                topic=batch.topic,
+                channel_id=batch.channel_id,
+                log_times=batch.log_times,
+                publish_times=batch.publish_times,
+                messages=[decoder(payload) for payload in batch.data],
+            )
+
+    def _batches_with_decoders(
+        self, batches: Iterable[MessageBatch]
+    ) -> Iterator[tuple[MessageBatch, RawDecoder]]:
+        """Resolve each channel's decoder once, when its first batch arrives."""
+        decoder_by_channel_id: dict[int, RawDecoder] = {}
+        for batch in batches:
             decoder = decoder_by_channel_id.get(batch.channel_id)
             if decoder is None:
+                channel_info = self.channels[batch.channel_id]
                 decoder = self._decoder_for(channel_info)
                 if decoder is None:
                     raise ValueError(
@@ -765,13 +901,7 @@ class Episode:
                         "Use EpisodeReader.iter_batches() when raw bytes are required."
                     )
                 decoder_by_channel_id[batch.channel_id] = decoder
-            yield DecodedMessageBatch(
-                topic=batch.topic,
-                channel_id=batch.channel_id,
-                log_times=batch.log_times,
-                publish_times=batch.publish_times,
-                messages=[decoder(payload) for payload in batch.data],
-            )
+            yield batch, decoder
 
     def _resolve_camera(self, camera: str | None) -> str:
         cameras = self.cameras
@@ -798,52 +928,59 @@ class Episode:
     def video(self, camera: str | None = None) -> Path:
         """Losslessly remux a camera's in-band H.264 into an MP4 file.
 
-        Requires the canonical ``foxglove.CompressedVideo`` channel; on a
-        pre-transform episode, run ``write_canonical_episode`` first. The MP4
-        is cached in ``workdir``.
+        Requires ``foxglove.CompressedVideo`` and caches the MP4 in
+        ``workdir``. Transform JPEG/PNG channels first. For ROS 2
+        ``foxglove_msgs/msg/CompressedVideo``, use
+        ``hflow.mcap_video.export_mcap_camera`` with the video extra.
         """
-        topic = self._resolve_camera(camera)
+        path, _ = self._video_with_fps(self._resolve_camera(camera))
+        return path
+
+    def _video_with_fps(self, topic: str) -> tuple[Path, float]:
+        """Return the MP4 together with the frame rate used to mux it."""
         info = self._resolve_channel_info(topic)
         if info.schema_name != CANONICAL_VIDEO_SCHEMA_NAME:
             raise ValueError(
-                f"camera {topic!r} is {info.schema_name!r}, not "
-                f"{CANONICAL_VIDEO_SCHEMA_NAME!r}: this is not a canonical episode. "
-                "Transform it first (hflow.write_canonical_episode) or read the "
-                "raw messages yourself via ep.channel()/the mcap package."
+                f"Episode.video requires {CANONICAL_VIDEO_SCHEMA_NAME!r}. "
+                f"Camera {topic!r} uses {info.schema_name!r}. "
+                "For ROS 2 CompressedVideo, use hflow.mcap_video.export_mcap_camera "
+                "with the video extra. For JPEG or PNG, run hflow.write_canonical_episode first."
             )
-        output = self.workdir / f"{_sanitize_topic(topic)}.mp4"
+        output = self.workdir / f"{self._media_stem(topic)}.mp4"
         if topic in self._video_fps and output.exists():
-            return output
-        fps = video_module.estimate_fps_from_streaming_log_times(
-            (
-                int(timestamp)
-                for batch in self._reader.iter_batches(
-                    topics=[topic], channel_ids=[info.channel_id]
-                )
-                for timestamp in batch.log_times
-            ),
-            topic=topic,
-        )
-        self._video_fps[topic] = fps
-        if output.exists():
-            # Sound because write_access_units_to_mp4 replaces atomically: a
-            # file at the final path is always a completed remux.
-            return output
+            return output, self._video_fps[topic]
+        times = self._recorded_log_times_if_available(info)
+        if times is not None:
+            fps = video_module.estimate_fps_from_log_times(times, topic=topic)
+        else:
+            fps = video_module.estimate_fps_from_streaming_log_times(
+                (
+                    int(timestamp)
+                    for batch in self._reader.iter_batches(
+                        topics=[topic], channel_ids=[info.channel_id]
+                    )
+                    for timestamp in batch.log_times
+                ),
+                topic=topic,
+            )
 
         def validated_access_units() -> "Iterator[bytes]":
-            for batch in self.iter_decoded_batches(topics=[topic], channel_ids=[info.channel_id]):
-                for message in batch.messages:
+            batches = self._reader.iter_batches(topics=[topic], channel_ids=[info.channel_id])
+            for batch, decoder in self._batches_with_decoders(batches):
+                # A decoded batch would retain a second copy of every video payload.
+                for payload in batch.data:
+                    message = decoder(payload)
                     if message.format != "h264":
                         raise ValueError(
                             f"camera {topic!r} carries {message.format!r}, expected 'h264'"
                         )
                     yield message.data
 
-        return video_module.write_access_units_to_mp4(
-            validated_access_units(),
-            fps=fps,
-            output=output,
-        )
+        # The writer publishes atomically, so an existing MP4 is complete.
+        if not output.exists():
+            video_module.write_access_units_to_mp4(validated_access_units(), fps=fps, output=output)
+        self._video_fps[topic] = fps
+        return output, fps
 
     def _keyframe_message_indices(self, topic: str) -> frozenset[int]:
         """Message positions of the camera's keyframes.
@@ -893,6 +1030,69 @@ class Episode:
             frame_count=frame_count,
         )
 
+    def _publish_frame_samples(
+        self, topic: str, staging_dir: Path, output_dir: Path, sampling: FrameSampling
+    ) -> None:
+        """Discard missing or concealed samples before atomically exposing the cache."""
+        source_count = len(self._recorded_log_times(topic))
+        trace = staging_dir / "decoded.framecrc"
+        decoded_indices = self._cleanly_decoded_indices(topic, trace, frame_count=source_count)
+        sample_rate = sampling.sample_rate
+        first_tick = sampling.first_tick
+        for frame_path in staging_dir.glob("frame_*.jpg"):
+            sample_index = int(frame_path.stem.removeprefix("frame_")) - 1
+            sample_time = (first_tick + sample_index) / sample_rate
+            source_index = min(
+                int(float(sample_time) * self._video_fps[topic] + 1e-6),
+                source_count - 1,
+            )
+            if source_index not in decoded_indices:
+                frame_path.unlink()
+        trace.unlink()
+        if not any(staging_dir.glob("frame_*.jpg")):
+            raise RuntimeError(
+                f"ffmpeg frame extraction produced no decodable frames for {topic!r}"
+            )
+        try:
+            staging_dir.rename(output_dir)
+        except OSError:
+            # Another worker may have won the race.
+            if not output_dir.exists():
+                raise
+
+    @contextmanager
+    def _stage_frame_samples(
+        self, videos: Mapping[str, Path], fps: float | None
+    ) -> Generator[dict[Path, StagedFrameSamples]]:
+        """Let the camera check prepare JPEGs without depending on media success."""
+        if fps is None:
+            yield {}
+            return
+        sampling = FrameSampling(fps)
+        staged: dict[Path, StagedFrameSamples] = {}
+        with ExitStack() as stack:
+            for video in videos.values():
+                output_dir = sampling.cache_directory(video)
+                if output_dir.exists():
+                    continue
+                try:
+                    directory = stack.enter_context(_frame_staging_directory(output_dir))
+                except OSError:
+                    # The media stage owns extraction errors and can try again.
+                    continue
+                staged[video] = StagedFrameSamples(directory.absolute(), sampling)
+            yield staged
+            for topic, video in videos.items():
+                samples = staged.get(video)
+                if samples is None or not samples.decoded:
+                    continue
+                try:
+                    self._publish_frame_samples(
+                        topic, samples.directory, sampling.cache_directory(video), sampling
+                    )
+                except (RuntimeError, OSError, ValueError):
+                    logger.debug("Could not prefetch frames for %s", topic, exc_info=True)
+
     def frames(
         self,
         camera: str | None = None,
@@ -914,92 +1114,30 @@ class Episode:
         unrelated picture.
         """
         topic = self._resolve_camera(camera)
+        camera_log_times = self._recorded_log_times(topic)
         mp4 = self.video(topic)
-        window_start_s = start_s if start_s is not None else 0.0
-        # The label must encode the exact extraction parameters (":.6f", and
-        # end_s tested against None -- 0.0 is a valid bound), or two distinct
-        # requests would share one cache directory.
-        end_label = f"{end_s:.6f}" if end_s is not None else "end"
-        label = f"{_sanitize_topic(topic)}_f{fps:.6f}_s{window_start_s:.6f}_e{end_label}"
-        output_dir = self.workdir / f"frames_v3_{label}"
+        sampling = FrameSampling(fps, start_s, end_s)
+        output_dir = sampling.cache_directory(mp4)
         if not output_dir.exists():
-            # Extract into a unique temp dir and rename on success: a bare directory
-            # is the cache key, so a failed run must never leave one behind.
-            self.workdir.mkdir(parents=True, exist_ok=True)
-            staging_dir = Path(
-                tempfile.mkdtemp(dir=self.workdir, prefix=f"{output_dir.name}.", suffix=".tmp")
-            )
-            try:
-                command: list[str] = [str(ffmpeg_path()), "-hide_banner", "-y", "-i", str(mp4)]
-                if start_s is not None:
-                    command += ["-ss", f"{start_s:.6f}"]
-                if end_s is not None:
-                    command += ["-to", f"{end_s:.6f}"]
-                command += [
-                    "-filter_complex",
-                    f"[0:v]split=2[decoded][candidate];[candidate]fps={fps:g}:round=up[sampled]",
-                    "-map",
-                    "[sampled]",
-                    "-fps_mode",
-                    "passthrough",
-                    "-q:v",
-                    "2",
-                    str(staging_dir / "frame_%06d.jpg"),
-                    "-map",
-                    "[decoded]",
-                    "-c:v",
-                    "rawvideo",
-                    "-enc_time_base",
-                    "1:1000000",
-                    "-fps_mode",
-                    "passthrough",
-                    "-f",
-                    "framecrc",
+            with _frame_staging_directory(output_dir) as staging_dir:
+                command = [
+                    str(ffmpeg_path()),
+                    "-hide_banner",
+                    "-y",
+                    "-i",
+                    str(mp4),
+                    *sampling.output_arguments(staging_dir),
                 ]
-                if end_s is not None:
-                    command += ["-to", f"{end_s:.6f}"]
-                command.append(str(staging_dir / "decoded.framecrc"))
                 completed = subprocess.run(
                     command, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
                 )
-                staged_frames = sorted(staging_dir.glob("frame_*.jpg"))
-                if completed.returncode != 0 or not staged_frames:
+                if completed.returncode != 0 or not any(staging_dir.glob("frame_*.jpg")):
                     stderr_tail = completed.stderr.strip().splitlines()[-5:]
                     raise RuntimeError(
                         f"ffmpeg frame extraction produced no frames for {topic!r} "
                         f"(exit {completed.returncode}): {stderr_tail}"
                     )
-                source_count = len(
-                    self._channel_log_times(self._resolve_channel_info(topic).channel_id)
-                )
-                decoded_indices = self._cleanly_decoded_indices(
-                    topic, staging_dir / "decoded.framecrc", frame_count=source_count
-                )
-                sample_rate = Fraction(f"{fps:g}")
-                first_tick = math.ceil(Fraction(f"{window_start_s:.6f}") * sample_rate)
-                for frame_path in staged_frames:
-                    sample_index = int(frame_path.stem.removeprefix("frame_")) - 1
-                    sample_time = (first_tick + sample_index) / sample_rate
-                    source_index = min(
-                        int(float(sample_time) * self._video_fps[topic] + 1e-6),
-                        source_count - 1,
-                    )
-                    if source_index not in decoded_indices:
-                        frame_path.unlink()
-                (staging_dir / "decoded.framecrc").unlink()
-                if not any(staging_dir.glob("frame_*.jpg")):
-                    raise RuntimeError(
-                        f"ffmpeg frame extraction produced no decodable frames for {topic!r}"
-                    )
-                try:
-                    staging_dir.rename(output_dir)
-                except OSError:
-                    # Another worker may have won the race.
-                    if not output_dir.exists():
-                        raise
-            finally:
-                if staging_dir.exists():
-                    shutil.rmtree(staging_dir, ignore_errors=True)
+                self._publish_frame_samples(topic, staging_dir, output_dir, sampling)
 
         frame_paths = sorted(output_dir.glob("frame_*.jpg"))
         if not frame_paths:
@@ -1007,13 +1145,11 @@ class Episode:
 
         # Numbering starts at 1 and retains gaps for undecodable sample ticks.
         # Output seeking starts at the first absolute fps tick >= start_s.
-        sample_rate = Fraction(f"{fps:g}")
-        first_tick = math.ceil(Fraction(f"{window_start_s:.6f}") * sample_rate)
         log_times_ns = video_module.source_log_times_for_sampled_frames(
-            self._channel_log_times(self._resolve_channel_info(topic).channel_id),
+            camera_log_times,
             source_fps=self._video_fps[topic],
             sample_fps=fps,
-            start_s=float(first_tick / sample_rate),
+            start_s=float(sampling.first_tick / sampling.sample_rate),
             frame_count=int(frame_paths[-1].stem.removeprefix("frame_")),
         )
         return [
@@ -1057,7 +1193,7 @@ class Episode:
         topic = self._resolve_camera(camera)
         if not selected_frame_indices:
             return []
-        camera_log_times = self._channel_log_times(self._resolve_channel_info(topic).channel_id)
+        camera_log_times = self._recorded_log_times(topic)
         final_frame_index = selected_frame_indices[-1]
         if final_frame_index >= len(camera_log_times):
             raise IndexError(
@@ -1069,7 +1205,7 @@ class Episode:
         serialized_indices = ",".join(str(frame_index) for frame_index in selected_frame_indices)
         selection_digest = hashlib.sha256(serialized_indices.encode()).hexdigest()[:16]
         output_directory = self.workdir / (
-            f"frames_{_sanitize_topic(topic)}_indices_{selection_digest}_"
+            f"frames_{mp4_path.stem}_indices_{selection_digest}_"
             f"count_{len(selected_frame_indices)}_{_FRAMES_AT_INDICES_CACHE_LAYOUT}"
         )
         expected_frame_paths = [
@@ -1110,16 +1246,9 @@ class Episode:
                     str(staging_directory / "frame_%06d.jpg"),
                     "-map",
                     "0:v:0",
-                    "-c:v",
-                    "rawvideo",
-                    "-enc_time_base",
-                    "1:1000000",
-                    "-fps_mode",
-                    "passthrough",
+                    *DECODED_TIMESTAMP_OUTPUT_ARGS,
                     "-to",
                     f"{(final_frame_index + 0.5) / self._video_fps[topic]:.17g}",
-                    "-f",
-                    "framecrc",
                     str(staging_directory / "decoded.framecrc"),
                 ]
                 completed_process = subprocess.run(

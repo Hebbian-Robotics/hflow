@@ -2,8 +2,10 @@
 
 import asyncio
 import functools
+import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import textwrap
@@ -560,6 +562,35 @@ def test_sources_with_the_same_basename_get_distinct_artifact_paths(tmp_path: Pa
 
     assert first_report.canonical_path != second_report.canonical_path
     assert first_report.canonical_path.read_bytes() == first_canonical_bytes
+
+
+@pytest.mark.parametrize("replace_file", [False, True], ids=["in-place", "replacement"])
+def test_catalog_identifies_canonical_bytes_after_a_check_changes_the_file(
+    state_only_source: Path, tmp_path: Path, replace_file: bool
+) -> None:
+    app = hflow.App("catalog-identity", data_root=tmp_path / "data", default_checks=())
+    replacement = tmp_path / "replacement.mcap"
+    source_uri = app.source_identity(state_only_source)
+    write_canonical_episode(state_only_source, replacement, source_uri=source_uri.upper())
+    replacement_bytes = replacement.read_bytes()
+
+    @app.check(version="1")
+    async def change_file(episode: hflow.Episode) -> hflow.CheckResult:
+        path = episode.path
+        original = path.stat()
+        assert original.st_size == len(replacement_bytes)
+        assert path.read_bytes() != replacement_bytes
+        if replace_file:
+            replacement.replace(path)
+        else:
+            path.write_bytes(replacement_bytes)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return hflow.CheckResult()
+
+    report = asyncio.run(app.process(state_only_source))
+    assert not report.has_errors
+    assert report.catalog_entry is not None
+    assert report.catalog_entry.episode_id == hashlib.sha256(replacement_bytes).hexdigest()[:16]
 
 
 def test_failed_sync_clears_completion_proof_and_blocks_later_stages(tmp_path: Path) -> None:

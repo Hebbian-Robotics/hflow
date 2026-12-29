@@ -66,7 +66,7 @@ async def my_check(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements=result)  # our line: record
 ```
 
-`@app.check(version="1")` takes a required `version=` plus `name=` (defaults to the function name), `critical=`, `requires={...}` (capability set, e.g. `{"gpu"}`), and `gate=` (a declarative accept policy the runner evaluates over what the check returned). The version is your compatibility promise: keep it when a refactor preserves the meaning of the results, and bump it when code, configuration, a gate, or a dependency changes that meaning. HFlow stores the value exactly as declared and never inspects the function to derive another identity. Checks that declare no resources run before checks that do, so cheap integrity checks gate expensive model calls. Today `requires` records intent and orders steps; it does **not** route the step to a particular worker or GPU pool (per-step compute routing is [deferred](./ARCHITECTURE.md#implementation-status)); a bring-your-own Airflow deployment arranges those resources itself.
+`@app.check(version="1")` takes a required `version=` plus `name=` (defaults to the function name), `critical=`, `requires={...}` (capability set, e.g. `{"gpu"}`), and `gate=` (a declarative accept policy the runner evaluates over what the check returned). The version is your compatibility promise: keep it when a refactor preserves the meaning of the results, and bump it when code, configuration, a gate, or a dependency changes that meaning. HFlow stores the value exactly as declared and never inspects the function to derive another identity. Checks that declare no resources run before checks that do, so cheap integrity checks gate expensive model calls. The deployment supplies the requested resources. HFlow does not route steps to a particular worker or GPU pool.
 
 Every step is called with exactly one argument, an `Episode`, so `@app.check(version="1")`, `@app.enrich(version="1")`, and `@app.derive("/topic", version="1")` refuse a function the runtime could never call: one with a required parameter beyond the episode, or with no positional slot to receive it. That refusal happens at registration, not once per episode, and the error shows the wrapper form to use instead. To pass configuration, bind it in a wrapper (`return await action_rate(ep, topics=[...])`) rather than adding a parameter.
 
@@ -92,16 +92,74 @@ async def joint_smoothness(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements=result)
 ```
 
-`to_numpy()` picks the field automatically: the numeric array field named `position` when present (the `JointState` case), otherwise the only numeric field. When the choice is ambiguous it raises with the candidate list. Pass the field explicitly for anything else: `to_numpy(field="effort")`.
+`to_numpy()` prefers a numeric array named `position`, then a single
+numeric array, then a single numeric scalar. If several fields match at
+the same priority, pass the name explicitly, as in `to_numpy("effort")`.
+For nested ROS 2 CDR fields, use a dotted path such as
+`to_numpy("linear_acceleration.x")` for IMU data or
+`to_numpy("pose.pose.position.x")` for odometry.
 
-Time-aware checks take the timestamps too: `ep.channel(topic).timestamps` is an int64 array of nanosecond log times, aligned index-for-index with the rows of `to_numpy()`:
+When a check only needs timing, use `ep.timestamps(topic)` or pass a
+channel ID. The result is a read-only `int64` array of MCAP log times
+in nanoseconds. Recorded times are sorted and include duplicates. If
+you edit a loaded channel's `timestamps` array, subsequent calls to
+`ep.timestamps()` reflect those edits. Video and frame alignment keep
+using the recorded clock.
+
+An indexed query can read these times without loading video or other
+payloads. This assumes the recorder indexed each message accurately.
+The integrity scan does not compare every index entry to the corresponding
+message header.
 
 ```python
-stamps_ns = ep.channel("/joint_states").timestamps
+stamps_ns = ep.timestamps("/joint_states")
 dt_s = np.diff(stamps_ns) / 1e9
 ```
 
-There is also `.to_arrow()` (a `pyarrow.Table` of `log_time_ns` plus the primitive fields; requires the `arrow` extra) and `.messages` (the decoded message objects) when your script wants structured records rather than one array.
+When working with a loaded channel, `channel.timestamps` aligns
+row-for-row with `channel.to_numpy()`. Use a
+[separate integrity check](./ARCHITECTURE.md#language-choice) to verify
+the recording's compressed chunks.
+
+With the `arrow` extra, `channel.to_arrow()` returns a `pyarrow.Table`
+containing `log_time_ns`, top-level primitive scalars and numeric lists.
+For example, IMU covariance arrays become columns. Nested messages stay
+out of the table.
+
+For standard ROS 2 telemetry, call `to_numpy()` or `to_arrow()` directly
+to use [native decoding where supported](./ARCHITECTURE.md#language-choice).
+If you need Python objects, choose how to access them.
+
+- `channel.raw` exposes a mutable list of encoded payloads. Accessing it
+  switches this channel to Python decoding for subsequent conversions.
+- `channel.messages` decodes from that list once and caches the objects.
+  Later conversions see edits to those objects. Replacing raw payloads
+  does not invalidate the cache.
+- `channel.iter_decoded()` decodes from `raw` on each pass. Edits to the
+  objects it yields do not affect subsequent reads.
+
+### Checks on encoded messages
+
+Checks on the same `Episode` share cached channels. `content_digest`,
+`media_digest` and `keyframe_interval` see edits to loaded encoded payloads.
+They stream unloaded channels in batches without filling the channel cache.
+Native JointState reads use a temporary snapshot and preserve lazy numeric
+decoding. The content digest includes timestamps. The media digest hashes
+the encoded payloads and their lengths, so editing only the log times
+leaves the media digest unchanged.
+
+`content_digest` processes up to 32 channels at a time in topic and
+channel-ID order. It reads unloaded telemetry together to avoid repeatedly
+decompressing shared chunks. Each staged channel spills to a temporary file
+in the episode work directory after 1 MiB. Allow space for the uncompressed
+telemetry plus 16 bytes per message. Cameras and already loaded channels
+stream directly into the digest. If temporary storage is unavailable,
+HFlow retries the affected group one channel at a time.
+
+`keyframe_interval` inspects the `data` field of each H.264 video message.
+It counts an IDR picture only when the message contains a single, delimited
+access unit. Malformed messages and other formats still count toward the
+frame total but cannot contribute a keyframe.
 
 ## Dialect 2: an MP4 path
 
@@ -123,23 +181,25 @@ async def sharpness(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements=await run_blocking(measure_sharpness, str(mp4)))
 ```
 
-`ep.video()` remuxes the camera's in-band H.264 into a plain MP4 with **no re-encode**: the pixels your check measures are the pixels in the episode. Camera names resolve by full topic or unique substring: `"wrist_cam"` finds `/wrist_cam/compressed`; with a single camera you can omit the argument.
+`ep.video()` remuxes H.264 to MP4 one message at a time without re-encoding.
+Supply a full topic or a unique substring such as `"wrist_cam"`, or omit the argument
+when the episode has just one camera.
 
-For the common camera integrity questions -- blackout, freeze, exposure, frame
-count versus the rate the stream claims -- do not write this one. The packaged
-check already measures every camera in a single decode pass and records black
-runs and freeze spans as `black:<topic>` and `freeze:<topic>` intervals, so
-registering it is the whole job:
+When you pass a shared `workdir` to `Episode`, the cached MP4 and extracted
+frames are keyed by both the recording and the topic. Replacing the file or
+changing its metadata can trigger a fresh remux. `App.process` keeps a
+separate work directory for each canonical content ID.
 
-```python
-from hflow.checks import camera_frame_stats
+`ep.video()`, `ep.frames()` and `ep.frames_at_indices()` require the
+`foxglove.CompressedVideo` schema. Ingest preserves existing ROS 2
+`foxglove_msgs/msg/CompressedVideo` channels in CDR. Use the
+[MCAP camera exporter](./VIDEO_PRIMITIVES.md#mcap-camera-export) from
+`hflow[video]` for those channels or to preserve irregular frame timing.
 
-app.check(version="1")(camera_frame_stats)
-```
-
-The version belongs to this pipeline registration. If you later configure the
-check differently or upgrade to an implementation whose results are no longer
-comparable, change `version="1"` to a new value.
+The [automatic camera check](./VIDEO_PRIMITIVES.md#automatic-camera-checks)
+`camera_frame_stats` uses `ep.video()` to measure blackout, freeze,
+exposure and frame counts. It records black runs and freezes as
+`black:<topic>` and `freeze:<topic>` intervals.
 
 To make it *reject* episodes rather than only measure them, attach a gate at
 registration instead of computing a verdict inside the check --
@@ -149,20 +209,13 @@ Gating that way keeps the evidence: a verdict computed inside the check and
 returned as a fresh `CheckResult(verdict=...)` throws away the measurements,
 observations, intervals, and tags the instrument already produced.
 
-The format-independent instrument is incubating behind a private package while
-its result model settles. Use the built-in check when you want a stable HFlow
-API. If you are helping develop the measurement package, call the private API
-with an explicit toolchain:
+For [file-level statistics](./VIDEO_PRIMITIVES.md#frame-statistics)
+outside a pipeline, use the public API.
 
 ```python
-from hflow._video_measurement_toolchain import resolved_video_measurement_toolchain
-from hflow._video_measurements import measure_video_frame_statistics
+from hflow.video_statistics import measure_video_frame_statistics
 
-statistics = measure_video_frame_statistics(
-    ep.video("wrist_cam"),
-    toolchain=resolved_video_measurement_toolchain(),
-)
-# statistics.black_frame_percent, statistics.freeze_intervals, ...
+statistics = measure_video_frame_statistics(ep.video("wrist_cam"))
 ```
 
 ## Dialect 3: JPEG frames and your own VLM client
@@ -223,6 +276,11 @@ than approximating them with an FPS:
 ```python
 labeled_frames = ep.frames_at_indices("wrist_cam", frame_indices=[12, 87, 143])
 ```
+
+Both frame helpers use FFmpeg's `wrapped_avframe` encoder and `framecrc`
+muxer to trace decoded timestamps. A missing reference frame invalidates
+dependent frames until the next decoded keyframe. If you supply a custom
+FFmpeg build, include both components.
 
 For synchronized annotations spread across several topics, stream decoded
 batches in one pass instead of materializing each complete channel:
