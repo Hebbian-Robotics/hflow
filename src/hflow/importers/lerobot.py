@@ -69,7 +69,10 @@ DEFAULT_CAMERA_KEY = "observation.image"
 # "v10": a first-frame task_index that is not a whole number is refused. v9
 # truncated it, so a v9 file can carry the label of a task its source frame
 # never named, and resume would otherwise accept it as completed work.
-CONVERTER_VERSION = "lerobot-converter-v10"
+# "v11": a key=value directory in the output path no longer replaces a source
+# column of that name. A v10 file imported below tasks=pour can carry "pour"
+# as its task, and resume would otherwise accept it as completed work.
+CONVERTER_VERSION = "lerobot-converter-v11"
 # Canonical transform knobs that affect published bytes for this importer.
 IMPORT_GOP_SECONDS = 1.0
 # The v3 per-episode aggregate of the collector's frame-level next.success
