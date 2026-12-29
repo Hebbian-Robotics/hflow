@@ -1141,7 +1141,7 @@ requires-dist = [
     { name = "hebbian-mcap", extras = ["video"], marker = "extra == 'video'", specifier = "==0.2.3" },
     { name = "httpx2", specifier = ">=2.12.0" },
     { name = "huggingface-hub", specifier = ">=2.5.0,<3" },
-    { name = "mcap", specifier = ">=1.4.0" },
+    { name = "mcap", specifier = "==1.7.0" },
     { name = "mcap-protobuf-support", specifier = ">=0.5.4" },
     { name = "mcap-ros2-support", specifier = ">=0.5.7" },
     { name = "mediapipe", marker = "extra == 'mediapipe'", specifier = ">=1.0.1" },

@@ -150,7 +150,7 @@ def _chunk_cost(
     fetched_chunks = [
         chunk_index
         for chunk_index in summary.chunk_indexes
-        if chunk_index.message_start_time <= end_ns
+        if chunk_index.message_start_time < end_ns
         and chunk_index.message_end_time >= start_ns
         and any(
             channel_id in chunk_index.message_index_offsets for channel_id in needed_channel_ids

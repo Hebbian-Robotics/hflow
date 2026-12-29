@@ -12,7 +12,6 @@ Guarantees:
   seam (see ``hflow.episode``).
 """
 
-import inspect
 import logging
 import os
 import sys
@@ -36,9 +35,6 @@ if TYPE_CHECKING:
     from hebbian_mcap import BatchReader
 
 logger = logging.getLogger(__name__)
-
-# MCAP 1.7 renamed the inclusive start and exclusive end arguments.
-_EXPLICIT_BOUNDS = "starting_at" in inspect.signature(McapReader.iter_messages).parameters
 
 DEFAULT_BATCH_MAX_MESSAGES = 1024
 DEFAULT_BATCH_MAX_BYTES = 32 * 1024 * 1024
@@ -478,17 +474,9 @@ class PythonMcapEpisodeReader:
             # The stock reader trusts the index. Filter on the actual records
             # when the chunk membership disagrees with the summary counts.
             selected_topics = None
-        if _EXPLICIT_BOUNDS:
-            messages = self._reader.iter_messages(
-                topics=selected_topics,
-                starting_at=start_ns,
-                ending_before=end_ns,
-                log_time_order=True,
-            )
-        else:
-            messages = self._reader.iter_messages(
-                topics=selected_topics, start_time=start_ns, end_time=end_ns, log_time_order=True
-            )
+        messages = self._reader.iter_messages(
+            topics=selected_topics, starting_at=start_ns, ending_before=end_ns, log_time_order=True
+        )
         for _schema, channel, message in messages:
             if selected_topics is None and topics is not None and channel.topic not in topics:
                 continue
