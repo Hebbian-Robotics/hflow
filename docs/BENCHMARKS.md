@@ -167,7 +167,7 @@ exclude network access, transformation and video decoding.
 | EgoDemo canonical, left head camera for one second | 30 | 1.34 | 1.35 |
 | ROBOTIS, all channels | 8,313 | 31.01 | 31.01 |
 | ROBOTIS, episode duration | 8,313 | 2.59 | 2.53 |
-| ROBOTIS, content digest | 8,313 | 157.51 | 157.24 |
+| ROBOTIS, content digest | 8,313 | 164.58 | 164.32 |
 | ROBOTIS, joint state timestamps | 2,267 | 1.16 | 1.16 |
 | ROBOTIS, joint states | 2,267 | 10.82 | 10.82 |
 | ROBOTIS, joint states for one second | 197 | 0.77 | 0.78 |

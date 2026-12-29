@@ -38,10 +38,12 @@ def _stage_telemetry(
     episode: Episode, channels: Sequence[TopicInfo], stack: ExitStack
 ) -> dict[int, _StagedChannel]:
     """Decompress shared chunks once, keeping each channel's framed bytes in log-time order."""
+    # JointState snapshots read one channel at a time and cannot share this pass.
     selected = [
         info.channel_id
         for info in channels
         if info.schema_name not in CAMERA_SCHEMA_NAMES
+        and not info.is_joint_state_candidate
         and info.channel_id not in episode._channel_data_by_id
     ]
     if len(selected) < 2:

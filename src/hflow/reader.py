@@ -66,6 +66,15 @@ class TopicInfo:
     # distinguishes that from a schema record that happens to be empty.
     has_schema: bool = True
 
+    @property
+    def is_joint_state_candidate(self) -> bool:
+        """The native reader verifies the schema body before taking a snapshot."""
+        return (
+            self.message_encoding == "cdr"
+            and self.schema_encoding == "ros2msg"
+            and self.schema_name in {"sensor_msgs/msg/JointState", "sensor_msgs/JointState"}
+        )
+
 
 @dataclass(frozen=True)
 class EpisodeTimeBounds:
@@ -210,11 +219,7 @@ class PythonMcapEpisodeReader:
 
     def joint_states(self, info: TopicInfo) -> JointStates | None:
         """Read an ordered native snapshot when this channel supports one."""
-        if (
-            info.message_encoding != "cdr"
-            or info.schema_encoding != "ros2msg"
-            or info.schema_name not in {"sensor_msgs/msg/JointState", "sensor_msgs/JointState"}
-        ):
+        if not info.is_joint_state_candidate:
             return None
 
         from hebbian_mcap import read_joint_state_channel
