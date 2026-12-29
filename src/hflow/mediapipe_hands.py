@@ -283,9 +283,6 @@ def hand_landmarker_model_path() -> Path:
        different model is the user's to own, and recorded as its own digest.
     2. The pinned float16 asset, downloaded once into
        ``<user cache>/hflow/models`` and sha256-verified.
-
-    MediaPipe 1.0.0 bundles no weights, and the legacy API that used to is
-    gone, so there is no third option.
     """
     override = os.environ.get(HAND_LANDMARKER_MODEL_ENV_VAR)
     if override:

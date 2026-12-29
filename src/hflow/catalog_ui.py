@@ -86,9 +86,7 @@ def _start_duckdb_ui_server(catalog_connection: duckdb.DuckDBPyConnection, port:
     try:
         catalog_connection.execute("INSTALL ui")
         catalog_connection.execute("LOAD ui")
-        # DuckDB 1.5 can report that start_ui_server succeeded even when
-        # another DuckDB UI owns the requested port. Probe it ourselves before
-        # printing a URL that could belong to a different catalog.
+        # Check the port before printing a URL that could belong to another catalog.
         _raise_if_loopback_port_is_unavailable(port)
         catalog_connection.execute(f"SET ui_local_port = {port}")
         catalog_connection.execute("CALL start_ui_server()")

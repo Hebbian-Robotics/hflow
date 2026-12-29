@@ -60,6 +60,7 @@ the final image:
 FROM python:3.12-slim AS builder
 
 ARG HFLOW_VERSION
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 RUN test -n "${HFLOW_VERSION}" && \
     uv pip install --system "hflow==${HFLOW_VERSION}"
@@ -80,9 +81,8 @@ FROM python:3.12-slim AS runtime
 COPY --from=builder /usr/local /usr/local
 ```
 
-Set `HFLOW_VERSION` to a release that includes the `hflow package` command
-(HFlow 0.2.5 and newer; HFlow 0.2.4 predated it). The unreleased-checkout flow
-below is the path when building from a local unreleased checkout.
+Set `HFLOW_VERSION` to the HFlow release you want to deploy.
+For a local checkout, build the wheel as described below.
 
 Pin production base images by digest rather than using `latest`; it is shown
 above only to keep the mechanics readable. Build and run stages must use the
@@ -131,8 +131,7 @@ hflow_wheel="$(printf '%s\n' ./dist/local/hflow-*.whl)"
 test -f "${hflow_wheel}"
 uv venv --python 3.12 ./dist/builder-venv
 uv pip install --python ./dist/builder-venv/bin/python \
-  "${hflow_wheel}" \
-  "Cython>=3.3.0" "setuptools>=84.0.0"
+  "${hflow_wheel}[native-build]"
 uv venv --python 3.12 ./dist/runtime-venv
 uv pip install --python ./dist/runtime-venv/bin/python \
   "${hflow_wheel}"

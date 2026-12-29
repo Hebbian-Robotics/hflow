@@ -21,43 +21,43 @@ keywords = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "duckdb>=2.0.0",
-    "httpx2>=2.12.0",
-    "huggingface-hub>=2.5.0,<3",
+    "duckdb>=2.0.1",
+    "httpx2>=2.18.2",
+    "huggingface-hub>=2.8.0,<3",
     "mcap==1.7.0",
     "hebbian-mcap==0.2.3",
-    "mcap-protobuf-support>=0.5.4",
-    "mcap-ros2-support>=0.5.7",
-    "numpy>=2.3.5",
-    "platformdirs>=4.11.3",
-    "pydantic>=2.13.4",
-    "tenacity>=9.1.4",
-    "cyclopts>=5.7.0",
-    "zstandard>=0.25.0",
+    "mcap-protobuf-support>=0.6.0",
+    "mcap-ros2-support>=0.7.0",
+    "numpy>=2.5.5",
+    "platformdirs>=4.16.0",
+    "pydantic>=2.14.4",
+    "tenacity>=9.2.1",
+    "cyclopts>=5.9.0",
+    "zstandard>=0.26.0",
 ]
 
 [project.optional-dependencies]
-arrow = ["pyarrow>=25.0.1"]
+arrow = ["pyarrow>=27.0.0"]
 # Native object-store data roots (gs://, s3://, az://): obstore is the Rust
 # object_store crate as a single dependency-free wheel; local-path roots
 # never import it.
-bucket = ["obstore>=0.11.1"]
+bucket = ["obstore>=0.12.1"]
 # Hand detection with MediaPipe's Hand Landmarker (hflow.mediapipe_hands).
 # A MODEL, not a signal statistic, so it is opt-in twice over: outside the core
 # install, and outside the dev group as well (unlike motion and bucket, which
 # are mirrored into dev so the suite exercises them). It adds ~430 MB and its
 # own OpenCV; a dev environment opts in with `--extra mediapipe`, exactly as
 # the openai example does.
-mediapipe = ["mediapipe>=1.0.1"]
+mediapipe = ["mediapipe>=1.5.0"]
 # Camera-shake measurement: pyramidal Lucas-Kanade optical flow and a RANSAC
 # similarity fit. No numpy-only equivalent preserves the instrument, and
 # reimplementing them would make it a different, unvalidated one -- so the
 # dependency is real, and confined to the one check that needs it. Headless
 # because a data pipeline runs where there is no display.
-motion = ["opencv-python-headless>=5.0.0.93"]
-video = ["av>=19.0.2", "hebbian-mcap[video]==0.2.3"]
-native-build = ["Cython>=3.3.0", "setuptools>=84.0.0"]
-openai = ["openai>=3.3.1"]
+motion = ["opencv-python-headless>=5.1.0.95"]
+video = ["av>=19.1.0", "hebbian-mcap[video]==0.2.3"]
+native-build = ["Cython>=3.3.2", "setuptools>=84.2.1"]
+openai = ["openai>=3.76.1"]
 
 [project.urls]
 Repository = "https://github.com/Hebbian-Robotics/hflow"
@@ -69,25 +69,25 @@ hflow = "hflow.cli:main"
 
 [dependency-groups]
 dev = [
-    "av>=19.0.2", # the video extra, exercised by timestamp-preserving camera export tests
+    "av>=19.1.0", # the video extra, exercised by timestamp-preserving camera export tests
     "foxglove-schemas-protobuf>=0.4.0", # tests build foxglove messages to feed readers
-    "Cython>=3.3.0", # the native-build extra, present so its real build path is tested
+    "Cython>=3.3.2", # the native-build extra, present so its real build path is tested
     "hflow-server", # the workspace API package, present in dev so the suite tests it
-    "obstore>=0.11.1", # the bucket extra, present in dev so the suite tests it
+    "obstore>=0.12.1", # the bucket extra, present in dev so the suite tests it
     # the motion extra, present in dev so the suite tests it rather than
     # skipping the one check that cannot be verified any other way
-    "opencv-python-headless>=5.0.0.93",
-    "pyarrow>=25.0.1", # the arrow extra, present in dev so the suite tests it
-    "pytest>=9.1.1",
-    "pytest-xdist>=3.8.0",
-    "pyyaml>=6.0.3",
-    "ruff>=0.16.4",
-    "setuptools>=84.0.0", # the native-build extra's extension builder
-    "ty>=1.1.0",
+    "opencv-python-headless>=5.1.0.95",
+    "pyarrow>=27.0.0", # the arrow extra, present in dev so the suite tests it
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
+    "pyyaml>=6.0.5",
+    "ruff>=0.17.8",
+    "setuptools>=84.2.1", # the native-build extra's extension builder
+    "ty>=1.5.0",
 ]
 
 [build-system]
-requires = ["uv_build>=0.13.0,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv]

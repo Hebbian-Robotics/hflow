@@ -5,16 +5,16 @@ description = "Inspect AI evaluation against projected EgoSuite hand-pose labels
 requires-python = ">=3.12"
 dependencies = [
     "hflow",
-    "inspect-ai>=0.3.260",
-    "openai>=3.3.1",
-    "cyclopts>=5.7.0",
+    "inspect-ai>=0.3.298",
+    "openai>=3.76.1",
+    "cyclopts>=5.9.0",
 ]
 
 [dependency-groups]
 dev = [
-    "pytest>=9.1.1",
-    "ruff>=0.16.4",
-    "ty>=1.1.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]
 
 [tool.uv]

@@ -118,7 +118,7 @@ For reproducible bugs and scoped feature requests, use
 Install the SDK from PyPI with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv add 'hflow>=0.2.0'
+uv add hflow
 ```
 
 To run the repository's bundled quickstart:

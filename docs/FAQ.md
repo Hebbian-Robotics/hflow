@@ -163,7 +163,7 @@ See [storage and durability](./ARCHITECTURE.md#storage-and-durability) and
 
 ## Is HFlow published on PyPI?
 
-Yes. Install the SDK with `uv add 'hflow>=0.2.0'`. Follow the
+Yes. Install the SDK with `uv add hflow`. Follow the
 [five-minute quickstart](../examples/README.md#five-minute-quickstart) for the
 repository example and its expected result.
 

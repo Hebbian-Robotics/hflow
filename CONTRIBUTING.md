@@ -160,19 +160,6 @@ uv run --python 3.15 --locked pytest -q
 CI uses four pytest workers for the default suite. To match its test execution
 locally, run `uv run pytest -q -n 4`.
 
-After the normal suite on Linux with Python 3.15, CI runs targeted resampling,
-Arrow conversion, and video import tests with the minimum supported NumPy.
-To reproduce that compatibility check after syncing a Python 3.15 environment:
-
-```bash
-uv pip install "numpy==2.3.5"
-uv run --no-sync pytest -q -n 4 \
-  tests/test_resample_derive.py tests/test_episode_to_arrow.py tests/test_video_import.py
-```
-
-`--no-sync` retains the minimum version instead of restoring the lockfile's
-NumPy. Run `uv sync --locked` afterwards to restore the normal environment.
-
 Opt-in integration test suites (network, Docker, object-store, MediaPipe, and
 LeRobot compatibility gates) are skipped by default; see
 [Environment variables](./docs/ENVIRONMENT.md#test-only-gates) for the full
