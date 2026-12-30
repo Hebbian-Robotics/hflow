@@ -67,7 +67,9 @@ For an episode with time bounds, `GET /api/v1/episodes/{episode_id}/timeline` re
 the recorded axis (`axis_source: "recorded"`) with each interval's
 `start_s`/`end_s` relative to it. A seek bar drawn over that axis, with the
 video offset by `video_start_s`, shows check intervals such as `freeze:<topic>`
-or `gap:<topic>` as bands over the footage they describe.
+or `gap:<topic>` as bands over the footage they describe. The MP4 plays at a
+constant rate, so after a recording gap it runs ahead of the recorded axis and
+later bands sit after the footage they describe.
 
 For a bucket data root or to access the artifact directly, query the
 catalog for its file path or bucket URL.
