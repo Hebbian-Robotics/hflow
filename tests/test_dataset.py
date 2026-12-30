@@ -187,7 +187,12 @@ async def my_duration(ep: hflow.Episode) -> hflow.CheckResult:
         superseded = report.check("episode_duration")
         assert superseded.status is hflow.CheckStatus.SUPERSEDED
 
-        assert create_dataset(app, "with-a-wrapper").row_count == 1
+        dataset = create_dataset(app, "with-a-wrapper")
+        assert dataset.row_count == 1
+        # Nor is it a check that never ran: coverage lists the wrapper instead.
+        fraction_by_check = {entry.check_name: entry.fraction for entry in dataset.coverage}
+        assert fraction_by_check["my_duration"] == 1.0
+        assert "episode_duration" not in fraction_by_check
 
 
 class TestArtifacts:
