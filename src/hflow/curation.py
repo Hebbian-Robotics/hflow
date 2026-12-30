@@ -68,7 +68,7 @@ from hflow.catalog import (
 )
 from hflow.format import CATALOG_FORMAT_VERSION
 from hflow.ingest_ledger import INGEST_FAILURES_COLUMN_DDL, INGEST_FAILURES_TABLE_NAME
-from hflow.steps import RAN_STATUSES
+from hflow.steps import RAN_STATUSES, CheckStatus
 from hflow.storage import (
     BucketStorageRoot,
     LocalStorageRoot,
@@ -756,10 +756,15 @@ def _collect_coverage(connection: duckdb.DuckDBPyConnection) -> tuple[int, list[
     # stage-profile rerun appends check_runs rows only for the steps that
     # ran, under a fresh fingerprint, so matching the latest fingerprint too
     # would report every check uncovered after any relabel pass.
+    # The ran statuses filter the count, not the rows: a check that errored or
+    # was skipped on every episode has to read 0/N, not drop off the report.
+    # Superseded defaults stay out, since the pipeline's own check covers them.
     coverage_rows = connection.execute(
         f"""
-        SELECT check_name, count(DISTINCT episode_id) AS episodes_ran
-        FROM check_runs_latest WHERE status IN ({status_list})
+        SELECT check_name,
+          count(DISTINCT episode_id) FILTER (WHERE status IN ({status_list})) AS episodes_ran
+        FROM check_runs_latest
+        WHERE status <> {quote_sql_string(CheckStatus.SUPERSEDED.value)}
           AND episode_id IN (SELECT episode_id FROM episodes_latest)
         GROUP BY check_name ORDER BY check_name
         """

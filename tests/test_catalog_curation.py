@@ -913,7 +913,8 @@ def test_a_check_that_errors_on_replay_loses_coverage(
     after = curate(app.workspace.catalog_root, "SELECT episode_id FROM episodes")
     assert after.total_episodes == 1
     assert after.row_count == 1
-    assert after.coverage == []
+    assert after.coverage == [CheckCoverage("flaky_check", 0, 1)]
+    assert "flaky_check: 0/1 (0%)" in after.summary()
 
 
 def test_cli_curate(

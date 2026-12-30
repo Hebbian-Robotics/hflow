@@ -640,7 +640,8 @@ coverage (episodes each check ran on):
 Coverage counts episodes whose latest `check_runs_latest` status for that
 step is `passed`, `failed` or `measured`. A failed verdict still counts
 because the check ran. A skipped step or an error on replay leaves the
-episode in the denominator only.
+episode in the denominator only, so a step that errored or was skipped on every
+episode reads `0/20 (0%)`. Defaults that the pipeline supersedes are not listed.
 
 A critical failure skips later user checks, enrichments and media generation.
 Automatic checks can still collect evidence such as duration and content
