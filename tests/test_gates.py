@@ -337,3 +337,61 @@ def test_a_boolean_threshold_is_refused_but_an_integer_is_accepted() -> None:
 
     assert hflow.Threshold("v", hflow.Comparison.AT_MOST, 0).value == 0
     assert hflow.Threshold("v", hflow.Comparison.AT_MOST, 2**1024).value == 2**1024
+
+
+def test_changing_gate_policy_does_not_change_cached_evidence(
+    tmp_path: Path, state_only_episode: Path
+) -> None:
+    """A cached measurement may be reused while the caller retunes policy."""
+    cached = hflow.CheckResult(measurements={"quality_score": 20.0}, tags=["evidence"])
+
+    async def measure(ep: hflow.Episode) -> hflow.CheckResult:
+        return cached
+
+    strict = hflow.App("strict", data_root=tmp_path / "strict", default_checks=())
+    strict.check(
+        version="1",
+        critical=True,
+        gate=_gate(hflow.Threshold("quality_score", hflow.Comparison.AT_MOST, 10.0)),
+    )(measure)
+    lenient = hflow.App("lenient", data_root=tmp_path / "lenient", default_checks=())
+    lenient.check(
+        version="1",
+        critical=True,
+        gate=_gate(hflow.Threshold("quality_score", hflow.Comparison.AT_MOST, 30.0)),
+    )(measure)
+
+    rejected = asyncio.run(strict.test(state_only_episode, verbose=False))
+    accepted = asyncio.run(lenient.test(state_only_episode, verbose=False))
+
+    assert accepted.checks[0].status is hflow.CheckStatus.PASSED
+    assert not accepted.quarantined
+    assert rejected.checks[0].status is hflow.CheckStatus.FAILED
+    assert rejected.quarantine_tags == ["quarantined:measure"]
+    assert cached.verdict is None
+    assert cached.tags == ["evidence"]
+
+
+def test_gate_tags_are_local_to_the_invocation(tmp_path: Path, state_only_episode: Path) -> None:
+    """An unevaluated gate must not contaminate a later evidence-only report."""
+    cached = hflow.CheckResult(measurements={"quality_score": 20.0}, tags=["evidence"])
+
+    async def measure(ep: hflow.Episode) -> hflow.CheckResult:
+        return cached
+
+    gated = hflow.App("gated", data_root=tmp_path / "gated-cache", default_checks=())
+    gated.check(
+        version="1",
+        gate=_gate(hflow.Threshold("missing", hflow.Comparison.AT_MOST, 10.0)),
+    )(measure)
+    ungated = hflow.App("ungated", data_root=tmp_path / "ungated-cache", default_checks=())
+    ungated.check(version="1")(measure)
+
+    gated_report = asyncio.run(gated.test(state_only_episode, verbose=False))
+    ungated_report = asyncio.run(ungated.test(state_only_episode, verbose=False))
+
+    assert gated_report.checks[0].result is not None
+    assert gated_report.checks[0].result.tags == ["evidence", "gate-unevaluated:missing"]
+    assert ungated_report.checks[0].result is not None
+    assert ungated_report.checks[0].result.tags == ["evidence"]
+    assert cached.tags == ["evidence"]
