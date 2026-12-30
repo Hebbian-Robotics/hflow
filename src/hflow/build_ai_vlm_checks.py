@@ -1004,15 +1004,21 @@ def _black_frame_spans_ns(episode: Episode, camera_topic: str) -> tuple[tuple[in
     The same instrument and defaults as ``camera_frame_stats``, so a frame this
     skips is one that check records inside a ``black:<camera>`` interval.
     """
-    if episode.timestamps(camera_topic).size == 0:
+    # Sampled frames carry recorded times, so the spans must not follow channel edits.
+    stamps_ns = episode._recorded_log_times(camera_topic)
+    if stamps_ns.size == 0:
         return ()
     statistics = measure_video_frame_statistics_for_hflow(
         episode.video(camera_topic), settings=FrameStatisticsSettings()
     )
     return tuple(
         (
-            episode._log_time_at_video_seconds(camera_topic, interval.start_seconds),
-            episode._log_time_at_video_seconds(camera_topic, interval.end_seconds),
+            episode._log_time_at_video_seconds(
+                camera_topic, interval.start_seconds, stamps_ns=stamps_ns
+            ),
+            episode._log_time_at_video_seconds(
+                camera_topic, interval.end_seconds, stamps_ns=stamps_ns
+            ),
         )
         for interval in statistics.black_intervals
     )

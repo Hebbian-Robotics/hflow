@@ -982,15 +982,17 @@ class Episode:
         self._video_fps[topic] = fps
         return output, fps
 
-    def _log_time_at_video_seconds(self, topic: str, seconds: float) -> int:
+    def _log_time_at_video_seconds(
+        self, topic: str, seconds: float, *, stamps_ns: np.ndarray
+    ) -> int:
         """Log time of the message shown at an MP4 presentation time.
 
         The remux is constant-rate and index-preserving, so elapsed MP4 time
         differs from elapsed log time after a recording gap or irregular stamps.
         A time past the last frame keeps its distance from that frame.
+        ``stamps_ns`` is the camera clock to report on, recorded or edited.
         """
         _, fps = self._video_with_fps(topic)
-        stamps_ns = self.timestamps(topic)
         frame_index = round(seconds * fps)
         last_index = len(stamps_ns) - 1
         if frame_index <= last_index:

@@ -755,10 +755,10 @@ def _measure_camera_frame_stats(
                 intervals.extend(
                     Interval(
                         start_ns=episode._log_time_at_video_seconds(
-                            topic, video_interval.start_seconds
+                            topic, video_interval.start_seconds, stamps_ns=inter.stamps_ns
                         ),
                         end_ns=episode._log_time_at_video_seconds(
-                            topic, video_interval.end_seconds
+                            topic, video_interval.end_seconds, stamps_ns=inter.stamps_ns
                         ),
                         label=f"{label_kind}:{topic}",
                     )
