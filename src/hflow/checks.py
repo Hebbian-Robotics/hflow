@@ -748,17 +748,18 @@ def _measure_camera_frame_stats(
     intervals: list[Interval] = []
     for topic, inter in intermediates_by_topic.items():
         if inter.stamps_ns.size:
-            # Instrument times are seconds from the MP4 start, which is the
-            # camera's first message; map spans back onto the log clock.
-            stream_start_ns = int(inter.stamps_ns[0])
             for label_kind, video_intervals in (
                 ("black", inter.stats.black_intervals),
                 ("freeze", inter.stats.freeze_intervals),
             ):
                 intervals.extend(
                     Interval(
-                        start_ns=stream_start_ns + int(video_interval.start_seconds * 1e9),
-                        end_ns=stream_start_ns + int(video_interval.end_seconds * 1e9),
+                        start_ns=episode._log_time_at_video_seconds(
+                            topic, video_interval.start_seconds
+                        ),
+                        end_ns=episode._log_time_at_video_seconds(
+                            topic, video_interval.end_seconds
+                        ),
                         label=f"{label_kind}:{topic}",
                     )
                     for video_interval in video_intervals
@@ -1922,7 +1923,7 @@ _DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
     _AutomaticCheckDefinition(episode_duration, "1", _episode_duration_keys),
     _AutomaticCheckDefinition(timestamp_regularity, "1", _timestamp_regularity_keys),
     # 3: black-frame runs join the freeze spans as black:<topic> intervals.
-    _AutomaticCheckDefinition(camera_frame_stats, "3", _camera_frame_stats_keys),
+    _AutomaticCheckDefinition(camera_frame_stats, "4", _camera_frame_stats_keys),
     _AutomaticCheckDefinition(keyframe_interval, "2", _keyframe_interval_keys),
     _AutomaticCheckDefinition(content_digest, "1", _content_digest_keys),
     _AutomaticCheckDefinition(media_digest, "1", _media_digest_keys),

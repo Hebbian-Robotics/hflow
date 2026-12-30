@@ -75,7 +75,7 @@ def test_a_pipeline_that_registers_nothing_still_records_evidence(
     assert {run.check.name: run.check.version for run in report.checks} == {
         "episode_duration": "1",
         "timestamp_regularity": "1",
-        "camera_frame_stats": "3",
+        "camera_frame_stats": "4",
         "keyframe_interval": "2",
         "content_digest": "1",
         "media_digest": "1",

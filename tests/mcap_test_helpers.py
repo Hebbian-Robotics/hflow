@@ -74,6 +74,26 @@ def encode_camera_frames(video_source: str, *, gop_frames: int = 30) -> list[byt
     return [unit.data for unit in split_annex_b_stream(encoded.stdout)]
 
 
+def write_blackout_after_camera_gap_mcap(path: Path, topic: str) -> tuple[int, int]:
+    """Write a 10 Hz camera that pauses for 2 s and later shows 2.5 s of black.
+
+    Returns the log times of the first black frame and of the first frame after
+    the blackout.
+    """
+    frames = encode_camera_frames(
+        "testsrc2=size=160x120:rate=10:duration=6,format=yuv420p,"
+        "drawbox=color=black:t=fill:enable='between(n,20,44)'"
+    )
+    log_times = [
+        10 * NANOSECONDS_PER_SECOND + (index + (20 if index >= 10 else 0)) * 100_000_000
+        for index in range(len(frames))
+    ]
+    write_compressed_video_mcap(
+        path, [(topic, stamp, frame) for stamp, frame in zip(log_times, frames, strict=True)]
+    )
+    return log_times[20], log_times[45]
+
+
 def write_compressed_video_mcap(
     path: Path,
     messages: Iterable[tuple[str, int, bytes]],

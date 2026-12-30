@@ -982,6 +982,21 @@ class Episode:
         self._video_fps[topic] = fps
         return output, fps
 
+    def _log_time_at_video_seconds(self, topic: str, seconds: float) -> int:
+        """Log time of the message shown at an MP4 presentation time.
+
+        The remux is constant-rate and index-preserving, so elapsed MP4 time
+        differs from elapsed log time after a recording gap or irregular stamps.
+        A time past the last frame keeps its distance from that frame.
+        """
+        _, fps = self._video_with_fps(topic)
+        stamps_ns = self.timestamps(topic)
+        frame_index = round(seconds * fps)
+        last_index = len(stamps_ns) - 1
+        if frame_index <= last_index:
+            return int(stamps_ns[frame_index])
+        return int(stamps_ns[last_index]) + round((frame_index - last_index) * 1e9 / fps)
+
     def _keyframe_message_indices(self, topic: str) -> frozenset[int]:
         """Message positions of the camera's keyframes.
 
