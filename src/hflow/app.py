@@ -28,7 +28,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -1450,6 +1450,8 @@ class App:
         as values (``hflow.checks.RECOMMENDED_CAMERA_INTEGRITY``); pass one, or
         a copy with your own numbers. Combined with ``critical=True`` a failing
         gate quarantines; without it, the run proceeds with a ``failed:`` tag.
+        The runner attaches verdict and policy tags to its invocation result,
+        without changing the check's returned verdict or tags.
 
         ``version`` is the author's compatibility promise for the check's
         behavior. Bump it whenever code or configuration changes in a way that
@@ -2452,7 +2454,9 @@ class App:
                     returned = yield _PendingCheck(function, canonical_episode)
                     # Parse the boundary: user code may return anything.
                     if isinstance(returned, CheckResult):
-                        outcome = Measured(returned)
+                        # Gates and supersession attach run-specific policy
+                        # to the result, not to the evidence the check owns.
+                        outcome = Measured(replace(returned, tags=list(returned.tags)))
                     else:
                         outcome = Errored(
                             f"check returned {type(returned).__name__}, expected "
