@@ -205,7 +205,10 @@ reorder depth and the frames at risk. `hflow doctor` reports B pictures as
 
 `hflow doctor` checks fixed-GOP cadence against the interval the episode itself
 stamps: `keyframe-interval/<topic>` for a channel the transform copied, and
-`gop_seconds` for one it encoded. It measures each video channel's frame rate
+`gop_seconds` for one it encoded. A channel without its own stamp is read as
+encoded unless `ffmpeg_version` is `not-used`: the transform encoded nothing
+then, so that channel is a copy with fewer than two keyframes and is not
+checked. The doctor measures each video channel's frame rate
 from its log times, computes `gop_frames = max(1, round(interval × fps))`, and
 reports either an extra keyframe or a missing scheduled keyframe as
 `video-keyframe-cadence`. A channel carrying fewer than two messages is skipped,

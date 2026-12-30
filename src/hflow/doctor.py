@@ -29,6 +29,7 @@ from mcap.records import Channel, Schema
 
 from hflow import video as video_module
 from hflow.format import (
+    FFMPEG_VERSION_NOT_USED,
     METADATA_RECORD_EPISODE,
     METADATA_RECORD_PROVENANCE,
     PASSTHROUGH_VIDEO_SCHEMA_NAMES,
@@ -447,8 +448,17 @@ def diagnose(path: Path | str) -> DoctorReport:
                 return None
             return parsed if math.isfinite(parsed) and parsed > 0 else None
 
+        # ``gop_seconds`` is the encoder's target, so it speaks only for channels
+        # the transform encoded. ``ffmpeg_version`` reads "not-used" when it
+        # encoded none: every video channel was then copied, and one left
+        # without a measured stamp below carries fewer than two keyframes,
+        # which states no cadence to check.
         stamped_gop_seconds: float | None = None
-        if provenance is not None and "gop_seconds" in provenance:
+        if (
+            provenance is not None
+            and "gop_seconds" in provenance
+            and provenance.get("ffmpeg_version") != FFMPEG_VERSION_NOT_USED
+        ):
             stamped_gop_seconds = _positive_finite_seconds(provenance["gop_seconds"])
         # A pass-through channel's cadence is whatever the upstream recorder
         # produced, so the transform measures it and stamps it per topic
