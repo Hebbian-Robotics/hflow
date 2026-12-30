@@ -118,7 +118,13 @@ def test_imported_excerpt_preserves_content_time_and_known_metadata(
 
 @pytest.mark.parametrize(
     ("duration_s", "image_hz", "expected_count"),
-    [(0.6, 2.5, 2), (0.1, 0.1, 1), (0.14, 100.0, 14)],
+    [
+        (0.6, 2.5, 2),
+        # The second sample is 0.1 s before the end, under half a period.
+        (0.6, 2.0, 2),
+        (0.1, 0.1, 1),
+        (0.14, 100.0, 14),
+    ],
 )
 def test_sampling_includes_every_grid_point_before_excerpt_end(
     source_video: Path,

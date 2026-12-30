@@ -149,9 +149,12 @@ def _excerpt_video_filter(config: VideoImportConfig) -> str:
     # Accurate seeking would discard the frame covering a non-frame-aligned
     # start, letting fps pad the excerpt with a later (potentially different)
     # frame. Resample before trimming so that preceding frame stays available.
+    # Trim by sample count: FFmpeg rounds a trim duration to the nearest
+    # sample period, which drops the last grid sample of an excerpt that ends
+    # less than half a period after it.
     return (
         f"fps={config.image_hz}:start_time=0:round=up:eof_action=pass,"
-        f"trim=duration={config.duration_s},"
+        f"trim=end_frame={config.frame_count},"
         f"scale={config.image_width}:{config.image_height}:"
         "force_original_aspect_ratio=decrease:flags=lanczos,"
         f"pad={config.image_width}:{config.image_height}:(ow-iw)/2:(oh-ih)/2:black"
