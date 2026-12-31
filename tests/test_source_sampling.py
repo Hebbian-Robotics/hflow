@@ -113,6 +113,57 @@ def test_keyframes_at_bin_starts_are_found_when_decode_time_precedes_presentatio
     assert samples.actual_mode is SourceSamplingMode.KEYFRAMES
 
 
+@pytest.mark.parametrize(
+    "window",
+    [
+        pytest.param(SourceWindow(1500, 2500), id="crosses-a-keyframe"),
+        pytest.param(SourceWindow(2500, 3500), id="contains-no-keyframe"),
+    ],
+)
+def test_uniform_sampling_returns_the_same_frames_from_mp4_and_mpeg_ts(
+    color_video: Path, tmp_path: Path, window: SourceWindow
+) -> None:
+    # Keyframes are at 0, 2 and 4 s, so both windows start between keyframes.
+    # MPEG-TS has no index: a read from the window start decodes nothing until
+    # the next keyframe, and the frames before it were missing from the samples.
+    transport_stream = tmp_path / "remuxed-colors.ts"
+    subprocess.run(
+        [
+            str(ffmpeg_path()),
+            "-v",
+            "error",
+            "-i",
+            str(color_video),
+            "-c",
+            "copy",
+            str(transport_stream),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    timestamps_by_container = {
+        source_path.suffix: [
+            frame.timestamp_seconds
+            for frame in sample_source_frames(
+                source_path,
+                tmp_path / f"samples-{source_path.suffix[1:]}",
+                window=window,
+                settings=SourceFrameSampling(maximum_frames=10, minimum_interval_millis=100),
+            ).frames
+        ]
+        for source_path in (color_video, transport_stream)
+    }
+    every_frame_in_the_window = [
+        Fraction(tenths, 10)
+        for tenths in range(window.start_millis // 100, window.end_millis // 100)
+    ]
+    assert timestamps_by_container == {
+        ".mp4": every_frame_in_the_window,
+        ".ts": every_frame_in_the_window,
+    }
+
+
 @pytest.mark.parametrize("start_millis", [250, 251])
 def test_uniform_sampling_reports_actual_frames_instead_of_requested_ticks(
     color_video: Path, tmp_path: Path, start_millis: int

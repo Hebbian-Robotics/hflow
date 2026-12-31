@@ -143,6 +143,10 @@ local users. Leaving the block waits for any read still in progress.
 What is read depends on the mode. `KEYFRAMES` reads the container header and
 the bytes from half a second before each bin start to its first keyframe. `UNIFORM`,
 `NEAREST_KEYFRAMES`, and a `KEYFRAMES_FIRST` fallback read the whole window.
+`UNIFORM` and the fallback first read one packet at the window start. In a
+container without an index, such as MPEG-TS, they also read back from the
+window start to the keyframe before it, since the window's first frames decode
+only from that keyframe.
 
 If your reader raises, the consuming call re-raises that exception, not
 `UnreadableVideo` or `SourceSamplingError`, so a storage or credential failure

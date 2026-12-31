@@ -34,6 +34,10 @@ _KEYFRAME_PROBE_SECONDS = Fraction(1, 2)
 # exactly there. FFmpeg's own -ss backs off for the same reason; half a second
 # covers reorder delays of a dozen frames at 25 fps.
 _KEYFRAME_PROBE_LEAD_IN_SECONDS = Fraction(1, 2)
+# ffprobe stops before the first packet at or after an interval's end, and
+# rounds both to microseconds. A probe for the keyframe at or before a moment
+# ends this much after it, so a keyframe presented exactly there is still read.
+_KEYFRAME_PROBE_END_MARGIN_SECONDS = Fraction(1, 1000)
 
 
 class SourceSamplingMode(StrEnum):
@@ -63,7 +67,8 @@ class SourceFrameSampling:
     ``maximum_frames`` equal bins, found by seeking to each bin start, so it
     reads only the source bytes near the selected keyframes. Keyframes-first
     falls back to uniform when fewer than two keyframes were selected or their
-    span is less than half the window; uniform reads the whole window.
+    span is less than half the window; uniform reads the whole window, and in
+    a container without an index (MPEG-TS) from the keyframe before it.
 
     All sizes are output bounds; callers own source download/decoder memory
     limits. The default canvas preserves aspect ratio with black padding; FIT omits
@@ -255,7 +260,19 @@ def _aligned_playback_origin(
     return rounded_origin_ticks * time_base
 
 
-def _keyframe_times_in_interval(
+@dataclass(frozen=True)
+class _Keyframe:
+    """When a keyframe is presented and decoded, both from the playback origin.
+
+    ``decode_time`` is ``None`` when the probe did not ask for it or the
+    container gives none.
+    """
+
+    presentation_time: Fraction
+    decode_time: Fraction | None
+
+
+def _keyframes_in_interval(
     source_input: MediaInput,
     read_interval: str,
     *,
@@ -264,8 +281,13 @@ def _keyframe_times_in_interval(
     time_base: Fraction,
     aligned_origin: Fraction,
     maximum_probe_bytes: int,
-) -> set[Fraction]:
-    """Keyframe times from the playback origin, for packets ffprobe reads in ``read_interval``."""
+    include_decode_times: bool = False,
+) -> list[_Keyframe]:
+    """Keyframes among the packets ffprobe reads in ``read_interval``, in read order.
+
+    Decode times are opt-in: they add a field to every packet ffprobe prints,
+    and that output counts against ``maximum_probe_bytes``.
+    """
     packet_result = _run_sampling_command(
         [
             str(executable),
@@ -279,7 +301,7 @@ def _keyframe_times_in_interval(
             read_interval,
             "-show_packets",
             "-show_entries",
-            "packet=pts,flags",
+            "packet=pts,dts,flags" if include_decode_times else "packet=pts,flags",
             "-of",
             "json",
             source_input.location,
@@ -292,7 +314,7 @@ def _keyframe_times_in_interval(
         document = json.loads(packet_result.stdout)
         if not isinstance(document, dict) or not isinstance(document.get("packets"), list):
             raise ValueError("invalid packet document")
-        keyframe_times: set[Fraction] = set()
+        keyframes: list[_Keyframe] = []
         for packet in document["packets"]:
             if not isinstance(packet, dict) or not isinstance(packet.get("flags"), str):
                 raise ValueError("invalid packet")
@@ -300,10 +322,124 @@ def _keyframe_times_in_interval(
                 continue
             if type(packet.get("pts")) is not int:
                 raise ValueError("keyframe has no presentation timestamp")
-            keyframe_times.add(packet["pts"] * time_base - aligned_origin)
+            keyframes.append(
+                _Keyframe(
+                    packet["pts"] * time_base - aligned_origin,
+                    packet["dts"] * time_base - aligned_origin
+                    if type(packet.get("dts")) is int
+                    else None,
+                )
+            )
     except (ValueError, TypeError, KeyError) as error:
         raise SourceSamplingError("source keyframes have invalid presentation times") from error
-    return keyframe_times
+    return keyframes
+
+
+def _keyframe_times_in_interval(
+    source_input: MediaInput,
+    read_interval: str,
+    *,
+    executable: Path,
+    deadline: float,
+    time_base: Fraction,
+    aligned_origin: Fraction,
+    maximum_probe_bytes: int,
+) -> set[Fraction]:
+    """Keyframe times from the playback origin, for packets ffprobe reads in ``read_interval``."""
+    return {
+        keyframe.presentation_time
+        for keyframe in _keyframes_in_interval(
+            source_input,
+            read_interval,
+            executable=executable,
+            deadline=deadline,
+            time_base=time_base,
+            aligned_origin=aligned_origin,
+            maximum_probe_bytes=maximum_probe_bytes,
+        )
+    }
+
+
+def _read_start_reaching_every_frame_from(
+    source_input: MediaInput,
+    window_start: Fraction,
+    *,
+    executable: Path,
+    deadline: float,
+    time_base: Fraction,
+    maximum_probe_bytes: int,
+) -> Fraction | None:
+    """Where a read has to start for a decoder to reach every frame from ``window_start`` on.
+
+    Frames between keyframes decode only from the keyframe before them. An
+    indexed container seeks back to that keyframe by itself, so the read can
+    start at the window. Without an index (MPEG-TS) a seek lands near the
+    window start and nothing decodes before the next keyframe. The read then
+    starts where the preceding keyframe is decoded, which with B-frames is
+    before it is presented. That keyframe is found by a probe that doubles its
+    reach until it reads a keyframe or arrives at the playback origin, so what
+    it reads depends on the distance to the keyframe and not on a fixed lead-in.
+    Every probe counts against ``maximum_probe_bytes`` and the deadline.
+
+    ``None`` means the first packet: the keyframe is decoded before the
+    playback origin, which is earlier than a seek can ask for.
+    """
+    aligned_origin = _aligned_playback_origin(
+        source_input, executable, deadline=deadline, time_base=time_base
+    )
+    seek_landing = _keyframes_in_interval(
+        source_input,
+        # The first packet a seek to the window start returns.
+        f"{float(aligned_origin + window_start):.9f}%+#1",
+        executable=executable,
+        deadline=deadline,
+        time_base=time_base,
+        aligned_origin=aligned_origin,
+        maximum_probe_bytes=maximum_probe_bytes,
+    )
+    if any(keyframe.presentation_time <= window_start for keyframe in seek_landing):
+        return window_start
+    probe_end = f"{float(aligned_origin + window_start + _KEYFRAME_PROBE_END_MARGIN_SECONDS):.9f}"
+    reach_seconds = _KEYFRAME_PROBE_SECONDS
+    while True:
+        reaches_playback_origin = reach_seconds >= window_start
+        # Without a start ffprobe reads from the first packet and does not seek.
+        probe_start = (
+            ""
+            if reaches_playback_origin
+            else f"{float(aligned_origin + window_start - reach_seconds):.9f}"
+        )
+        preceding_keyframes = [
+            keyframe
+            for keyframe in _keyframes_in_interval(
+                source_input,
+                f"{probe_start}%{probe_end}",
+                executable=executable,
+                deadline=deadline,
+                time_base=time_base,
+                aligned_origin=aligned_origin,
+                maximum_probe_bytes=maximum_probe_bytes,
+                include_decode_times=True,
+            )
+            if keyframe.presentation_time <= window_start
+        ]
+        if preceding_keyframes:
+            preceding_keyframe = max(
+                preceding_keyframes, key=lambda keyframe: keyframe.presentation_time
+            )
+            decode_time = (
+                preceding_keyframe.presentation_time
+                if preceding_keyframe.decode_time is None
+                else preceding_keyframe.decode_time
+            )
+            if decode_time < 0:
+                return None
+            # Floored to FFmpeg's microsecond precision.
+            return min(window_start, Fraction(math.floor(decode_time * 1_000_000), 1_000_000))
+        if reaches_playback_origin:
+            # No keyframe precedes the window: its frames decode from the first one inside it.
+            return window_start
+        reach_seconds *= 2
 
 
 def _nearest_keyframe_times(
@@ -358,7 +494,7 @@ def _extraction_arguments(
     *,
     executable: Path,
     video_filter: str,
-    seek_seconds: str,
+    seek_seconds: str | None,
     duration_seconds: str,
     maximum_frames: int,
     skip_non_keyframes: bool,
@@ -383,12 +519,11 @@ def _extraction_arguments(
     # back to rebased PTS would introduce rounding at non-tick-aligned starts.
     # Accurate seeking discards preceding-GOP frames before the input duration
     # limit is applied. Disabling it can exhaust a short window before its start.
+    arguments.extend(("-copyts", "-start_at_zero"))
+    if seek_seconds is not None:
+        arguments.extend(("-ss", seek_seconds))
     arguments.extend(
         (
-            "-copyts",
-            "-start_at_zero",
-            "-ss",
-            seek_seconds,
             "-t",
             duration_seconds,
             "-i",
@@ -498,8 +633,7 @@ def _extract_frames(
     probe_executable: Path,
 ) -> tuple[SampledSourceFrame, ...]:
     """Extract uniform or nearest-keyframe samples in one pass over the window."""
-    duration_seconds = window.duration_millis / 1000
-    start_seconds = window.start_millis / 1000
+    window_start = Fraction(window.start_millis, 1000)
     sampling_interval_millis = Fraction(window.duration_millis, settings.maximum_frames)
     if mode is SourceSamplingMode.UNIFORM:
         sampling_interval_millis = max(
@@ -536,6 +670,20 @@ def _extract_frames(
         f"gt({current_bin}\\,{previous_bin}))"
     )
     selected_times: tuple[Fraction, ...] = ()
+    # A read that starts before the window leaves the bins on the requested
+    # window, and the selection above drops the frames presented before it.
+    read_start: Fraction | None = (
+        _read_start_reaching_every_frame_from(
+            source_input,
+            window_start,
+            executable=probe_executable,
+            deadline=deadline,
+            time_base=time_base,
+            maximum_probe_bytes=settings.maximum_probe_bytes,
+        )
+        if mode is SourceSamplingMode.UNIFORM
+        else window_start
+    )
     if mode is SourceSamplingMode.NEAREST_KEYFRAMES:
         selected_times = _nearest_keyframe_times(
             source_input,
@@ -558,8 +706,8 @@ def _extract_frames(
             settings,
             executable=executable,
             video_filter=video_filter,
-            seek_seconds=f"{start_seconds:.3f}",
-            duration_seconds=f"{duration_seconds:.3f}",
+            seek_seconds=None if read_start is None else f"{float(read_start):.6f}",
+            duration_seconds=f"{float(Fraction(window.end_millis, 1000) - (read_start or 0)):.6f}",
             maximum_frames=settings.maximum_frames,
             skip_non_keyframes=mode is SourceSamplingMode.NEAREST_KEYFRAMES,
         ),
