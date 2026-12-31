@@ -114,12 +114,19 @@ def _weighted_percentiles(
     total_weight: float,
     percentiles: Sequence[float],
 ) -> tuple[WeightedPercentile, ...]:
+    # A one-ULP allowance is disproportionately large on a subnormal
+    # total: it can cover a whole observation's weight, and rounding the
+    # percentile target can lose its rank entirely. Multiplying by an
+    # exact power of two puts every subnormal weight on a normal scale
+    # without changing the ratios or the reported weight units.
+    weight_scale = 2.0**1022 if total_weight < sys.float_info.min else 1.0
+    total_weight *= weight_scale
     cumulative_weights: list[float] = []
     cumulative_weight = 0.0
     rounding_correction = 0.0
     for observation in ordered_values:
         # Compensate small increments so many small weights are not discarded.
-        corrected_weight = observation.weight - rounding_correction
+        corrected_weight = observation.weight * weight_scale - rounding_correction
         updated_weight = cumulative_weight + corrected_weight
         rounding_correction = (updated_weight - cumulative_weight) - corrected_weight
         cumulative_weight = updated_weight

@@ -115,6 +115,32 @@ def test_nearest_rank_preserves_exact_cumulative_weight_boundaries() -> None:
     assert rounded_boundary.percentiles == (WeightedPercentile(90, 20),)
 
 
+@pytest.mark.parametrize("weights", [(1, 1), (1, 2), (2, 3)])
+def test_nearest_rank_is_invariant_under_subnormal_weight_scaling(
+    weights: tuple[int, int],
+) -> None:
+    smallest_float = math.ulp(0.0)
+    values = (10, 20)
+    percentiles = (0, 25, 50, 75, 90, 100)
+    reference = summarize_weighted_distribution(
+        [WeightedValue(value, weight) for value, weight in zip(values, weights, strict=True)],
+        bin_edges=(0, 15, 30),
+        percentiles=percentiles,
+    )
+    tiny = summarize_weighted_distribution(
+        [
+            WeightedValue(value, weight * smallest_float)
+            for value, weight in zip(values, weights, strict=True)
+        ],
+        bin_edges=(0, 15, 30),
+        percentiles=percentiles,
+    )
+    assert reference is not None
+    assert tiny is not None
+    assert tiny.percentiles == reference.percentiles
+    assert tiny.total_weight == sum(weights) * smallest_float
+
+
 def test_mean_handles_large_finite_values_without_overflow() -> None:
     distribution = summarize_weighted_distribution(
         [WeightedValue(-1e308, 1e100), WeightedValue(1e308, 1e100)],
