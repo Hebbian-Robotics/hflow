@@ -48,6 +48,25 @@ def test_enrichments_run_after_all_checks(source_episode: Path, tmp_path: Path) 
     assert "caption = a robot arm moves" in report.summary()
 
 
+def test_enrichment_summary_shows_published_artifact_for_unrecorded_preview(
+    source_episode: Path, tmp_path: Path
+) -> None:
+    app = hflow.App("enrich-preview", data_root=tmp_path / "data", default_checks=())
+    preview = tmp_path / "preview.txt"
+    preview.write_text("preview bytes")
+
+    @app.enrich(version="1")
+    def label(ep: hflow.Episode) -> hflow.EnrichmentResult:
+        return hflow.EnrichmentResult(labels={"caption": "synthetic"}, artifacts={"notes": preview})
+
+    report = asyncio.run(app.test(source_episode, verbose=False, record=False))
+    (run,) = report.enrichments
+    assert run.status is hflow.CheckStatus.MEASURED
+    assert Path(run.artifact_uris["notes"]).read_text() == "preview bytes"
+    assert "caption = synthetic" in report.summary()
+    assert f"artifact/notes = {run.artifact_uris['notes']}" in report.summary()
+
+
 def test_quarantine_skips_enrichments(source_episode: Path, tmp_path: Path) -> None:
     app = hflow.App("enrich-gate", data_root=tmp_path / "data")
     enrichment_ran = False

@@ -348,13 +348,21 @@ class ProcessReport:
                 )
                 if enrichment_run.error is not None:
                     lines.append(f"{headline} {enrichment_run.error}")
-                    continue
-                lines.append(headline)
+                else:
+                    lines.append(headline)
                 if enrichment_run.result is not None:
                     for key, value in enrichment_run.result.labels.items():
                         formatted = f"{value:.6g}" if isinstance(value, float) else str(value)
                         lines.append(f"      {key} = {formatted}")
                     for artifact_name, artifact_path in enrichment_run.result.artifacts.items():
+                        # A partial publication retains its labels and the URIs that
+                        # actually landed. Keep the existing local-path fallback
+                        # for successful results only.
+                        if (
+                            isinstance(enrichment_run.outcome, PublishFailed)
+                            and artifact_name not in enrichment_run.artifact_uris
+                        ):
+                            continue
                         artifact_location = enrichment_run.artifact_uris.get(
                             artifact_name, str(artifact_path)
                         )

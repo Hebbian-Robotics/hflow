@@ -1126,6 +1126,13 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     assert error.index("never-written.png") < error.index("also-missing.png")
     assert Path(enrichment_run.artifact_uris["written"]).read_text() == "real output"
     assert "ghost" not in enrichment_run.artifact_uris
+    summary = report.summary()
+    assert "! declares_a_ghost [error]" in summary
+    assert "ghost_step_label = kept" in summary
+    assert f"artifact/written = {enrichment_run.artifact_uris['written']}" in summary
+    assert "artifact/ghost =" not in summary
+    assert "artifact/second_ghost =" not in summary
+    assert "sibling_step_label = kept" in summary
     assert sibling_run.status is hflow.CheckStatus.MEASURED
     assert report.catalog_entry is not None
     assert report.catalog_entry.written

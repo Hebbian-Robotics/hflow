@@ -104,7 +104,10 @@ kept. A completely ephemeral job can simply retry from its original inputs.
 per-check measurements and observations, statuses, enrichments, and quarantine
 tags. `report.check("registered_name")` selects one check's report. Results
 remain usable in memory after workspace cleanup; paths to deleted artifacts
-do not.
+do not. When an enrichment produced labels but some artifact publishes
+failed, `report.summary()` retains the error status and diagnostics, the labels,
+and the URIs of successfully published artifacts. It does not present failed
+artifact paths as successful outputs.
 
 These Python reports are not a transport schema: they also reference registered
 Python functions and local paths. Select the scalar/structured values your
