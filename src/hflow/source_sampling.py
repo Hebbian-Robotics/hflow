@@ -730,7 +730,7 @@ def _first_keyframe_in_each_bin(
     deadline: float,
     time_base: Fraction,
     aligned_origin: Fraction,
-) -> tuple[Fraction, ...]:
+) -> tuple[_Keyframe, ...]:
     """Select the first keyframe of each of ``maximum_frames`` equal bins, skipping empty bins.
 
     Each bin is probed from shortly before its start, so ffprobe reads packets
@@ -740,15 +740,15 @@ def _first_keyframe_in_each_bin(
     start = Fraction(window.start_millis, 1000)
     end = Fraction(window.end_millis, 1000)
     bin_seconds = Fraction(window.duration_millis, 1000 * settings.maximum_frames)
-    selected: list[Fraction] = []
+    selected: list[_Keyframe] = []
     bin_index = 0
     while bin_index < settings.maximum_frames:
         bin_start = start + bin_index * bin_seconds
         probe_seconds = _KEYFRAME_PROBE_SECONDS
         while True:
-            keyframe_times = [
-                timestamp
-                for timestamp in _keyframe_times_in_interval(
+            keyframes = [
+                keyframe
+                for keyframe in _keyframes_in_interval(
                     source_input,
                     # An absolute end: an offset end would count from the keyframe the
                     # seek lands on, before the bin start, and stop short of the probe.
@@ -759,17 +759,18 @@ def _first_keyframe_in_each_bin(
                     time_base=time_base,
                     aligned_origin=aligned_origin,
                     maximum_probe_bytes=settings.maximum_probe_bytes,
+                    include_decode_times=True,
                 )
-                if bin_start <= timestamp < end
+                if bin_start <= keyframe.presentation_time < end
             ]
-            if keyframe_times or bin_start + probe_seconds >= end:
+            if keyframes or bin_start + probe_seconds >= end:
                 break
             probe_seconds *= 2
-        if not keyframe_times:
+        if not keyframes:
             break
-        first_keyframe_time = min(keyframe_times)
-        selected.append(first_keyframe_time)
-        bin_index = math.floor((first_keyframe_time - start) / bin_seconds) + 1
+        first_keyframe = min(keyframes, key=lambda keyframe: keyframe.presentation_time)
+        selected.append(first_keyframe)
+        bin_index = math.floor((first_keyframe.presentation_time - start) / bin_seconds) + 1
     return tuple(selected)
 
 
@@ -793,7 +794,7 @@ def _extract_keyframes_by_seeking(
     aligned_origin = _aligned_playback_origin(
         source_input, probe_executable, deadline=deadline, time_base=time_base
     )
-    selected_times = _first_keyframe_in_each_bin(
+    selected_keyframes = _first_keyframe_in_each_bin(
         source_input,
         window,
         settings,
@@ -804,34 +805,53 @@ def _extract_keyframes_by_seeking(
     )
     end = Fraction(window.end_millis, 1000)
     timestamps: list[Fraction] = []
-    for frame_number, keyframe_time in enumerate(selected_times, start=1):
+    for frame_number, keyframe in enumerate(selected_keyframes, start=1):
+        keyframe_time = keyframe.presentation_time
         # Seek to the keyframe, floored to FFmpeg's microsecond precision.
-        seek = Fraction(math.floor(keyframe_time * 1_000_000), 1_000_000)
-        extracted = _run_extraction(
-            _extraction_arguments(
-                source_input,
-                output_directory,
-                settings,
-                executable=executable,
-                video_filter=",".join(
-                    (
-                        f"select=eq(pts\\,{int(keyframe_time / time_base)})",
-                        *_resize_filters(settings),
-                        "showinfo",
-                    )
+        read_starts: list[Fraction | None] = [
+            Fraction(math.floor(keyframe_time * 1_000_000), 1_000_000)
+        ]
+        # Without an index (MPEG-TS) FFmpeg seeks by decode time. A keyframe
+        # decoded long enough before it is presented, as with an open GOP or a
+        # low frame rate, is then behind the seek and the read returns nothing.
+        # Read again from where it is decoded: the first packet when that is
+        # before the playback origin.
+        if keyframe.decode_time is not None and keyframe.decode_time < keyframe_time:
+            read_starts.append(
+                None
+                if keyframe.decode_time < 0
+                else Fraction(math.floor(keyframe.decode_time * 1_000_000), 1_000_000)
+            )
+        for read_start in read_starts:
+            extracted = _run_extraction(
+                _extraction_arguments(
+                    source_input,
+                    output_directory,
+                    settings,
+                    executable=executable,
+                    video_filter=",".join(
+                        (
+                            f"select=eq(pts\\,{int(keyframe_time / time_base)})",
+                            *_resize_filters(settings),
+                            "showinfo",
+                        )
+                    ),
+                    seek_seconds=None if read_start is None else f"{float(read_start):.6f}",
+                    duration_seconds=(
+                        f"{math.ceil((end - (read_start or 0)) * 1_000_000) / 1_000_000:.6f}"
+                    ),
+                    maximum_frames=1,
+                    skip_non_keyframes=False,
+                    first_frame_number=frame_number,
                 ),
-                seek_seconds=f"{float(seek):.6f}",
-                duration_seconds=f"{math.ceil((end - seek) * 1_000_000) / 1_000_000:.6f}",
-                maximum_frames=1,
-                skip_non_keyframes=False,
-                first_frame_number=frame_number,
-            ),
-            settings,
-            deadline=deadline,
-            time_base=time_base,
-            source_input=source_input,
-        )
-        if extracted != (keyframe_time,):
+                settings,
+                deadline=deadline,
+                time_base=time_base,
+                source_input=source_input,
+            )
+            if extracted == (keyframe_time,):
+                break
+        else:
             raise SourceSamplingError("extraction did not reproduce the selected keyframes")
         timestamps.append(keyframe_time)
     return _validated_frames(output_directory, tuple(timestamps), window, settings)
