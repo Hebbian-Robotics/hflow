@@ -968,6 +968,69 @@ def test_media_digest_separates_different_footage(tmp_path: Path) -> None:
     assert digests[0] != digests[1]
 
 
+def _only_camera_digest(source: Path) -> object:
+    with hflow.Episode(source) as episode:
+        (camera_topic,) = episode.cameras
+        return asyncio.run(media_digest(episode)).measurements[f"{camera_topic}/media_digest"]
+
+
+@pytest.mark.parametrize("canonical", [False, True], ids=["ros2-jpeg", "canonical-h264"])
+def test_media_digest_matches_the_same_footage_recorded_at_another_time(
+    canonical: bool, tmp_path: Path
+) -> None:
+    """The camera messages carry their own timestamps next to the frame bytes."""
+    spec = SyntheticEpisodeSpec(
+        duration_s=1.0,
+        cameras=("wrist_cam",),
+        black_segment=None,
+        timestamp_offset_segment=None,
+        joint_jump_at_s=None,
+    )
+    one_hour_later = replace(spec, start_time_ns=spec.start_time_ns + 3_600 * 10**9)
+    digests = []
+    for name, episode_spec in (("first", spec), ("later", one_hour_later)):
+        directory = tmp_path / name
+        directory.mkdir()
+        digests.append(
+            _only_camera_digest(
+                synthesize_canonical_episode(directory, episode_spec)
+                if canonical
+                else synthesize_episode(directory / "source.mcap", episode_spec)
+            )
+        )
+    assert digests[0] == digests[1]
+
+
+def test_media_digest_follows_frame_bytes_and_order_only(tmp_path: Path) -> None:
+    def digest(name: str, *frames: bytes, start_ns: int = 10**9, frame_id: str = "cam") -> object:
+        source = tmp_path / f"{name}.mcap"
+        write_compressed_video_mcap(
+            source,
+            [("/cam", start_ns + index, frame) for index, frame in enumerate(frames)],
+            frame_id_by_topic={"/cam": frame_id},
+        )
+        return _only_camera_digest(source)
+
+    original = digest("original", b"first", b"second")
+    assert digest("restamped", b"first", b"second", start_ns=5 * 10**9) == original
+    assert digest("renamed", b"first", b"second", frame_id="other") == original
+    assert digest("changed", b"first", b"Second") != original
+    assert digest("reordered", b"second", b"first") != original
+    assert digest("resplit", b"firsts", b"econd") != original
+
+
+def test_media_digest_still_identifies_damaged_camera_messages(tmp_path: Path) -> None:
+    source = tmp_path / "damaged.mcap"
+    write_compressed_video_mcap(source, [("/cam", 10**9, b"first"), ("/cam", 2 * 10**9, b"second")])
+    digests = []
+    with hflow.Episode(source) as episode:
+        raw = episode.channel("/cam").raw
+        for damaged in (b"\xff", b"\xff\xff"):
+            raw[0] = damaged
+            digests.append(asyncio.run(media_digest(episode)).measurements["/cam/media_digest"])
+    assert digests[0] != digests[1]
+
+
 def test_keyframe_interval_reports_the_encoders_gop(tmp_path: Path) -> None:
     """The canonical encoder writes a keyframe every gop_seconds, so the
     measured cadence is the writer's own contract read back off the stream.
@@ -1117,11 +1180,13 @@ def test_media_digest_keeps_camera_topics_that_share_a_path_prefix_apart(
         ],
     )
 
+    frames = {parent: [keyframe, non_keyframe], child: [keyframe, non_keyframe, non_keyframe]}
+
     def expected_digest(topic: str) -> str:
         digest = hashlib.sha256()
-        for payload in payloads[topic]:
-            digest.update(len(payload).to_bytes(8, "big"))
-            digest.update(payload)
+        for frame in frames[topic]:
+            digest.update(len(frame).to_bytes(8, "big"))
+            digest.update(frame)
         return digest.hexdigest()
 
     with hflow.Episode(source) as episode:

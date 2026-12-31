@@ -153,8 +153,8 @@ Checks on the same `Episode` share cached channels. `content_digest`,
 They stream unloaded channels in batches without filling the channel cache.
 Native JointState reads use a temporary snapshot and preserve lazy numeric
 decoding. The content digest includes timestamps. The media digest hashes
-the encoded payloads and their lengths, so editing only the log times
-leaves the media digest unchanged.
+the encoded frames and their lengths, so editing only the log times or
+the timestamps inside the camera messages leaves the media digest unchanged.
 
 `content_digest` processes up to 32 channels at a time in topic and
 channel-ID order. It reads unloaded telemetry together to avoid repeatedly
