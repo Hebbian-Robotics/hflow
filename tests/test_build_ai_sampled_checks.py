@@ -11,11 +11,13 @@ from build_ai_test_stubs import (
     StubHostedResponse,
     record_retry_sleeps,
 )
+from mcap_test_helpers import write_blackout_after_camera_gap_mcap
 
 import hflow
 from hflow.build_ai_vlm_checks import (
     FrameSampling,
     HFlowHostedExecution,
+    _black_frame_spans_ns,
     register_active_manipulation,
     register_hand_visibility,
 )
@@ -294,6 +296,45 @@ def test_black_frames_are_skipped_and_never_read_as_absence(
     assert measurements["build_ai/hand_count/hands_absent_frame_count"] == 2
     # Percentages are over the frames the model actually saw.
     assert measurements["build_ai/hand_count/hands_absent_frame_pct"] == pytest.approx(200 / 3)
+
+
+def test_black_frames_are_the_ones_skipped_after_a_camera_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _scripted_hosted_answers(monkeypatch, [2] * 10)
+    application = hflow.App("sampled-gap", data_root=tmp_path / "data", default_checks=())
+    register_hand_visibility(
+        application,
+        execution=HFlowHostedExecution(base_url=HOSTED_BASE_URL),
+        sampling=FrameSampling(fps=1.0),
+    )
+    recording = tmp_path / "gap.mcap"
+    black_start_ns, black_end_ns = write_blackout_after_camera_gap_mcap(recording, CAMERA_TOPIC)
+
+    report = asyncio.run(application.test(recording, verbose=False))
+
+    run = report.check("build_ai_hand_visibility")
+    assert run.status is hflow.CheckStatus.MEASURED, run.error
+    assert run.result is not None
+    stamps = [observation.timestamp_ns for observation in run.result.observations]
+    skipped = [
+        observation.timestamp_ns
+        for observation in run.result.observations
+        if observation.values.get("skipped") == "black_frame"
+    ]
+    assert skipped
+    assert skipped == [stamp for stamp in stamps if black_start_ns <= stamp < black_end_ns]
+
+
+def test_black_frame_spans_stay_on_the_recorded_clock_after_a_timestamp_edit(
+    tmp_path: Path,
+) -> None:
+    recording = tmp_path / "gap.mcap"
+    black_start_ns, black_end_ns = write_blackout_after_camera_gap_mcap(recording, CAMERA_TOPIC)
+    with hflow.Episode(recording) as episode:
+        # Episode.frames() labels pictures with recorded times, so the spans must too.
+        episode.channel(CAMERA_TOPIC).timestamps[1:] += 5_000_000_000
+        assert _black_frame_spans_ns(episode, CAMERA_TOPIC) == ((black_start_ns, black_end_ns),)
 
 
 def test_sampling_is_part_of_the_check_version(tmp_path: Path) -> None:

@@ -17,7 +17,10 @@ from mcap.data_stream import RecordBuilder
 from mcap.records import Statistics
 from mcap.writer import CompressionType, IndexType
 from mcap.writer import Writer as StockWriter
-from mcap_test_helpers import write_compressed_video_mcap
+from mcap_test_helpers import (
+    write_blackout_after_camera_gap_mcap,
+    write_compressed_video_mcap,
+)
 
 import hflow
 import hflow.checks as checks_module
@@ -870,6 +873,21 @@ def test_camera_frame_stats_sees_the_injected_black_segment(tmp_path: Path) -> N
     instrument = result.measurements["camera_instrument"]
     assert isinstance(instrument, str)
     assert "ffmpeg version" in instrument
+
+
+def test_camera_frame_stats_intervals_stay_on_the_log_clock_after_a_camera_gap(
+    tmp_path: Path,
+) -> None:
+    topic = "/wrist_cam"
+    recording = tmp_path / "gap.mcap"
+    black_start_ns, black_end_ns = write_blackout_after_camera_gap_mcap(recording, topic)
+    with hflow.Episode(recording) as episode:
+        result = asyncio.run(camera_frame_stats(episode))
+    # The blackout is also long enough to count as a freeze.
+    assert result.intervals == [
+        hflow.Interval(start_ns=black_start_ns, end_ns=black_end_ns, label=f"{kind}:{topic}")
+        for kind in ("black", "freeze")
+    ]
 
 
 def test_camera_frame_stats_handles_duplicate_and_stationary_timestamps_without_zero_division(
