@@ -463,6 +463,37 @@ def test_doctor_still_reports_a_genuinely_irregular_passthrough_cadence(tmp_path
     )
 
 
+def test_doctor_checks_no_cadence_on_a_copied_channel_with_one_keyframe(tmp_path: Path) -> None:
+    """A recorder's keyframe interval can outlast the episode it was cut into.
+
+    One keyframe states no interval, so the transform stamps none. The forty
+    frames here span four of the encoder's one-second groups, but that target
+    belongs to an encoder that never ran on this copy.
+    """
+    source = tmp_path / "one-keyframe.mcap"
+    write_compressed_video_mcap(
+        source,
+        [
+            (
+                "/cam",
+                index * 100_000_000,
+                KEYFRAME_ACCESS_UNIT if index == 0 else NON_KEYFRAME_ACCESS_UNIT,
+            )
+            for index in range(40)
+        ],
+    )
+    output = tmp_path / "out.mcap"
+
+    write_canonical_episode(source, output)
+
+    provenance = _provenance_of(output)
+    assert provenance["ffmpeg_version"] == FFMPEG_VERSION_NOT_USED
+    assert provenance["gop_seconds"] == "1"
+    assert "keyframe-interval//cam" not in provenance
+    report = diagnose(output)
+    assert report.conforming, report.summary()
+
+
 def test_transform_still_rejects_undelimited_video_starting_mid_gop(tmp_path: Path) -> None:
     source = tmp_path / "undelimited-mid-gop.mcap"
     write_compressed_video_mcap(source, [("/cam", 1, NON_KEYFRAME_WITHOUT_AUD)])
