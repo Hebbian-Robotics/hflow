@@ -297,7 +297,8 @@ async def timestamp_regularity(
     """Intra-stream timestamp regularity plus cross-stream sync offsets.
 
     Per topic: message deltas against the expected period (``1/expected_hz``
-    when declared, else the stream's median delta -- LeRobot validates the
+    when declared, else the median of the stream's advancing deltas, so
+    messages that share a log time do not shorten it -- LeRobot validates the
     same way post-hoc with a far tighter default tolerance; raw multi-sensor
     capture needs the looser default here). Deltas beyond ``gap_factor``
     periods become labeled gap intervals. Cross-stream: start/end offsets of
@@ -340,7 +341,15 @@ def _measure_timestamp_regularity(
             continue
         deltas_s = np.diff(stamps_ns) / 1e9
         declared_hz = (expected_hz or {}).get(topic)
-        expected_period_s = 1.0 / declared_hz if declared_hz else float(np.median(deltas_s))
+        if declared_hz:
+            expected_period_s = 1.0 / declared_hz
+        else:
+            # Samples delivered in bursts share a log time. Counting those zero
+            # steps can make the period 0, and then every real step is a gap.
+            advancing_deltas_s = deltas_s[deltas_s > 0]
+            expected_period_s = (
+                float(np.median(advancing_deltas_s)) if advancing_deltas_s.size > 0 else 0.0
+            )
         per_topic[topic] = _TimestampRegularityPerTopic(
             stamps_ns=stamps_ns,
             deltas_s=deltas_s,
@@ -1921,7 +1930,7 @@ class _AutomaticCheckDefinition:
 
 _DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
     _AutomaticCheckDefinition(episode_duration, "1", _episode_duration_keys),
-    _AutomaticCheckDefinition(timestamp_regularity, "1", _timestamp_regularity_keys),
+    _AutomaticCheckDefinition(timestamp_regularity, "2", _timestamp_regularity_keys),
     # 3: black-frame runs join the freeze spans as black:<topic> intervals.
     _AutomaticCheckDefinition(camera_frame_stats, "4", _camera_frame_stats_keys),
     _AutomaticCheckDefinition(keyframe_interval, "2", _keyframe_interval_keys),
