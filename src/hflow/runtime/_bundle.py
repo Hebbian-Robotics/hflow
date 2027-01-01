@@ -1,64 +1,4 @@
-"""Render the Docker Compose runtime bundle.
-
-``render_bundle`` writes a self-contained directory a user can inspect, edit,
-and run with plain ``docker compose`` -- the SDK provisions the runtime, it
-never becomes the runtime (Airflow is not a pip dependency; see
-docs/ARCHITECTURE.md "Deployment modes").
-
-Bundle contents:
-
-- ``docker-compose.yaml`` -- the official Airflow 3.3.1 reference compose
-  reduced to LocalExecutor: postgres, airflow-init, airflow-apiserver,
-  airflow-scheduler, airflow-dag-processor, airflow-triggerer. No redis, no
-  celery worker. API bound to ``127.0.0.1:{api_port}`` only. Trap config
-  pre-set: dags_are_paused_at_creation=false, load_examples=false,
-  object-storage XCom backend (file:// under the data root), DAG bundle list
-  pointing at the bundle's ``dags/`` dir.
-- ``.env`` -- generated secrets (JWT secret, admin password unless supplied),
-  image tags, UID. Regenerating a bundle NEVER overwrites an existing .env
-  (create-if-absent: secrets survive re-renders).
-- ``dags/`` -- the FIVE generated DAG files (the ingest stage graph): the master
-  ``ingest.py`` plus the four sub-DAGs ``ingest_sync.py`` / ``ingest_meta.py``
-  / ``ingest_labels.py`` / ``ingest_media.py`` (see below).
-- ``user/`` -- a copy of the pipeline file's DIRECTORY (minus environments,
-  caches, version-control metadata, and the workspace, which is mounted rather
-  than shipped), mounted into the containers, so a pipeline that imports a
-  module beside it works.
-- ``user-venv`` named volume + an init service that builds the user's venv
-  with ``uv`` inside the Airflow image, which ships it on PATH (the
-  external-python pattern: user dependencies never meet Airflow's pins). A
-  ``uv.lock`` beside the pipeline installs the versions it locked; otherwise a
-  ``pyproject.toml``, and a ``requirements.txt`` applies on top either way.
-  The venv is rebuilt only when the project/requirements/hflow-source content
-  hash changes (a marker file inside the volume is the checkpoint).
-
-The master DAG (the stage graph's master half) runs entirely in Airflow's own
-environment: a plain ``@task`` resolves the run profile against a dict
-literal baked from :data:`hflow.steps.RUN_PROFILES` at render time; each
-stage's ``TriggerDagRunOperator`` sits behind an ``enabled_<stage>`` gate
-task that raises ``AirflowSkipException`` when the profile disables it
-(deliberately NOT ``@task.branch`` -- see the master template's docstring),
-chained sequentially ``sync >> meta >> labels >> media``.
-
-Each sub-DAG (all task callables run via ``@task.external_python`` against
-the user venv; every import lives inside the function bodies -- the operator
-extracts them to temp files):
-
-1. ``plan``: ``hflow.batching.plan_batches`` over the conf's ``uris``
-   (sizes measured under the mounted data root), returning JSON-serializable
-   batches with stagger delays; conf mode ``"online"`` instead returns the
-   uris as one immediate batch (latency-first, no stagger).
-2. ``process_batch`` (dynamically mapped over batches): sleeps its stagger
-   delay, imports the user's pipeline module by file path, calls
-   ``app.process(uri, stages={<this sub-DAG's stage>})`` per episode, returns
-   counts ``{"processed": n, "quarantined": k, "errors": e}``.
-3. The gate: sums the counts and fails the run loudly over the budget of
-   ``max(8, ceil(1% of total))``. Checks decide quarantine, so
-   the quarantine half of the budget lives ONLY in the meta sub-DAG's
-   ``quarantine_budget_gate``; every other stage keeps the
-   ``error_budget_gate`` half. Quarantine never deletes; the gate only makes
-   mass failure visible.
-"""
+"""Render the local Airflow runtime. Compose and deploy share DAG generation."""
 
 import hashlib
 import json
@@ -71,6 +11,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from string import Template
 
 from hflow import __version__
 from hflow.app import DEFAULT_APP_VARIABLE
@@ -106,31 +47,13 @@ DEFAULT_API_PORT = 8080
 MIN_PORT = 1
 MAX_PORT = 65535
 
-# Where a LOCAL host data root is mounted inside every runtime container; the
-# user's App must be constructed with exactly this data_root or its outputs
-# would land in the container filesystem. Bucket data roots have
-# no mount: the App is constructed with the bucket URL itself, and episodes
-# spool through the mirror under the containers' XDG_CACHE_HOME (the
-# user-venv volume, so downloads persist across restarts).
 CONTAINER_DATA_ROOT = "/opt/airflow/data"
 
-# Bucket mode's XCom file store: the bundle-local ./xcom directory mounted
-# here (the object-storage XCom backend still wants a file:// path, and with
-# no data mount it needs its own).
 CONTAINER_XCOM_DIR = "/opt/airflow/xcom-data"
 
-# Where a host Google credentials file is mounted in bucket mode.
 CONTAINER_GOOGLE_CREDENTIALS = "/opt/airflow/google-credentials.json"
 
-# Provider credential environment variables passed through into the runtime
-# containers for bucket data roots, keyed by credential family. Only
-# variables set non-empty at render time are wired: an unconditional
-# `${VAR:-}` line would inject empty strings that object_store treats as
-# present credentials, breaking the metadata-server/instance-role fallback.
-# Values are never written into the bundle -- compose resolves `${VAR}` from
-# the shell that runs it. (GOOGLE_APPLICATION_CREDENTIALS and
-# GOOGLE_SERVICE_ACCOUNT are host PATHS, so they are handled by mounting the
-# file instead of passing the variable through.)
+# Pass names only. Empty credentials prevent instance-role fallback.
 _BUCKET_CREDENTIAL_ENV_VARS: dict[str, tuple[str, ...]] = {
     "s3": (
         "AWS_ACCESS_KEY_ID",
@@ -150,14 +73,8 @@ _BUCKET_CREDENTIAL_ENV_VARS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# The user venv the Compose bundle's user-venv-init service builds; every DAG
-# task's @task.external_python points here. `hflow deploy` renders the same
-# DAG against a configurable interpreter path instead (platforms differ).
 CONTAINER_VENV_PYTHON = "/opt/venvs/user/bin/python"
 
-# The machine-readable description both bundle renderers emit next to their
-# generated files: the artifact a provisioning service (or `load_bundle`)
-# reads instead of regexing generated code or parsing DEPLOY.md prose.
 BUNDLE_MANIFEST_FILE_NAME = "hflow-bundle.json"
 BUNDLE_MANIFEST_VERSION = 2
 
@@ -214,8 +131,7 @@ class RuntimeConfig:
         mount -- tasks talk to the store natively via the ``[bucket]``
         extra). Episode URIs in ingest conf are resolved against it either
         way.
-    :param requirements_file: The user's requirements for the task venv;
-        ``None`` means only hflow and its dependencies.
+    :param requirements_file: Optional replacement for the project's requirements.txt.
     :param hflow_source: Optional path to an hflow source checkout to install
         into the user venv. When omitted, the runtime installs the exact
         version of the currently running hflow distribution from PyPI.
@@ -258,24 +174,6 @@ class RuntimeConfig:
     passthrough_environment_variables: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        # A range invariant of the field, checked where the field is set, so a
-        # library caller building a RuntimeConfig directly gets the same answer
-        # as the command line. Compose reports an out-of-range port only once
-        # containers are starting, well past the point it is useful.
-        #
-        # Type first, because the range test cannot do it. bool subclasses int,
-        # so True is 1 to a comparison and would pass the range on its way to
-        # rendering API_PORT=True. The value is only ever str()-ed from here on,
-        # so nothing downstream would object.
-        #
-        # `isinstance` and not `type(...) is int`, so an IntEnum member is
-        # accepted: it is an int by every test Python has, and CONTRIBUTING
-        # asks for typed variants over bare literals. A numpy integer is not
-        # an int and is refused. That is a narrower line than the one
-        # measurement values get in catalog.py, where non-JSON scalars are
-        # user data accommodated with a repr fingerprint rather than a crash.
-        # A config field is not user data: it is set once, rendered into a
-        # .env that is never rewritten, and interpolated into api_base_url.
         if not isinstance(self.api_port, int) or isinstance(self.api_port, bool):
             raise ValueError(
                 f"api_port must be an int, not {type(self.api_port).__name__}: {self.api_port!r}"
@@ -326,9 +224,6 @@ def _compose_single_quoted_scalar(value: str) -> str:
     single-quoted scalar) and Docker Compose's own ``${VAR}`` interpolation,
     which runs even inside YAML quotes (``$`` doubles to ``$$``).
 
-    The one owner of that rule. Every ``%{...}`` slot the template wraps in
-    single quotes goes through here, because a value that escapes the scalar
-    becomes a sibling key in the generated infrastructure file.
     """
     return value.replace("$", "$$").replace("'", "''")
 
@@ -455,10 +350,6 @@ def _render_compose(
                 data_root.url
             )
     if xcom_objectstorage_url is not None:
-        # A multi-machine executor needs an XCom store every host reaches;
-        # the file:// defaults above are single-host by construction. The
-        # template slot is a single-quoted YAML scalar (see COMPOSE_TEMPLATE),
-        # so the value goes through the same escaping every other slot uses.
         xcom_objectstorage_path = _compose_single_quoted_scalar(xcom_objectstorage_url)
     environment_passthrough = bucket_credentials_env + _environment_passthrough_lines(
         passthrough_environment_variables
@@ -563,8 +454,6 @@ STAGE_TITLES: dict[Stage, str] = {
     Stage.MEDIA: "Media",
 }
 
-# One-line stage purposes, shown in the Airflow UI (DAG-list description and
-# each sub-DAG's doc_md). One owner for the demo-facing vocabulary.
 STAGE_DESCRIPTIONS: dict[Stage, str] = {
     Stage.SYNC: "Canonical transform -- the critical path.",
     Stage.META: "Quality checks + catalog registration, with the run's quarantine budget.",
@@ -676,6 +565,27 @@ def render_master_dag_source(*, dag_id: str) -> str:
     )
 
 
+class StageBudgetGate(StrEnum):
+    ERROR = "error_budget_gate"
+    QUARANTINE = "quarantine_budget_gate"
+
+    @classmethod
+    def for_stage(cls, stage: Stage) -> "StageBudgetGate":
+        match stage:
+            case Stage.META:
+                return cls.QUARANTINE
+            case Stage.SYNC | Stage.LABELS | Stage.MEDIA:
+                return cls.ERROR
+
+    @property
+    def template(self) -> Template:
+        match self:
+            case StageBudgetGate.ERROR:
+                return SUB_DAG_ERROR_GATE_TEMPLATE
+            case StageBudgetGate.QUARANTINE:
+                return SUB_DAG_QUARANTINE_GATE_TEMPLATE
+
+
 def render_sub_dag_source(
     *,
     master_dag_id: str,
@@ -697,21 +607,9 @@ def render_sub_dag_source(
     sub_dag_id = sub_dag_id_for_stage(master_dag_id, stage)
     _validate_dag_identifiers(master_dag_id, app_variable)
     _validate_dag_identifiers(sub_dag_id)
-    match stage:
-        case Stage.META:
-            template, gate_name = SUB_DAG_QUARANTINE_GATE_TEMPLATE, "quarantine_budget_gate"
-        case Stage.SYNC | Stage.LABELS | Stage.MEDIA:
-            template, gate_name = SUB_DAG_ERROR_GATE_TEMPLATE, "error_budget_gate"
+    gate = StageBudgetGate.for_stage(stage)
     pipeline_stem = _pipeline_stem(master_dag_id)
-    # $data_root, $venv_python, and $pipeline_filename are substituted as
-    # repr() literals, never as bare text inside a pre-quoted template
-    # slot: a raw platform path (Windows venv interpreters use backslashes)
-    # or a data root containing a quote character would otherwise either
-    # break the generated file's Python syntax or -- worse -- close the
-    # surrounding string literal early and splice arbitrary text into the
-    # generated DAG's source (#44). repr() on a str always yields a
-    # self-escaping literal, so this holds for any input, not just the
-    # platform-path case that surfaced it.
+    # Platform paths must round-trip as Python literals, including quotes and backslashes.
     data_root_literal = repr(data_root)
     venv_python_literal = repr(venv_python)
     pipeline_filename_literal = repr(pipeline_filename)
@@ -720,15 +618,7 @@ def render_sub_dag_source(
     # quote would close the docstring early and splice the remainder in as
     # source; neutralize that one sequence for the prose slot.
     venv_python_documentation_text = venv_python_literal.replace('"""', '\\"\\"\\"')
-    # Substituted separately because Template.substitute never re-expands
-    # variables inside substituted VALUES -- a filter's own $data_root must be
-    # resolved before injection.
-    #
-    # The outstanding filter runs on every stage but sync, bucket roots
-    # included: it queries the catalog and never opens an episode, so the
-    # media filter's reason for skipping buckets does not transfer. It comes
-    # first, so the media probe only opens files that are going to be
-    # processed.
+    # Filter on catalog rows before opening local files for camera discovery.
     plan_filters = []
     if stage is not Stage.SYNC:
         plan_filters.append(
@@ -745,7 +635,7 @@ def render_sub_dag_source(
     if stage is Stage.MEDIA and not is_bucket_url(data_root):
         plan_filters.append(MEDIA_PLAN_FILTER_TEMPLATE.substitute(data_root=data_root_literal))
     stage_plan_filter = "".join(plan_filters)
-    return template.substitute(
+    return gate.template.substitute(
         dag_id=sub_dag_id,
         master_dag_id=master_dag_id,
         stage_title=STAGE_TITLES[stage],
@@ -753,7 +643,7 @@ def render_sub_dag_source(
         stage_description=STAGE_DESCRIPTIONS[stage],
         pipeline_tag=pipeline_stem,
         sub_display_name=f"{pipeline_stem} · {stage.value}",
-        gate_name=gate_name,
+        gate_name=gate.value,
         pipeline_filename=pipeline_filename_literal,
         app_variable=app_variable,
         data_root=data_root_literal,
@@ -873,17 +763,7 @@ def _dag_id_from_bundle_manifest(bundle_directory: Path) -> str | None:
     return dag_id if isinstance(dag_id, str) and dag_id else None
 
 
-# Never copied into a bundle: environments and caches are the host's and would
-# be wrong (or enormous) inside a container, version-control metadata is not
-# input, and a conventionally-named `data/` is a workspace, which is mounted
-# rather than shipped. Matched on the directory name at any depth.
-#
-# `data` alone was never enough, and that is what `data_root=` below is for.
-# A name excludes exactly one SPELLING of a configurable thing, so a project
-# whose hflow.toml said `data_root = "./workspace"` copied its whole corpus
-# into the bundle on every render. The name stays because it costs nothing and
-# still covers the case where the caller has no local path to resolve --
-# `hflow deploy`, whose data root is a URI naming someone else's filesystem.
+# The conventional data directory also covers deployments with a remote data root.
 EXCLUDED_PROJECT_DIRECTORY_NAMES = frozenset(
     {
         ".venv",
@@ -907,32 +787,17 @@ def copy_user_project(
     user_dir: Path,
     *,
     bundle_directory: Path,
-    data_root: Path | str | None = None,
-) -> None:
-    """Copy the pipeline and the modules beside it into the bundle's ``user/``.
+    data_root: Path | str,
+    requirements_file: Path | None,
+) -> bool:
+    """Copy the project and report whether it includes task requirements.
 
-    A pipeline is an ordinary Python project, so shipping only the file it
-    lives in made ``import rig_constants`` a ModuleNotFoundError inside every
-    task. The unit copied is the pipeline FILE'S DIRECTORY, not a project root
-    discovered from ``hflow.toml``: the bundle itself renders to
-    ``<data-root>/runtime``, which for the default ``./data`` sits inside the
-    project, so copying a discovered root would copy the bundle into itself
-    and grow on every render.
-
-    Two directories are excluded by resolved PATH rather than by name, because
-    both are configurable and neither is reliably called anything: the bundle
-    directory, for the reason above, and ``data_root`` -- the workspace is
-    MOUNTED into the containers, never shipped, so copying it duplicates the
-    whole corpus onto the same disk on every render. Pass it whenever the
-    caller knows it; a bucket root, or one outside the pipeline's directory,
-    matches nothing here and costs nothing to pass.
-
-    Environments, caches, version-control metadata and a conventional ``data/``
-    are excluded by name (:data:`EXCLUDED_PROJECT_DIRECTORY_NAMES`).
+    Exclude both the output directory and the workspace by resolved path.
+    Both may be under the project root and can have arbitrary names.
     """
     project_directory = pipeline_file.parent.resolve()
     excluded_paths = {bundle_directory.resolve()}
-    if data_root is not None and not is_bucket_url(str(data_root)):
+    if not is_bucket_url(str(data_root)):
         excluded_paths.add(Path(data_root).expanduser().resolve())
 
     def ignored_names(directory: str, names: list[str]) -> set[str]:
@@ -952,6 +817,12 @@ def copy_user_project(
             else:
                 copied_path.unlink()
     shutil.copytree(project_directory, user_dir, ignore=ignored_names, dirs_exist_ok=True)
+    bundled_requirements = user_dir / "requirements.txt"
+    if requirements_file is not None:
+        requirements_source = Path(requirements_file)
+        _refuse_unusable_file_path(requirements_source)
+        shutil.copyfile(requirements_source, bundled_requirements)
+    return bundled_requirements.is_file()
 
 
 def default_bundle_directory(data_root: Path | str) -> Path:
@@ -1059,21 +930,16 @@ def render_bundle(config: RuntimeConfig, bundle_dir: Path | str) -> BundlePaths:
             (bundle_directory / "xcom").mkdir(exist_ok=True)
             dag_data_root = parsed_data_root.url
 
-    # user/ contents are derived from config, so they are always refreshed.
-    copy_user_project(
+    requirements_included = copy_user_project(
         pipeline_source,
         user_dir,
         bundle_directory=bundle_directory,
+        requirements_file=config.requirements_file,
         data_root=config.data_root,
     )
     warn_if_pipeline_data_root_differs(
         (user_dir / pipeline_source.name).read_text(), pipeline_source.name, dag_data_root
     )
-    if config.requirements_file is not None:
-        requirements_source = Path(config.requirements_file)
-        _refuse_unusable_file_path(requirements_source)
-        shutil.copyfile(requirements_source, user_dir / "requirements.txt")
-
     hflow_source = (
         Path(config.hflow_source).expanduser().resolve()
         if config.hflow_source is not None
@@ -1090,9 +956,6 @@ def render_bundle(config: RuntimeConfig, bundle_dir: Path | str) -> BundlePaths:
         )
     )
 
-    # Five DAG files (the stage graph): the master keeps the historical ingest.py
-    # filename (load_bundle reads the dag id back from it); each sub-DAG gets
-    # its stage-suffixed sibling.
     master_dag_id = config.resolved_dag_id()
     dag_sources = render_dag_sources(
         master_dag_id=master_dag_id,
@@ -1117,16 +980,13 @@ def render_bundle(config: RuntimeConfig, bundle_dir: Path | str) -> BundlePaths:
         data_root=dag_data_root,
         app_variable=config.app_variable,
         pipeline_filename=pipeline_source.name,
-        requirements_included=config.requirements_file is not None,
+        requirements_included=requirements_included,
         task_queue=config.task_queue,
         venv_python=CONTAINER_VENV_PYTHON,
         passthrough_environment_variables=config.passthrough_environment_variables,
     )
 
-    # Create-if-absent: an existing .env is never rewritten, so its secrets
-    # (and any user edits) survive every re-render. It holds the JWT secret
-    # and admin password, so it is owner-only (0600) -- created atomically,
-    # and healed on re-render for bundles written by older versions.
+    # Repair permissions on legacy bundles without rotating their credentials.
     env_file = bundle_directory / ".env"
     try:
         env_descriptor = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

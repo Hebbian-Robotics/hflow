@@ -4,7 +4,6 @@ import asyncio
 import importlib.metadata
 import json
 import sys
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +30,6 @@ from examples.build_ai_evaluation.evaluate import (
     _prepare_output_directory,
     _run_metadata_document,
     _sample_result,
-    _sanitize_base_url,
     iter_evaluation_frames,
     main,
     summarize_results,
@@ -47,7 +45,6 @@ from examples.build_ai_evaluation.pipeline import (
     app,
 )
 from hflow.build_ai_vlm_checks import (
-    ACTIVE_MANIPULATION_RESPONSE_SCHEMA,
     HAND_COUNT_RESPONSE_SCHEMA,
     EvaluationTask,
     ParsedVisionModelOutcome,
@@ -55,15 +52,16 @@ from hflow.build_ai_vlm_checks import (
     TaskDefinition,
     UnparsedVisionModelOutcome,
     evaluate_image_with_model,
+    load_task_definitions,
     model_output_check_result,
     parse_active_manipulation_response,
     parse_hand_count_response,
+    parse_task_response,
 )
 
 
 class _FixtureUsage:
-    def model_dump(self, *, exclude_none: bool) -> dict[str, int]:
-        assert exclude_none is True
+    def model_dump(self, **_options: object) -> dict[str, int]:
         return {"prompt_tokens": 10, "completion_tokens": 3}
 
 
@@ -88,55 +86,33 @@ class _FixtureOpenAICompatibleClient:
         self.chat = SimpleNamespace(completions=_FixtureCompletions(response_text))
 
 
-_TASK_VALUE_CONTRACTS: dict[
-    EvaluationTask,
-    tuple[dict[str, object], str, Callable[[str], int | str], tuple[object, ...]],
-] = {
-    EvaluationTask.HAND_COUNT: (
-        HAND_COUNT_RESPONSE_SCHEMA,
-        "hand_count",
-        parse_hand_count_response,
-        (-1, 3),
-    ),
-    EvaluationTask.ACTIVE_MANIPULATION: (
-        ACTIVE_MANIPULATION_RESPONSE_SCHEMA,
-        "answer",
-        parse_active_manipulation_response,
-        ("maybe", ""),
-    ),
-}
-
-
 def test_task_schemas_and_parsers_enforce_the_answer_contract() -> None:
-    """Advertise the same answer vocabulary enforced at the model boundary."""
-    executable_tasks = set(EvaluationTask) - {EvaluationTask.BOTH}
-    assert set(_TASK_VALUE_CONTRACTS) == executable_tasks
-
-    for task, (schema, property_name, parser, rejected_values) in _TASK_VALUE_CONTRACTS.items():
-        properties = cast(dict[str, dict[str, object]], schema["properties"])
-        property_schema = properties[property_name]
-        permitted_values = (
-            [0, 1, 2]
-            if task is EvaluationTask.HAND_COUNT
-            else cast(list[object], property_schema["enum"])
+    definitions = load_task_definitions()
+    answer_contracts = {
+        EvaluationTask.HAND_COUNT: ("hand_count", [0, 1, 2], [-1, 3]),
+        EvaluationTask.ACTIVE_MANIPULATION: ("answer", ["yes", "no"], ["maybe", ""]),
+    }
+    assert (
+        definitions.keys() == answer_contracts.keys() == set(EvaluationTask) - {EvaluationTask.BOTH}
+    )
+    for task, (property_name, permitted_values, rejected_values) in answer_contracts.items():
+        properties = cast(
+            dict[str, dict[str, object]], definitions[task].response_schema["properties"]
         )
+        property_schema = properties[property_name]
         if task is EvaluationTask.HAND_COUNT:
-            # Keep an integer schema; an integer enum caused empty answers on
-            # Gemini/OpenRouter. Bounds express the supported count vocabulary.
+            # An integer enum caused empty answers on Gemini/OpenRouter.
             assert property_schema["type"] == "integer"
             assert "enum" not in property_schema
             assert property_schema["minimum"] == 0
             assert property_schema["maximum"] == 2
+        else:
+            assert property_schema["enum"] == permitted_values
         for value in permitted_values:
-            assert parser(json.dumps({property_name: value})) == value, (
-                f"{task.value}: the schema permits {value!r} but the parser does not accept it"
-            )
+            assert parse_task_response(task, json.dumps({property_name: value})) == value
         for value in rejected_values:
-            expected_error = (
-                "hand count" if task is EvaluationTask.HAND_COUNT else "active manipulation"
-            )
-            with pytest.raises(ValueError, match=expected_error):
-                parser(json.dumps({property_name: value}))
+            with pytest.raises(ValueError, match=task.value.replace("-", " ")):
+                parse_task_response(task, json.dumps({property_name: value}))
 
 
 @pytest.mark.parametrize(
@@ -302,9 +278,10 @@ def test_build_ai_pipeline_hosted_execution_without_a_url_asks_the_user_to_conta
         )
 
 
-def test_build_ai_pipeline_requires_an_episode_with_meaningful_footage() -> None:
-    with pytest.raises(SystemExit):
+def test_build_ai_pipeline_requires_an_episode_path() -> None:
+    with pytest.raises(SystemExit) as refusal:
         pipeline_argument_parser().parse_args([])
+    assert refusal.value.code == 2
 
     arguments = pipeline_argument_parser().parse_args(["recording.mcap"])
 
@@ -629,7 +606,7 @@ def test_run_metadata_document_persists_the_existing_schema(tmp_path: Path) -> N
     assert document["schema_version"] == 1
 
 
-def test_summarize_results_persists_the_existing_schema() -> None:
+def test_summarize_results_returns_the_core_summary_schema() -> None:
     run_metadata = BuildAIRunMetadata(
         label="run-label",
         fingerprint="0" * 64,
@@ -690,11 +667,16 @@ def test_summarize_results_persists_the_existing_schema() -> None:
     assert hand_summary["agreement_fraction"] == 1.0
 
 
-def test_base_url_metadata_drops_embedded_credentials_and_query_values() -> None:
-    assert (
-        _sanitize_base_url("https://user:secret@example.com/v1?api_key=secret")
-        == "https://example.com/v1"
+def test_run_metadata_drops_embedded_credentials_and_query_values(tmp_path: Path) -> None:
+    configuration = replace(
+        _evaluation_configuration(tmp_path / "run"),
+        base_url="https://user:secret@example.com/v1?api_key=secret",
     )
+    _prepare_output_directory(configuration)
+
+    metadata = (configuration.output_directory / "run.json").read_text()
+    assert json.loads(metadata)["base_url"] == "https://example.com/v1"
+    assert "secret" not in metadata
 
 
 @pytest.mark.parametrize(
@@ -738,9 +720,9 @@ def test_evaluation_reader_supports_both_published_parquet_schemas(
 
 
 def test_compare_missing_file_exits_2(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    missing_file = "/tmp/nope_file_does_not_exist.json"
+    missing_file = str(tmp_path / "missing.json")
     monkeypatch.setattr(sys, "argv", ["evaluate.py", "compare", missing_file])
     with pytest.raises(SystemExit) as exc_info:
         main()
@@ -801,9 +783,9 @@ def test_compare_success_exits_normally(
 
 
 def test_run_missing_file_exits_2(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    missing_file = "/tmp/nope.txt"
+    missing_file = str(tmp_path / "missing.txt")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -885,21 +867,28 @@ def test_cli_help_lists_commands_and_parameters(capsys: pytest.CaptureFixture[st
     assert "summaries" in capsys.readouterr().out.lower()
 
 
-def test_cli_builds_configuration_from_documented_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured_configurations: list[EvaluationConfiguration] = []
-
-    def fake_run_evaluation(
-        configuration: EvaluationConfiguration, *, download: bool = False
-    ) -> None:
-        captured_configurations.append(configuration)
-
+def test_cli_persists_selected_sources_tasks_and_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = tmp_path / "data" / "10k"
+    dataset.mkdir(parents=True)
+    with duckdb.connect() as connection:
+        for filename in ("egocentric_10k.parquet", "ego4d.parquet"):
+            connection.sql(
+                "SELECT NULL::BLOB AS image, 'egocentric' AS source_dataset, "
+                "2 AS hand_count, 'yes' AS active_labor LIMIT 0"
+            ).write_parquet(str(dataset / filename))
     monkeypatch.setattr(
-        "examples.build_ai_evaluation.evaluate.run_evaluation",
-        fake_run_evaluation,
+        "examples.build_ai_evaluation.evaluate.eval_set", lambda *args, **kwargs: (True, [])
     )
-
+    output = tmp_path / "run"
     arguments = [
         "run",
+        "--data-directory",
+        str(dataset.parent),
+        "--output",
+        str(output),
+        "--allow-missing-api-key",
         "--dataset",
         "10k",
         "--source",
@@ -907,9 +896,9 @@ def test_cli_builds_configuration_from_documented_options(monkeypatch: pytest.Mo
         "--source",
         "ego4d",
         "--task",
-        "hand-count",
-        "--task",
         "active-manipulation",
+        "--task",
+        "hand-count",
         "--model",
         "test-model",
         "--base-url",
@@ -919,11 +908,7 @@ def test_cli_builds_configuration_from_documented_options(monkeypatch: pytest.Mo
     ]
     evaluate_app(arguments)
 
-    assert len(captured_configurations) == 1
-    config = captured_configurations[0]
-    assert config.response_format is ResponseFormat.JSON_OBJECT
-    assert config.selected_sources == (SourceSelection.BUILD_AI, SourceSelection.EGO4D)
-    assert config.selected_tasks == (
-        EvaluationTask.HAND_COUNT,
-        EvaluationTask.ACTIVE_MANIPULATION,
-    )
+    metadata = json.loads((output / "run.json").read_text())
+    assert metadata["response_format"] == "json-object"
+    assert metadata["sources"] == ["build", "ego4d"]
+    assert metadata["tasks"] == ["active-manipulation", "hand-count"]

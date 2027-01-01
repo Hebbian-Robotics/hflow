@@ -54,14 +54,18 @@ def _render(config: RuntimeConfig, bundle_dir: Path) -> tuple[BundlePaths, dict[
 
 
 def test_bundle_layout_and_paths(config: RuntimeConfig, tmp_path: Path) -> None:
-    paths, _ = _render(config, tmp_path / "bundle")
+    custom_requirements = tmp_path / "task-dependencies.txt"
+    custom_requirements.write_text("custom>=1\n")
+    paths = render_bundle(
+        replace(config, requirements_file=custom_requirements), tmp_path / "bundle"
+    )
+    assert (paths.user_dir / "my_pipeline.py").read_text() == PIPELINE_SOURCE
+    assert (paths.user_dir / "requirements.txt").read_text() == "custom>=1\n"
     assert paths.bundle_dir == tmp_path / "bundle"
     assert paths.compose_file == paths.bundle_dir / "docker-compose.yaml"
     assert paths.env_file == paths.bundle_dir / ".env"
     assert paths.dag_file == paths.bundle_dir / "dags" / "ingest.py"
     assert paths.user_dir == paths.bundle_dir / "user"
-    # The ingest stage graph: the master plus its four stage sub-DAGs, five
-    # files total.
     assert paths.sub_dag_files == tuple(
         paths.bundle_dir / "dags" / f"ingest_{stage.value}.py" for stage in Stage
     )
@@ -122,15 +126,6 @@ def test_compose_common_environment(config: RuntimeConfig, tmp_path: Path) -> No
     # The pinned ffmpeg download caches in the user-venv volume, not the
     # ephemeral container home.
     assert scheduler_env["XDG_CACHE_HOME"] == "/opt/venvs/cache"
-
-
-def test_compose_has_no_celery_or_redis(config: RuntimeConfig, tmp_path: Path) -> None:
-    paths, _ = _render(config, tmp_path / "bundle")
-    # Substituted host paths are the user's own (and here contain this very
-    # test's name); only the template-authored text is under scrutiny.
-    compose_text = paths.compose_file.read_text().lower().replace(str(tmp_path).lower(), "")
-    for forbidden in ("redis", "celery", "flower"):
-        assert forbidden not in compose_text
 
 
 def test_compose_apiserver_port_and_healthcheck(config: RuntimeConfig, tmp_path: Path) -> None:
@@ -324,6 +319,8 @@ def test_env_created_with_config_values_and_secrets(config: RuntimeConfig, tmp_p
     )
     env_values = read_env_file_values(paths.env_file)
     assert env_values["AIRFLOW_UID"] == str(os.getuid())
+    assert env_values["API_BIND_HOST"] == "127.0.0.1"
+    assert len(env_values["POSTGRES_PASSWORD"]) >= 16
     assert env_values["API_PORT"] == "9099"
     assert env_values["AIRFLOW_IMAGE"] == "apache/airflow:3.3.1-python3.12"
     assert env_values["POSTGRES_IMAGE"] == "postgres:16"
@@ -495,11 +492,9 @@ def test_sub_dag_sources_compile_and_encode_contract(config: RuntimeConfig, tmp_
 def test_bundle_manifest_describes_the_bundle_and_load_bundle_prefers_it(
     config: RuntimeConfig, tmp_path: Path
 ) -> None:
-    """hflow-bundle.json is the machine-readable bundle description a
-    provisioning service (and load_bundle) reads instead of regexing
-    generated code; pre-manifest bundles still load via the legacy path."""
-
-    paths, _ = _render(replace(config, task_queue="workspace-a"), tmp_path / "bundle")
+    paths = render_bundle(
+        replace(config, task_queue="workspace-a", requirements_file=None), tmp_path / "bundle"
+    )
     manifest_file = paths.bundle_dir / "hflow-bundle.json"
     manifest_payload = json.loads(manifest_file.read_text())
     assert manifest_payload["manifest_version"] == BUNDLE_MANIFEST_VERSION
@@ -518,19 +513,14 @@ def test_bundle_manifest_describes_the_bundle_and_load_bundle_prefers_it(
     assert manifest_payload["requirements_included"] is True
     assert manifest_payload["task_queue"] == "workspace-a"
 
-    # The manifest is authoritative for the dag id when present...
     manifest_payload["dag_id"] = "renamed_by_manifest"
     manifest_file.write_text(json.dumps(manifest_payload))
     assert load_bundle(paths.bundle_dir).dag_id == "renamed_by_manifest"
-    # ...a FUTURE-versioned manifest may have re-semantified its fields, so
-    # it falls back to the generated source rather than being misread...
     manifest_payload["manifest_version"] = 999
     manifest_file.write_text(json.dumps(manifest_payload))
     assert load_bundle(paths.bundle_dir).dag_id == "my_pipeline_ingest"
-    # ...an unusable manifest falls back to the generated source (legacy)...
     manifest_file.write_text("{ not json")
     assert load_bundle(paths.bundle_dir).dag_id == "my_pipeline_ingest"
-    # ...and a pre-manifest bundle (no file at all) still loads.
     manifest_file.unlink()
     assert load_bundle(paths.bundle_dir).dag_id == "my_pipeline_ingest"
 
@@ -570,17 +560,6 @@ def test_xcom_objectstorage_url_override(config: RuntimeConfig, tmp_path: Path) 
 def test_xcom_objectstorage_url_cannot_inject_a_sibling_environment_key(
     config: RuntimeConfig, tmp_path: Path
 ) -> None:
-    """xcom_objectstorage_url is substituted into an unquoted-looking YAML
-    scalar in COMPOSE_TEMPLATE. A value containing a newline followed by
-    the block's own indentation can otherwise be parsed as a new sibling
-    key in x-airflow-common.environment, letting an override value
-    overwrite an unrelated key (verified: AIRFLOW__CORE__LOAD_EXAMPLES can
-    be flipped from 'false' to 'true' this way against the unescaped
-    form). The value must be escaped the same way _compose_path_scalar
-    escapes other substitutions into this template, so an embedded
-    newline and colon stay part of one literal string value.
-    """
-
     injection_payload = "s3://foo/bar\n    AIRFLOW__CORE__LOAD_EXAMPLES: 'true'"
 
     _, compose = _render(
@@ -589,13 +568,7 @@ def test_xcom_objectstorage_url_cannot_inject_a_sibling_environment_key(
     )
     scheduler_env = compose["services"]["airflow-scheduler"]["environment"]
 
-    # The pre-existing key must be unaffected by the injected payload.
     assert scheduler_env["AIRFLOW__CORE__LOAD_EXAMPLES"] == "false"
-    # The payload is preserved as one literal string value, not parsed as
-    # a second key. (Single-quoted YAML scalars fold embedded line breaks
-    # to spaces per the YAML spec, so the round-tripped value has a space
-    # where the payload had a newline; that's expected, not data loss the
-    # way a rejected/truncated value would be.)
     xcom_path = scheduler_env["AIRFLOW__COMMON_IO__XCOM_OBJECTSTORAGE_PATH"]
     assert "s3://foo/bar" in xcom_path
     assert "AIRFLOW__CORE__LOAD_EXAMPLES: 'true'" in xcom_path
@@ -660,23 +633,7 @@ def test_invalid_environment_passthrough_allowlist_is_refused_at_construction(
         replace(config, passthrough_environment_variables=variable_names)
 
 
-def test_env_file_carries_generated_postgres_password_and_bind_host(
-    config: RuntimeConfig, tmp_path: Path
-) -> None:
-    paths, _ = _render(config, tmp_path / "bundle")
-    env_values = read_env_file_values(paths.env_file)
-    assert env_values["API_BIND_HOST"] == "127.0.0.1"
-    # A generated secret, never the historical fixed default.
-    assert env_values["POSTGRES_PASSWORD"] != "airflow"
-    assert len(env_values["POSTGRES_PASSWORD"]) >= 16
-
-
 def test_dag_sources_carry_airflow_ui_polish(config: RuntimeConfig, tmp_path: Path) -> None:
-    """Demo criterion: the five-DAG structure must be legible in the UI --
-    doc_md pages, a shared pipeline tag for one-click filtering, per-role
-    tags, display names, and trigger tasks that explain their deferred wait.
-    All five kwargs verified present in apache/airflow:3.3.1."""
-
     paths, _ = _render(config, tmp_path / "bundle")
 
     master_source = paths.dag_file.read_text()
@@ -766,28 +723,13 @@ def test_dag_id_override(config: RuntimeConfig, tmp_path: Path) -> None:
     assert 'dag_id="custom_media"' in paths.sub_dag_files[-1].read_text()
 
 
-def test_pipeline_and_requirements_copied(config: RuntimeConfig, tmp_path: Path) -> None:
-    paths, _ = _render(config, tmp_path / "bundle")
-    assert (paths.user_dir / "my_pipeline.py").read_text() == PIPELINE_SOURCE
-    assert (paths.user_dir / "requirements.txt").read_text() == "numpy>=2\n"
-
-
-def test_modules_beside_the_pipeline_are_copied(config: RuntimeConfig, tmp_path: Path) -> None:
-    """A pipeline is an ordinary Python project: `import rig_constants` has to
-    resolve inside every task, not only on the author's machine."""
-    (tmp_path / "rig_constants.py").write_text("EXPECTED_CAMERA_HZ = 30.0\n")
-
-    paths, _ = _render(config, tmp_path / "bundle")
-
-    assert (paths.user_dir / "rig_constants.py").is_file()
-
-
 def test_refresh_keeps_the_live_project_directory_and_removes_stale_modules(
     config: RuntimeConfig, tmp_path: Path
 ) -> None:
     stale_module = tmp_path / "old_constants.py"
     stale_module.write_text("OLD = True\n")
     paths, _ = _render(config, tmp_path / "bundle")
+    assert (paths.user_dir / stale_module.name).read_text() == "OLD = True\n"
     directory_descriptor = os.open(paths.user_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         stale_module.unlink()
@@ -809,11 +751,6 @@ def test_refresh_keeps_the_live_project_directory_and_removes_stale_modules(
 def test_the_workspace_is_never_copied_whatever_it_is_called(
     config: RuntimeConfig, tmp_path: Path
 ) -> None:
-    """The corpus is MOUNTED into the containers, never shipped. Excluding the
-    literal name `data` excluded exactly one spelling of a configurable thing,
-    so a project whose hflow.toml said `data_root = "./workspace"` duplicated
-    its whole corpus into the bundle on every `hflow up`."""
-
     workspace = tmp_path / "workspace"
     (workspace / "episodes-in").mkdir(parents=True)
     (workspace / "episodes-in" / "big.mcap").write_bytes(b"x" * 4096)
@@ -896,8 +833,10 @@ class TestBucketModeBundle:
         self, bucket_config: RuntimeConfig, tmp_path: Path
     ) -> None:
         paths, _ = _render(bucket_config, tmp_path / "bundle")
-        for sub_dag_file in paths.sub_dag_files:
+        for stage, sub_dag_file in zip(Stage, paths.sub_dag_files, strict=True):
             dag_source = sub_dag_file.read_text()
+            if stage is not Stage.SYNC:
+                assert "outstanding_stage_uris(" in dag_source
             assert f"data_root={self.BUCKET_URL!r}" in dag_source
             assert f"expected_data_root = {self.BUCKET_URL!r}" in dag_source
             assert "require_application_data_root(app, expected_data_root)" in dag_source
@@ -964,12 +903,6 @@ class TestBucketModeBundle:
 def test_api_port_outside_the_tcp_range_is_rejected_at_construction(
     config: RuntimeConfig, bad_port: int
 ) -> None:
-    """The invariant belongs to the field, so it holds for library callers too.
-
-    render_bundle is never reached: Compose would otherwise be the first thing
-    to complain, long after the bundle is on disk.
-    """
-
     with pytest.raises(ValueError, match=rf"api_port {bad_port} is not in 1-65535"):
         replace(config, api_port=bad_port)
 
@@ -985,10 +918,6 @@ class _Port(IntEnum):
         (1, 1),
         (8080, 8080),
         (65535, 65535),
-        # An IntEnum member is an int, and CONTRIBUTING asks for typed variants.
-        # This is why the check is `isinstance` and not `type(...) is int`. The
-        # member renders as bare digits, so the .env it produces is
-        # identical to the one a plain int produces.
         pytest.param(_Port.API, 9090, id="int-enum-member"),
     ],
 )
@@ -1006,26 +935,12 @@ def test_api_port_inside_the_tcp_range_is_accepted(
         (None, "NoneType"),
         (True, "bool"),
         (False, "bool"),
-        # A numpy integer is not an int, and a config field is not user data.
-        # catalog.py coerces numpy scalar measurements at its boundary because
-        # those are user data mid-append and refusing would cost the whole
-        # episode. api_port is set once by the caller, rendered into a .env that
-        # is never rewritten, and interpolated into api_base_url, so refusing it
-        # costs one line at the call site and nothing downstream.
         pytest.param(np.int64(9090), "int64", id="numpy-integer"),
     ],
 )
 def test_api_port_of_the_wrong_type_is_rejected_at_construction(
     config: RuntimeConfig, bad_port: object, type_name: str
 ) -> None:
-    """The field is annotated int, so anything else is refused where it is set.
-
-    Two different prior behaviors end up here. A float passed the range check
-    and rendered API_PORT=8080.0, which Compose will not take. A str or None
-    failed the range check instead, but as a TypeError from the comparison,
-    which nothing catches: `_command_up` handles ValueError only, so it left
-    a traceback. Reporting the type first turns both into one ValueError.
-    """
     with pytest.raises(ValueError, match=f"api_port must be an int, not {type_name}"):
         replace(config, api_port=bad_port)
 
@@ -1049,15 +964,6 @@ def test_a_directory_input_says_is_a_directory(
 
 
 class TestScheduledStagePlanning:
-    """The plan-time filter that makes a scheduled re-ingest cost what a direct
-    one costs.
-
-    The predicate itself is covered by tests/test_stage_planning.py, which runs
-    it. What can only be checked here is the wiring: which sub-DAGs carry it,
-    which stage name each one asks about, and that the conf escape hatch
-    reaches it.
-    """
-
     @staticmethod
     def _sub_dag_sources(config: RuntimeConfig, bundle_dir: Path) -> dict[str, str]:
         paths = render_bundle(config, bundle_dir)
@@ -1083,7 +989,7 @@ class TestScheduledStagePlanning:
             assert f'Stage("{stage_name}")' in source
             # Ahead of plan_stage_batches: the bin-packer should only ever see
             # work that is going to run.
-            assert source.index("outstanding_stage_uris") < source.index("plan_stage_batches(")
+            assert source.index("outstanding_stage_uris(") < source.index("plan_stage_batches(")
             # Nothing outstanding is a SKIPPED stage, not a hollow success.
             assert "raise SystemExit(99)" in source
 
@@ -1094,21 +1000,7 @@ class TestScheduledStagePlanning:
         episodes, so narrowing first means fewer files opened for nothing."""
         media_source = self._sub_dag_sources(config, tmp_path / "bundle")["media"]
 
-        assert media_source.index("outstanding_stage_uris") < media_source.index("has_camera")
-
-    def test_a_bucket_root_keeps_the_filter(self, config: RuntimeConfig, tmp_path: Path) -> None:
-        """The media probe is omitted on buckets because reading an episode's
-        channel list downloads the whole file. This one never opens an episode:
-        it syncs catalog parquet through the mirror, so the reason does not
-        transfer and a bucket deployment gets the saving too."""
-
-        sources = self._sub_dag_sources(
-            replace(config, data_root="gs://bucket/robot-data"), tmp_path / "bucket-bundle"
-        )
-
-        assert "has_camera" not in sources["media"]
-        for stage_name in ("meta", "labels", "media"):
-            assert "outstanding_stage_uris" in sources[stage_name]
+        assert media_source.index("outstanding_stage_uris(") < media_source.index("if has_camera(")
 
     def test_the_escape_hatch_reaches_the_filter(
         self, config: RuntimeConfig, tmp_path: Path

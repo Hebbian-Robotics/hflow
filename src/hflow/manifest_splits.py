@@ -33,6 +33,16 @@ if TYPE_CHECKING:
     from hflow.verification import VerificationReport
 
 MANIFEST_SPLIT_VERSION = 1
+_SPLIT_ALGORITHM = "connected-groups-sha256-largest-remainder-v1"
+_PARTITION_NAME_PATTERN = r"[a-z][a-z0-9_-]*"
+
+
+def _parse_partition_name(name: object) -> str:
+    if not isinstance(name, str) or not re.fullmatch(_PARTITION_NAME_PATTERN, name):
+        raise ValueError(f"partition name must match {_PARTITION_NAME_PATTERN}")
+    if name == "assignments":
+        raise ValueError("partition name 'assignments' is reserved")
+    return name
 
 
 @dataclass(frozen=True)
@@ -43,10 +53,7 @@ class ManifestPartition:
     fraction: float
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", self.name):
-            raise ValueError("partition name must match [a-z][a-z0-9_-]*")
-        if self.name == "assignments":
-            raise ValueError("partition name 'assignments' is reserved")
+        _parse_partition_name(self.name)
         fraction = require_finite_float(self.fraction, "partition fraction")
         if not 0 < fraction <= 1:
             raise ValueError("partition fraction must be finite and in (0, 1]")
@@ -329,7 +336,7 @@ def split_manifest(
                 )
                 receipt = _ManifestSplitReceipt(
                     schema_version=MANIFEST_SPLIT_VERSION,
-                    algorithm="connected-groups-sha256-largest-remainder-v1",
+                    algorithm=_SPLIT_ALGORITHM,
                     input_sha256=report.input_sha256,
                     assignments_sha256=report.assignments_sha256,
                     settings=settings,
@@ -393,7 +400,7 @@ def verify_manifest_split(output_directory: Path | str) -> VerificationReport:
         if type(version) is not int or version != MANIFEST_SPLIT_VERSION:
             raise ValueError(f"receipt.json has unsupported schema_version: {version!r}")
         algorithm = receipt.get("algorithm")
-        if algorithm != "connected-groups-sha256-largest-remainder-v1":
+        if algorithm != _SPLIT_ALGORITHM:
             raise ValueError(f"receipt.json has unsupported algorithm: {algorithm!r}")
 
         def digest(value: object, field: str) -> str:
@@ -411,14 +418,9 @@ def verify_manifest_split(output_directory: Path | str) -> VerificationReport:
         for partition in partitions:
             if not isinstance(partition, dict):
                 raise ValueError("receipt.json partition must be an object")
-            name = partition.get("name")
-            if (
-                not isinstance(name, str)
-                or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
-                or name == "assignments"
-                or name in names
-            ):
-                raise ValueError(f"receipt.json has invalid or duplicate partition name: {name!r}")
+            name = _parse_partition_name(partition.get("name"))
+            if name in names:
+                raise ValueError(f"receipt.json has duplicate partition name: {name!r}")
             names.add(name)
             claims.append(
                 (f"{name}.parquet", digest(partition.get("sha256"), f"partition {name} sha256"))

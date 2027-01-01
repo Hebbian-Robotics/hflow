@@ -1,53 +1,7 @@
-"""Curation: a SQL query over the catalog, out comes ``manifest.parquet``.
+"""Curate a manifest or preview its row count over the catalog views.
 
-The researcher interface is a SQL query with zero services: DuckDB reads the
-catalog's Parquet directly. Nothing here is required -- the catalog is plain Parquet
-and users can point DuckDB, pandas, or anything else at it (the
-no-obfuscation tenet); this module just registers convenient views and
-applies the manifest-last idiom to the output.
-
-Views registered on the connection:
-
-- ``episodes_raw``, ``check_runs``, ``measurements``, ``observations``, ``tags``,
-  ``intervals`` -- the long tables, exactly as stored.
-- ``episodes_latest`` -- one row per SOURCE RECORDING (most recent append).
-  Ranking per source rather than per ``episode_id`` is what makes this the
-  current corpus: reprocessing rewrites the canonical file and therefore
-  mints a new content-addressed ``episode_id``, so a per-episode ranking
-  keeps every superseded generation alive and a plain ``SELECT`` over the
-  wide view double-counts every reprocessed recording. Both generations even
-  share one ``uri``, because publication overwrites in place, so the older
-  row's ``episode_id`` no longer hashes the bytes at its own address.
-  Re-running only a CHECK does not change the canonical bytes: that appends
-  a second ``run_fingerprint`` under one ``episode_id``, and both rankings
-  agree on it. ``coalesce`` covers rows that recorded no ``source_uri``
-  (optional on ``Catalog.append_episode``, so a direct
-  ``write_canonical_episode`` caller can omit it): such an episode is its
-  own source. This view is the only place that expression lives -- every
-  consumer, ``stale_episodes`` included, reads it rather than re-deriving
-  the window.
-- ``measurements_latest`` -- one row per (episode_id, key), drawn only from
-  the latest run of each (episode, check) in ``check_runs_latest``, so a key a
-  newer check version omits is withdrawn rather than left at its old value.
-  Ranked by the OWNING episode's recorded_at (joined in), not the measurement
-  row's own -- the latter can go stale independently of the episode it
-  belongs to.
-- ``observations_latest`` -- every timestamped observation field from the
-  latest run of each (episode, check), switched as one coherent result.
-- ``tags_latest`` -- tags from the latest run of each (episode, check).
-- ``intervals_latest`` -- intervals from the latest run of each (episode, check).
-- ``episodes`` -- the wide view for everyday queries: latest episode rows,
-  a ``status`` column (``'quarantined'``/``'unverified'``/``'ok'``), and one numeric column
-  per measurement key (booleans as 0/1; text-valued measurements stay in the
-  long table). A measurement key claiming an episode column -- or this
-  derived ``status`` -- is refused at append time: pivoted beside the real
-  column, DuckDB would silently rename it to ``<key>_1``, and ``SELECT task``
-  would return the metadata where the measurement was meant. Name keys
-  ``<topic>/<metric>`` and the collision cannot arise.
-
-Dataset-level reporting always includes coverage denominators: which checks
-ran on what fraction of episodes, because a statistic over half a delivery
-must not look like a statistic over all of it.
+The latest episode is chosen per source because a new canonical generation
+changes episode_id. Check results update independently within an episode.
 """
 
 import re
@@ -76,58 +30,20 @@ from hflow.storage import (
     parse_storage_root,
 )
 
-_LONG_TABLE_NAMES = (
-    "episodes_raw",
-    "check_runs",
-    "measurements",
-    "observations",
-    "tags",
-    "intervals",
-    INGEST_FAILURES_TABLE_NAME,
-)
-
-# The status rule rendered for each of the two episodes view shapes. Both come
-# from the one builder, so item 5 of #164 -- the wide and narrow paths agreeing
-# -- holds by construction rather than by two edits staying in step.
-_STATUS_CASE_ALIASED = episode_status_case_sql(
-    quarantined_column="e.quarantined", check_runs_relation="check_runs_latest"
-)
+_STATUS_CASE_ALIASED = episode_status_case_sql(quarantined_column="e.quarantined")
 _TABLE_DIRECTORIES = {
-    "episodes_raw": "episodes",
-    "check_runs": "check_runs",
-    "measurements": "measurements",
-    "observations": "observations",
-    "tags": "tags",
-    "intervals": "intervals",
-    # The complement of `episodes`: attempts that produced no row there. Not a
-    # member of catalog.TABLE_COLUMN_DDL, whose machinery assumes every table
-    # is keyed by (episode_id, run_fingerprint), so it is registered for
-    # reading here and written by its own module.
-    INGEST_FAILURES_TABLE_NAME: INGEST_FAILURES_TABLE_NAME,
+    "episodes_raw" if name == "episodes" else name: name for name in TABLE_COLUMN_DDL
 }
-
-# "The check actually ran on this episode", owned by hflow.steps because
-# dataset membership asks the same question and the two answers must agree.
+_TABLE_DIRECTORIES[INGEST_FAILURES_TABLE_NAME] = INGEST_FAILURES_TABLE_NAME
 _RAN_STATUSES = tuple(status.value for status in RAN_STATUSES)
 
-# Leading keywords the curation gate refuses even though DuckDB labels them
-# ``StatementType.SELECT``. ``PRAGMA`` is caught by the subquery parse as
-# well; ``DESCRIBE``, ``SHOW`` and ``SUMMARIZE`` parse cleanly inside
-# ``FROM (<sql>)`` (DuckDB treats them as table functions) so the parse
-# check alone would let them through, which is not what the endpoints
-# advertise (issue #450, review of #453).
+# DuckDB classifies some introspection commands as SELECT statements.
 _SUBQUERY_FORBIDDEN_LEADING_KEYWORDS = frozenset({"pragma", "describe", "show", "summarize"})
 # The first SQL identifier after any leading whitespace or comments.
 _LEADING_IDENTIFIER_RE = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _column_ddl_for(directory_name: str) -> str:
-    """The stored columns of one catalog directory, for an EMPTY relation.
-
-    An empty table still has to be definable, or every downstream view breaks
-    on a workspace that has not recorded that kind of row yet. The episode
-    tables' shapes are the catalog's; the failure ledger's is its own.
-    """
     if directory_name == INGEST_FAILURES_TABLE_NAME:
         return INGEST_FAILURES_COLUMN_DDL
     return TABLE_COLUMN_DDL[directory_name]
@@ -326,8 +242,7 @@ def _register_catalog_relations(
 ) -> None:
     """Register every HFlow catalog relation on an existing connection."""
 
-    for view_name in _LONG_TABLE_NAMES:
-        directory_name = _TABLE_DIRECTORIES[view_name]
+    for view_name, directory_name in _TABLE_DIRECTORIES.items():
         table_directory = root / directory_name
         if any(table_directory.glob("*.parquet")):
             pattern = quote_sql_string(f"{exact_path_pattern(table_directory)}/*.parquet")
@@ -366,23 +281,8 @@ def _register_catalog_relations(
         SELECT * EXCLUDE (row_rank) FROM (
             SELECT
                 c.* EXCLUDE (recorded_at),
-                -- Rank (and report) by the EPISODE's recorded_at, not this
-                -- table's own: episodes/<file_stem>.parquet is the only file
-                -- create-if-absent guarantees a single writer for, so it is
-                -- the sole trustworthy recorded_at once episodes_latest has
-                -- already picked a winner. A repair pass that wins the
-                -- episodes race can still crash before reaching dependents
-                -- (see #51); replayed appends now reconcile stale dependents
-                -- (catalog._reconcile_replayed_append), but until a replay
-                -- happens -- and on mirrors synced before it -- this table's
-                -- own recorded_at can disagree. Ranking off it directly
-                -- could then pick a different run_fingerprint than
-                -- episodes_latest for the same episode_id, stitching rows
-                -- from two different runs together. The inner join also
-                -- means a run whose episodes file hasn't landed yet (crash
-                -- debris mid-append, not yet retried) is invisible here,
-                -- matching append_episode's own "episodes existing is what
-                -- proves an append complete" idiom.
+                -- Only the episode file commits an append. Its timestamp
+                -- remains authoritative during a dependent-table repair.
                 e.recorded_at,
                 row_number() OVER (
                     PARTITION BY c.episode_id, c.check_name
@@ -500,17 +400,6 @@ def _register_catalog_relations(
         )
 
 
-def _sync_catalog_mirror(catalog_root: "Path | str | StorageRoot") -> None:
-    """Download any catalog table files a bucket mirror lacks.
-
-    Local catalogs are already on disk; bucket catalogs need a fresh sync
-    before polling can see newly appended Parquet files.
-    """
-    location = parse_storage_root(catalog_root)
-    if isinstance(location, BucketStorageRoot):
-        location.sync_into_mirror(tuple(_TABLE_DIRECTORIES.values()))
-
-
 def _empty_table_relations_have_landed_parquet(
     connection: duckdb.DuckDBPyConnection,
     catalog_root: "Path | str | StorageRoot",
@@ -531,7 +420,7 @@ def _empty_table_relations_have_landed_parquet(
     # debris). Rebinding on it would show the empty episodes shell as final.
     episodes_directory = query_root / _TABLE_DIRECTORIES["episodes_raw"]
     append_committed = episodes_directory.is_dir() and any(episodes_directory.glob("*.parquet"))
-    for relation_name in _LONG_TABLE_NAMES:
+    for relation_name in _TABLE_DIRECTORIES:
         if not append_committed and _TABLE_DIRECTORIES[relation_name] in TABLE_COLUMN_DDL:
             continue
         relation_type_row = connection.execute(
@@ -588,7 +477,7 @@ def _refresh_local_catalog_connection(
         for view_name in derived_view_names:
             connection.execute(f"DROP VIEW {view_name}")
 
-        for relation_name in _LONG_TABLE_NAMES:
+        for relation_name in _TABLE_DIRECTORIES:
             relation_type_row = connection.execute(
                 """
                 SELECT table_type
@@ -627,23 +516,7 @@ class NonSingleSelectQueryError(ValueError):
 
 
 def _leading_keyword(sql: str) -> str:
-    """First SQL identifier at the head of *sql*, after any leading comments.
-
-    DuckDB labels ``PRAGMA database_list``, ``DESCRIBE SELECT 1``,
-    ``SHOW TABLES`` and ``SUMMARIZE SELECT 1`` as ``StatementType.SELECT``
-    because they are table functions, and it accepts the latter three
-    inside ``FROM (<sql>)`` (the preview wrapper's shape), so a parse-based
-    subquery check alone would let them through. The curation endpoints
-    advertise exactly one read-only SELECT, so the gate also refuses these
-    keywords when they head the parsed statement.
-
-    This is a rule about the shape callers write, not a containment boundary.
-    ``(DESCRIBE SELECT 1)`` is not headed by the keyword and is accepted, and
-    that is fine: preview and pin both run it and agree, which is what #450
-    asked for. Read-only introspection of an in-memory catalog was never the
-    thing being kept out.
-    """
-    # DuckDB's tokenizer understands nested comments and reports UTF-8 byte offsets.
+    """Read the first identifier, skipping comments and respecting UTF-8 offsets."""
     encoded_sql = sql.encode()
     for offset, token_type in duckdb.tokenize(sql):
         if token_type is not duckdb.token_type.comment:
@@ -653,34 +526,13 @@ def _leading_keyword(sql: str) -> str:
 
 
 def reject_non_single_select(sql: str) -> None:
-    """Raise ``NonSingleSelectQueryError`` unless *sql* is one SELECT statement.
-
-    ``connection.execute()`` and ``connection.sql()`` both run **every**
-    semicolon-separated statement in the input and return only the last
-    result, so a tenant-supplied string can smuggle a second statement
-    (``SELECT ...; CREATE TABLE pwned AS SELECT ...``) and it will execute
-    silently.  ``extract_statements`` parses the text **without executing
-    it** and lets us count statements and check their types before anything
-    touches the connection.  A syntactically invalid string propagates the
-    parser's ``duckdb.Error`` untouched — that is NOT this exception — so
-    the two failure modes stay distinguishable.
-    """
+    """Reject disallowed statements before execution, preserving raw parser errors."""
     parser_connection = duckdb.connect()
     try:
-        # ``extract_statements`` on the user's SQL surfaces genuine parse
-        # failures (a typoed keyword, an unterminated block comment) as
-        # ``duckdb.Error`` and the gate propagates them untouched so the
-        # server's 400 detail can be DuckDB's own diagnostic. That
-        # distinction is the rule's failure-mode contract.
         statements = parser_connection.extract_statements(sql)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise NonSingleSelectQueryError("sql must be exactly one SELECT statement")
-        # Refuse PRAGMA/DESCRIBE/SHOW/SUMMARIZE by leading keyword. DuckDB
-        # labels them SELECT, and DESCRIBE/SHOW/SUMMARIZE even parse cleanly
-        # as subqueries. This leading-keyword refusal is what keeps the gate in
-        # step with what the endpoints advertise. Read the keyword off the
-        # parsed statement so leading empty statements and a byte-order mark
-        # are handled by the parser. Tokenization skips any retained comments.
+        # Parsed text strips empty statements and byte-order marks before tokenization.
         if _leading_keyword(statements[0].query) in _SUBQUERY_FORBIDDEN_LEADING_KEYWORDS:
             raise NonSingleSelectQueryError("sql must be exactly one read-only SELECT statement")
     finally:
@@ -719,19 +571,7 @@ def _tenant_relation_sql(sql: str) -> str:
 def _stage_manifest_and_count(
     connection: duckdb.DuckDBPyConnection, sql: str, staged_manifest: Path
 ) -> int:
-    """Write the query's result to the staged manifest; return its row count.
-
-    ``sql`` is tenant-supplied on constrained connections.
-    ``_reject_tenant_sql`` / ``reject_non_single_select`` parses the input
-    **without executing it** and refuses any payload that is not exactly one
-    SELECT statement — including multi-statement injections separated by
-    semicolons (e.g. ``SELECT ...; CREATE TABLE pwned AS SELECT ...``) and
-    DDL-only input. ``connection.sql()`` is not the guard. ``write_parquet``
-    materialises the single confirmed-safe relation to the staged path.
-
-    The row-count query only ever receives an internally-generated path,
-    so it keeps the existing f-string form.
-    """
+    """Stage a single validated query and return the persisted row count."""
     connection.sql(_tenant_relation_sql(sql)).write_parquet(str(staged_manifest))
 
     (row_count,) = connection.execute(
@@ -741,24 +581,12 @@ def _stage_manifest_and_count(
 
 
 def _collect_coverage(connection: duckdb.DuckDBPyConnection) -> tuple[int, list[CheckCoverage]]:
-    # Both halves count CURRENT generations only. Off episodes_raw the
-    # denominator grows by one every time a recording is reprocessed, while
-    # the numerator keeps crediting check runs from canonicals that have
-    # since been superseded -- so a reprocessed corpus reports coverage over
-    # a corpus that does not exist. Coverage is the honesty feature (a
-    # statistic over half a delivery must not look like a statistic over all
-    # of it), so it is the last place to count a stale denominator.
     (total_episodes,) = connection.execute("SELECT count(*) FROM episodes_latest").fetchall()[0]
     if total_episodes == 0:
         return 0, []
     status_list = ", ".join(quote_sql_string(status) for status in _RAN_STATUSES)
-    # Joined on episode_id alone, NOT on (episode_id, run_fingerprint): a
-    # stage-profile rerun appends check_runs rows only for the steps that
-    # ran, under a fresh fingerprint, so matching the latest fingerprint too
-    # would report every check uncovered after any relabel pass.
-    # The ran statuses filter the count, not the rows: a check that errored or
-    # was skipped on every episode has to read 0/N, not drop off the report.
-    # Superseded defaults stay out, since the pipeline's own check covers them.
+    # Partial reruns leave earlier checks current under different fingerprints.
+    # Filter the count so checks with no successful runs still appear as 0/N.
     coverage_rows = connection.execute(
         f"""
         SELECT check_name,
@@ -785,25 +613,7 @@ def stale_episodes(
     pipeline_version: str,
     schema_version: str | None = None,
 ) -> list[StaleEpisode]:
-    """Episodes whose latest cataloged run was produced by other versions.
-
-    The selective-reprocessing half of the version-stamp story: the corpus is
-    assumed permanently mixed-version, and this lists exactly which episodes
-    are stale against the versions you pass (``App.pipeline_version`` is the
-    default source of the current one), so only those get re-ingested.
-
-    Staleness is judged per **source recording**, on its most recent run:
-    reprocessing rewrites the canonical file and therefore mints a new
-    content-addressed ``episode_id``, so grouping by episode would keep
-    reporting every superseded canonical forever. A source already
-    reprocessed to the current versions is not stale, whatever its history
-    says. That is exactly what ``episodes_latest`` selects, so this reads the
-    view instead of carrying its own copy of the ranking.
-
-    Versions are opaque identities: "stale" means *different*, never ordered
-    comparison. Feed each result's ``source_uri`` back into ingestion
-    (``hflow ingest`` / ``app.process``) to reprocess it.
-    """
+    """List sources whose current episode has a different pipeline or schema version."""
     if not pipeline_version.strip():
         # A blank version differs from every cataloged one, so it would
         # report the whole corpus as stale and queue all of it for re-ingest.
@@ -870,11 +680,7 @@ def curate(
     query_root = _local_query_root(location)
 
     with ExitStack() as cleanup:
-        # Resolve the manifest destination BEFORE opening the connection: a
-        # constrained connection's directory allowlist is locked at open
-        # time, so the staging directory must already be known. One variant
-        # per destination shape, so a half-resolved state (a bucket target
-        # with no staging directory) is unrepresentable.
+        # A constrained connection locks its staging allowlist when it opens.
         destination: _ManifestDestination = None
         if isinstance(output_location, BucketStorageRoot):
             manifest_parent_url, _, manifest_name = str(output).rpartition("/")

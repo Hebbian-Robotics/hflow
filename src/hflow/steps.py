@@ -1,11 +1,6 @@
-"""Step types: what a quality check receives and returns.
+"""Async checks return evidence and an optional verdict.
 
-A check is a plain function ``(Episode) -> CheckResult``. It records
-*evidence* -- measurements, timestamped observations, time intervals, tags -- not verdicts; pass/fail
-policy belongs to the consumer at curation time (docs/ARCHITECTURE.md,
-"Quality checks and curation"). A check MAY declare a user-owned ``verdict``:
-on a check registered with ``critical=True``, a False verdict quarantines the
-episode (a tag, never a deletion) and skips its downstream steps.
+A failed critical check quarantines the episode and skips downstream work.
 """
 
 import math
@@ -21,17 +16,9 @@ if TYPE_CHECKING:
     from hflow.episode import Episode
     from hflow.resample import DerivedSeries
 
-# One scalar per key, and no None. A NumPy scalar is coerced to its Python
-# equivalent at the catalog boundary; anything else is refused there, naming
-# the check and key. A check with nothing to say omits the key rather than
-# measuring None: a NULL value column means nothing stored a value, so
-# admitting None would make "not measured" and "silently dropped" the same
-# row (see #126).
+# Omit unmeasured keys so they cannot be confused with stored nulls.
 MeasurementValue = float | int | str | bool
 
-# A step version is an author-owned compatibility promise, not a digest of
-# implementation details. Keeping it distinct after boundary parsing prevents
-# internal code from accidentally substituting an arbitrary string.
 StepVersion = NewType("StepVersion", str)
 StepVersion.__module__ = __name__
 
@@ -48,34 +35,21 @@ def parse_step_version(version: str) -> StepVersion:
 
 
 class Stage(StrEnum):
-    """The ingest stage graph's toggleable sub-DAGs, as stage names shared with the DAGs.
+    """Execution order shared by direct runs and generated DAGs."""
 
-    These strings are conf vocabulary: the master DAG resolves a run profile
-    to a stage set and triggers only the sub-DAGs it names, and
-    ``App.process(stages=...)`` runs the same set in-process. One owner --
-    here -- so the runner and the DAG bundle can never disagree.
-    """
-
-    SYNC = "sync"  # "Transform & sync": the canonical transform (critical path)
-    META = "meta"  # "Metadata": checks + catalog registration
-    LABELS = "labels"  # "Labels & artifacts": enrichments (non-critical)
-    MEDIA = "media"  # "Media": derived media artifacts (contact sheets)
+    SYNC = "sync"
+    META = "meta"
+    LABELS = "labels"
+    MEDIA = "media"
 
 
 class IngestMode(StrEnum):
-    """The trigger conf's ``mode`` vocabulary, shared with the DAGs.
+    """Scheduling modes accepted by the trigger configuration."""
 
-    Like :class:`Stage`, these strings cross the conf boundary: the master
-    DAG validates against a copy baked at render time, and
-    ``hflow.stage_execution`` parses the value at the library boundary. One
-    owner -- here -- so the runner and the DAGs can never disagree.
-    """
-
-    BATCH = "batch"  # bin-packed near-equal-byte shards with staggered starts
-    ONLINE = "online"  # latency-first: one immediate batch, no stagger
+    BATCH = "batch"
+    ONLINE = "online"
 
 
-# Run profiles: the same stage graph with different sub-DAGs enabled.
 RUN_PROFILES: dict[str, frozenset[Stage]] = {
     "full": frozenset(Stage),
     "metadata_backfill": frozenset({Stage.META}),
@@ -94,12 +68,7 @@ def stages_for_profile(name: str) -> frozenset[Stage]:
 
 
 class CheckStatus(StrEnum):
-    """Outcome classification of one step invocation.
-
-    Lives here (not in ``app``) because it is stored vocabulary: the catalog
-    records it and curation filters on it, and both must share the one
-    definition with the runner.
-    """
+    """Stored outcome of a single step invocation."""
 
     PASSED = "passed"  # verdict True
     FAILED = "failed"  # verdict False (quarantines the episode when critical)
@@ -109,53 +78,15 @@ class CheckStatus(StrEnum):
     ERROR = "error"  # crashed: infrastructure, not data
 
 
-# The statuses that mean "this check actually ran on this episode, and here is
-# its evidence". One owner, because coverage denominators ask it and two
-# private copies of "ran" is how two answers to one question drift apart.
-#
-# PASSED is deliberately not the whole set, and assuming it is yields an EMPTY
-# answer: an evidence-only check offers no verdict, so it records MEASURED, and
-# HFlow's entire built-in library is evidence-only by contract. FAILED counts
-# too -- a check that ran and returned a False verdict measured the episode;
-# whether to KEEP such an episode is a separate question its gate answers.
-#
-# ERROR is excluded, and that is a deliberate reading of
-# docs/ARCHITECTURE.md's "a check crashing is infrastructure, not data": a
-# crash means the evidence is missing, not that the episode is bad, so it
-# lowers coverage and is a retry rather than a verdict about the recording.
+# A negative verdict still provides evidence. A crash does not.
 RAN_STATUSES: tuple[CheckStatus, ...] = (
     CheckStatus.PASSED,
     CheckStatus.FAILED,
     CheckStatus.MEASURED,
 )
 
-# The statuses that mean "this step has had its turn on this exact episode, and
-# running it again could not produce anything new". A different question from
-# RAN_STATUSES, asked by the two places where the answer decides whether there
-# is WORK LEFT TO DO rather than whether evidence exists: dataset membership
-# (:func:`hflow.dataset.default_dataset_sql`) and stage planning
-# (:mod:`hflow.stage_planning`).
-#
-# SUPERSEDED is the difference, and it is why this set has to exist separately.
-# An auto-registered default that the pipeline's own step supersedes produces
-# no evidence, so it is not a RAN status -- but it will stand down again on
-# every episode forever, so there is no work in it. Wrapping a built-in under a
-# name of your own is how docs/how-to/enable-built-in-checks.md says to
-# configure one, so reading it as unfinished work made `hflow dataset create`
-# select nothing at all on such a pipeline.
-#
-# SKIPPED is deliberately NOT here, and the distinction is load-bearing rather
-# than pedantic. A step skipped because a critical check quarantined the
-# episode is skipped CONDITIONALLY: retuning that check is the ordinary way to
-# un-quarantine an episode, and the moment it passes, every step that stood
-# aside has real work to do. Folding SKIPPED in here meant an un-quarantined
-# episode never got its labels or its contact sheets on any later pass, while
-# `hflow dataset create` -- whose quarantine rule now passed too -- shipped it
-# as complete. That is why the engine records the two causes as two statuses
-# (:class:`hflow.app.StepNotRun`) instead of one with a free-text reason.
-#
-# ERROR stays excluded for the same reason it is excluded above: a crash is
-# infrastructure, so it is a retry, and a retry is work left to do.
+# Superseded defaults would stand down again. Quarantine skips become
+# outstanding when a revised gate lets the episode through.
 SETTLED_STATUSES: tuple[CheckStatus, ...] = (*RAN_STATUSES, CheckStatus.SUPERSEDED)
 
 
@@ -241,10 +172,12 @@ class Threshold:
 
     key_pattern: str
     comparison: Comparison
-    value: float
+    value: int | float
     across: Aggregation = Aggregation.EVERY_KEY
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "comparison", Comparison(self.comparison))
+        object.__setattr__(self, "across", Aggregation(self.across))
         if not self.key_pattern:
             raise ValueError(
                 "threshold key_pattern must not be empty; it is a glob over "
@@ -273,7 +206,7 @@ class Threshold:
                 f"{self.value}: this comparison would {outcome}"
             )
 
-    def holds(self, measurement: float) -> bool:
+    def holds(self, measurement: int | float) -> bool:
         match self.comparison:
             case Comparison.AT_MOST:
                 return measurement <= self.value
@@ -342,70 +275,44 @@ GateDecision = GateDecided | GateAbstained
 GATE_UNEVALUATED_TAG_PREFIX = "gate-unevaluated:"
 
 
-def evaluate_gate(gate: Gate, measurements: Mapping[str, MeasurementValue]) -> GateDecision:
-    """Fold a gate over one check's measurements. Pure: no episode, no I/O.
+def _compare_measurement(threshold: Threshold, value: MeasurementValue) -> bool | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return threshold.holds(value)
 
-    A gate is a conjunction, and the two outcomes are not symmetric. Rejecting
-    needs only one threshold to fail -- no amount of unread evidence can make a
-    conjunction true once a conjunct is false -- so a reject stands even when
-    other thresholds could not be evaluated. Accepting needs every threshold
-    read, so an unevaluable one abstains rather than passing: otherwise a
-    typo'd key would quietly weaken a gate into approving what it never
-    inspected.
-    """
-    unevaluated: list[str] = []
-    verdict = True
-    # A check computing from ``to_numpy()`` often returns np.int64 or
-    # np.float32, which are not int/float subclasses. The catalog stores them
-    # as their Python values, so read numeric ones the same way here rather
-    # than abstaining. Only integers and floats: a datetime64 or timedelta64
-    # would become an int too (timedelta64 even subclasses np.integer), and
-    # comparing that against a threshold is meaningless. Looked up, not
-    # imported, to keep this module NumPy-free.
+    # Avoid importing NumPy for plain Python gates. timedelta64 is also a NumPy integer.
     numpy = sys.modules.get("numpy")
-    # Extended precision is kept as the NumPy scalar and compared natively:
-    # on Linux x86-64 ``float(np.longdouble(1) + eps)`` rounds back to 1.0, so
-    # converting would accept a value over an ``AT_MOST 1.0`` limit.
-    extended = (numpy.longdouble,) if numpy is not None else ()
+    if numpy is not None:
+        if isinstance(value, numpy.integer) and not isinstance(value, numpy.timedelta64):
+            return threshold.holds(int(value))
+        if isinstance(value, numpy.floating):
+            # item() retains longdouble precision when a Python float would round.
+            return None if numpy.isnan(value) else bool(threshold.holds(value.item()))
+    if isinstance(value, float) and not math.isnan(value):
+        return threshold.holds(value)
+    return None
 
-    def as_python_number(value: MeasurementValue) -> MeasurementValue:
-        if (
-            numpy is not None
-            and isinstance(value, (numpy.integer, numpy.floating))
-            and not isinstance(value, (numpy.timedelta64, *extended))
-        ):
-            return int(value) if isinstance(value, numpy.integer) else float(value)
-        return value
 
+def evaluate_gate(gate: Gate, measurements: Mapping[str, MeasurementValue]) -> GateDecision:
+    """One failed threshold rejects. Acceptance requires every threshold to be evaluable."""
+    unevaluated: list[str] = []
     for threshold in gate.accept_when:
-        matched = [
-            as_python_number(value)
-            for key, value in sorted(measurements.items())
+        comparisons = [
+            _compare_measurement(threshold, value)
+            for key, value in measurements.items()
             if fnmatchcase(key, threshold.key_pattern)
         ]
-        comparable = [
-            value if isinstance(value, extended) else float(value)
-            for value in matched
-            if isinstance(value, (int, float, *extended))
-            and not isinstance(value, bool)
-            and not math.isnan(value)
-        ]
-        # Evaluable only when at least one key matched AND every match held a
-        # real number. Ignoring the odd text or NaN value would evaluate a
-        # partial conjunction and report it as a whole one.
-        if not comparable or len(comparable) != len(matched):
+        if not comparisons or None in comparisons:
             unevaluated.append(threshold.key_pattern)
             continue
-        holds = [threshold.holds(value) for value in comparable]
         match threshold.across:
             case Aggregation.EVERY_KEY:
-                verdict = verdict and all(holds)
+                accepted = all(comparisons)
             case Aggregation.ANY_KEY:
-                verdict = verdict and any(holds)
-    # A failed conjunct settles the conjunction, so reject even while blind to
-    # the rest; only claiming a pass requires having read everything.
-    if not verdict:
-        return GateDecided(verdict=False)
+                accepted = any(comparisons)
+        if not accepted:
+            return GateDecided(verdict=False)
     if unevaluated:
         return GateAbstained(unevaluated_patterns=tuple(unevaluated))
     return GateDecided(verdict=True)

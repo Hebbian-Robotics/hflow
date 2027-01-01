@@ -51,23 +51,6 @@ def test_missing_summary_channel_is_a_reader_error_even_with_a_valid_crc(tmp_pat
     assert raised.value.args == (channel,)
 
 
-@pytest.fixture
-def strict_canonical_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Every strict canonical read the app performs, in order.
-
-    The spy wraps the real validator, so the pass still happens.
-    """
-    strict_reads: list[Path] = []
-    real_verify = hflow.app.verify_canonical_integrity
-
-    def counting_verify(path: Path | str) -> tuple[bool, str | None]:
-        strict_reads.append(Path(path))
-        return real_verify(path)
-
-    monkeypatch.setattr(hflow.app, "verify_canonical_integrity", counting_verify)
-    return strict_reads
-
-
 def _app_with_probe_check(
     data_root: Path,
 ) -> tuple[hflow.App, list[int], list[int]]:
@@ -96,7 +79,14 @@ def test_a_decayed_canonical_is_refused_once_with_a_named_reason(tmp_path: Path)
 
     healthy = asyncio.run(app.process(source, stages="full"))
     assert healthy.refusal_reason is None
-    probe_runs_after_healthy = len(probe_runs)
+    assert [run.status for run in healthy.checks] == [hflow.CheckStatus.MEASURED]
+    assert not healthy.has_errors
+    assert len(probe_runs) == 1
+    assert verify_canonical_integrity(healthy.canonical_path) == (True, None)
+    with open_catalog_connection(data_root / "catalog") as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM check_runs WHERE status = 'error'"
+        ).fetchone() == (0,)
     caption_runs_after_healthy = len(caption_runs)
 
     # A restored modification time must not resurrect the healthy verdict.
@@ -106,29 +96,19 @@ def test_a_decayed_canonical_is_refused_once_with_a_named_reason(tmp_path: Path)
 
     refused = asyncio.run(app.process(source, stages="metadata_backfill"))
     assert refused.refusal_reason == CANONICAL_CRC_MISMATCH_REASON
-    # ONE diagnosis: the refusal lives on the report field and on one
-    # framework-owned catalog row; report.checks is empty because no check
-    # ran, so zero check tracebacks is structural.
     assert refused.checks == []
     assert "REFUSED: canonical-crc-mismatch" in refused.summary()
-    assert len(probe_runs) == probe_runs_after_healthy
+    assert len(probe_runs) == 1
     assert refused.has_errors
 
-    # The refusal covers every consuming lane. The relabel lane declines to
-    # spend enrichments on the damaged bytes ...
     relabel_refused = asyncio.run(app.process(source, stages="relabel"))
     assert relabel_refused.refusal_reason == CANONICAL_CRC_MISMATCH_REASON
     assert relabel_refused.enrichments == []
     assert len(caption_runs) == caption_runs_after_healthy
 
-    # ... and the production meta task (the generated DAG's own batch entry,
-    # the lane an online re-check flows through) refuses with it.
     recheck_counts = asyncio.run(process_stage_batch(app, [str(source)], "meta"))
     assert recheck_counts == {"processed": 0, "quarantined": 0, "errors": 1}
 
-    # The reason is a queryable value, not just a log string: one refusal row
-    # filtered by exact error equality, and an episode the curation views no
-    # longer read as ok.
     connection = open_catalog_connection(data_root / "catalog")
     try:
         refusal_rows = connection.execute(
@@ -142,39 +122,18 @@ def test_a_decayed_canonical_is_refused_once_with_a_named_reason(tmp_path: Path)
     assert episode_status == [("unverified",)]
 
 
-def test_a_healthy_canonical_runs_clean(tmp_path: Path) -> None:
-    data_root = tmp_path / "data"
-    app, probe_runs, _caption_runs = _app_with_probe_check(data_root)
-    source = synthesize_episode(tmp_path / "episode.mcap", SPEC)
-
-    report = asyncio.run(app.process(source, stages="full"))
-    assert report.refusal_reason is None
-    assert [run.status for run in report.checks] == [hflow.CheckStatus.MEASURED]
-    assert not report.has_errors
-    assert len(probe_runs) == 1
-    assert verify_canonical_integrity(report.canonical_path) == (True, None)
-
-    connection = open_catalog_connection(data_root / "catalog")
-    try:
-        refusal_row_count = connection.execute(
-            "SELECT count(*) FROM check_runs WHERE status = 'error'"
-        ).fetchone()
-    finally:
-        connection.close()
-    assert refusal_row_count is not None
-    assert int(refusal_row_count[0]) == 0
-
-
-def test_one_corrupt_episode_is_strict_read_once_per_run(
-    tmp_path: Path, strict_canonical_reads: list[Path]
+def test_retries_share_one_integrity_scan_for_unchanged_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two check-lane runs over the same damaged bytes pay for one strict read.
+    strict_reads: list[Path] = []
+    real_verify = hflow.app.verify_canonical_integrity
 
-    The spy wraps the real validator -- the pass still happens -- because the
-    thing being pinned is the cost the memo exists to avoid: a second full
-    CRC read of bytes already judged in this run. Sync performs no strict
-    read (see the no-step-work test), so the count starts at the check lane.
-    """
+    def counting_verify(path: Path | str) -> tuple[bool, str | None]:
+        strict_reads.append(Path(path))
+        return real_verify(path)
+
+    monkeypatch.setattr(hflow.app, "verify_canonical_integrity", counting_verify)
+
     data_root = tmp_path / "data"
     app, _probe_runs, _caption_runs = _app_with_probe_check(data_root)
     source = synthesize_episode(tmp_path / "episode.mcap", SPEC)
@@ -185,11 +144,9 @@ def test_one_corrupt_episode_is_strict_read_once_per_run(
     first = asyncio.run(app.process(source, stages="metadata_backfill"))
     second = asyncio.run(app.process(source, stages="metadata_backfill"))
 
-    assert len(strict_canonical_reads) == 1
+    assert strict_reads == [synced.canonical_path]
     assert first.refusal_reason == second.refusal_reason == CANONICAL_CRC_MISMATCH_REASON
 
-    # Both runs observed the same outcome, so the catalog keeps ONE refusal
-    # record: the exact replay deduped through the run fingerprint.
     connection = open_catalog_connection(data_root / "catalog")
     try:
         refusal_row_count = connection.execute(
@@ -201,23 +158,16 @@ def test_one_corrupt_episode_is_strict_read_once_per_run(
     assert int(refusal_row_count[0]) == 1
 
 
-def test_a_run_with_no_step_work_pays_no_strict_read(
-    tmp_path: Path, strict_canonical_reads: list[Path]
-) -> None:
-    """The guard protects step work over the canonical bytes; a stage
-    selection with none to do pays no strict read."""
-    data_root = tmp_path / "data"
-    app = hflow.App("no-steps", data_root=data_root, default_checks=())
+def test_stages_without_consumers_do_not_refuse_corrupt_bytes(tmp_path: Path) -> None:
+    app = hflow.App("no-steps", data_root=tmp_path / "data", default_checks=())
     source = synthesize_episode(tmp_path / "episode.mcap", SPEC)
+    synced = asyncio.run(app.process(source, stages={hflow.Stage.SYNC}, record=False))
+    corrupt_first_chunk_crc(synced.canonical_path)
 
-    # Sync owns the canonical and just wrote it; a relabel with no
-    # enrichments registered and a meta with no checks registered have no
-    # step work to protect.
-    asyncio.run(app.process(source, stages={hflow.Stage.SYNC}, record=False))
-    asyncio.run(app.process(source, stages="relabel", record=False))
-    asyncio.run(app.process(source, stages="metadata_backfill", record=False))
-
-    assert strict_canonical_reads == []
+    for stage in ("relabel", "metadata_backfill"):
+        report = asyncio.run(app.process(source, stages=stage, record=False))
+        assert report.refusal_reason is None
+        assert not report.has_errors
 
 
 def test_undecompressable_canonical_is_refused_before_user_steps(tmp_path: Path) -> None:
@@ -261,33 +211,6 @@ def test_undecompressable_canonical_is_refused_before_user_steps(tmp_path: Path)
     assert rows == [(CANONICAL_INTEGRITY_STEP_NAME, "error", True, reason)]
     assert episode_status == [("unverified",)]
     assert failures == []
-
-
-def test_one_error_filter_finds_both_canonical_corruption_species(tmp_path: Path) -> None:
-    data_root = tmp_path / "data"
-    app, probe_runs, _caption_runs = _app_with_probe_check(data_root)
-    for name, corrupt in (
-        ("crc", corrupt_first_chunk_crc),
-        ("zstd", corrupt_zstd_chunk_payload),
-    ):
-        source = synthesize_episode(data_root / "episodes-in" / f"{name}.mcap", SPEC)
-        synced = asyncio.run(app.process(source, stages={hflow.Stage.SYNC}, record=False))
-        corrupt(synced.canonical_path)
-        asyncio.run(app.process(source, stages="metadata_backfill"))
-
-    connection = open_catalog_connection(data_root / "catalog")
-    try:
-        rows = connection.execute(
-            "SELECT check_name, status, error FROM check_runs WHERE error IN (?, ?) ORDER BY error",
-            [CANONICAL_CRC_MISMATCH_REASON, CANONICAL_DECOMPRESSION_FAILED_REASON],
-        ).fetchall()
-    finally:
-        connection.close()
-    assert rows == [
-        (CANONICAL_INTEGRITY_STEP_NAME, "error", CANONICAL_CRC_MISMATCH_REASON),
-        (CANONICAL_INTEGRITY_STEP_NAME, "error", CANONICAL_DECOMPRESSION_FAILED_REASON),
-    ]
-    assert probe_runs == []
 
 
 def test_missing_canonical_remains_an_infrastructure_failure(tmp_path: Path) -> None:

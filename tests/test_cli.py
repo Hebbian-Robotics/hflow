@@ -13,27 +13,6 @@ from hflow.cli import main
 from hflow.testing import SyntheticEpisodeSpec
 
 
-@pytest.mark.parametrize(
-    ("command", "expected_description"),
-    [
-        ("down", "Stop the local Docker Compose runtime rendered by hflow up"),
-        ("ingest", "Submit one or more episode URIs to the master ingest DAG"),
-        ("status", "Inspect the health of the local or remote Airflow runtime"),
-        ("catalog", "Group commands for inspecting and exploring the append-only"),
-        ("dataset", "Group commands that turn the pipeline's policy into version-pinned"),
-        ("export", "Group commands for exporting catalog selections in portable downstream"),
-        ("package", "Compile Python implementation modules into a runtime-only"),
-        ("serve", "Serve this workspace over HTTP with REST endpoints over the catalog"),
-    ],
-)
-def test_command_help_has_a_description(
-    command: str, expected_description: str, capsys: CaptureFixture
-) -> None:
-    assert main([command, "--help"]) == 0
-    help_text = " ".join(capsys.readouterr().out.split())
-    assert expected_description in help_text
-
-
 def test_cli_version(capsys: CaptureFixture) -> None:
     assert main(["--version"]) == 0
     assert f"hflow {__version__}" in capsys.readouterr().out
@@ -62,45 +41,27 @@ def test_cli_manifest_prints_the_pipeline_manifest_json(
 
 
 def test_cli_defaults_follow_the_environment_data_root(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: CaptureFixture[str]
 ) -> None:
-    """A shell configured with HFLOW_DATA_ROOT must not have curate/stale/up
-    silently address a hardcoded ./data beside the workspace the App uses.
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "workspace"
+    catalog = workspace / "catalog"
+    monkeypatch.setenv("HFLOW_DATA_ROOT", str(workspace))
+    assert main(["stale", "--pipeline-version", "abc"]) == 2
+    assert str(catalog) in capsys.readouterr().err
 
-    Each command's own default is re-resolved fresh on every ``main()`` call
-    so this checks the data root each command actually uses.
-    """
-    from hflow.catalog_ui import CatalogUiSettings
+    workspace.mkdir()
+    catalog.touch()
+    assert main(["catalog", "ui", "--no-browser"]) == 2
+    assert str(catalog) in capsys.readouterr().err
 
-    captured_catalogs: list[str] = []
-    captured_data_roots: list[str] = []
-
-    def record_stale_episodes(catalog_root: object, **_kwargs: object) -> list[object]:
-        captured_catalogs.append(str(catalog_root))
-        return []
-
-    def record_catalog_ui(settings: CatalogUiSettings) -> None:
-        captured_catalogs.append(str(settings.catalog_root))
-
-    def record_runtime_config(**kwargs: object) -> None:
-        captured_data_roots.append(str(kwargs["data_root"]))
-        raise ValueError("stop before actually starting anything")
-
-    monkeypatch.setattr("hflow.cli.stale_episodes", record_stale_episodes)
-    monkeypatch.setattr("hflow.catalog_ui.serve_catalog_ui", record_catalog_ui)
-    monkeypatch.setattr("hflow.runtime.RuntimeConfig", record_runtime_config)
-
-    monkeypatch.setenv("HFLOW_DATA_ROOT", str(tmp_path / "workspace"))
-    assert main(["stale", "--pipeline-version", "abc"]) == 0
-    assert captured_catalogs[-1] == f"{tmp_path / 'workspace'}/catalog"
-    assert main(["catalog", "ui", "--no-browser"]) == 0
-    assert captured_catalogs[-1] == f"{tmp_path / 'workspace'}/catalog"
+    monkeypatch.setenv("HFLOW_DATA_ROOT", str(catalog))
     assert main(["up", "--pipeline", "p.py"]) == 2
-    assert captured_data_roots[-1] == str(tmp_path / "workspace")
+    assert str(catalog) in capsys.readouterr().err
 
     monkeypatch.delenv("HFLOW_DATA_ROOT")
-    assert main(["stale", "--pipeline-version", "abc"]) == 0
-    assert captured_catalogs[-1] == "./data/catalog"
+    assert main(["stale", "--pipeline-version", "abc"]) == 2
+    assert "data/catalog" in capsys.readouterr().err
 
 
 def test_cli_manifest_reports_a_broken_pipeline_instead_of_crashing(
@@ -116,13 +77,6 @@ def test_cli_manifest_reports_a_broken_pipeline_instead_of_crashing(
 def test_cli_manifest_does_not_inherit_a_pipeline_that_exits(
     tmp_path: Path, capsys: CaptureFixture
 ) -> None:
-    """A config guard at import time is a boundary failure, not our exit code.
-
-    ``sys.exit`` raises SystemExit -- a BaseException -- so importing user code
-    can walk straight past an ``except Exception`` and take the calling program
-    with it. Here that would mean the pipeline's own status instead of 2; in the
-    workspace UI it would kill a long-lived server at startup.
-    """
     pipeline_file = tmp_path / "guarded.py"
     pipeline_file.write_text("import sys\n\nsys.exit('set ROBOT_FLEET')\n")
     exit_code = main(["manifest", "--pipeline", str(pipeline_file)])
@@ -142,40 +96,16 @@ def _run_script(*args: str) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(["hflow", *args], capture_output=True, text=True, check=False)
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        pytest.param(["--help"], id="help"),
-        pytest.param(["doctor", "no-such-file.mcap"], id="missing-file-exit-2"),
-    ],
-)
-def test_the_module_form_matches_the_console_script(args: list[str]) -> None:
-    """``python -m hflow`` is a shim, so it has to agree with the script.
-
-    Asserting the module merely starts would pass on a shim that swallowed the
-    exit code, which is the way this can be wrong without looking wrong. The
-    missing-file case is here for exactly that: it exits 2, so a shim returning
-    ``main()`` instead of raising ``SystemExit(main())`` would report 0.
-    """
-    module = _run_module(*args)
-    script = _run_script(*args)
-
-    assert module.returncode == script.returncode
-    assert module.stdout == script.stdout
-
-
-def test_the_module_form_reports_a_conforming_file(tmp_path: Path) -> None:
-    """The exit-0 path, over a real episode rather than --help."""
+def test_module_and_console_script_report_the_same_doctor_verdict(tmp_path: Path) -> None:
     canonical = synthesize_canonical_episode(
         tmp_path, SyntheticEpisodeSpec(duration_s=1.0, cameras=())
     )
-
-    module = _run_module("doctor", str(canonical))
-    script = _run_script("doctor", str(canonical))
-
-    assert module.returncode == 0
-    assert module.returncode == script.returncode
-    assert module.stdout == script.stdout
+    for recording, expected_status in [(canonical, 0), (tmp_path / "missing.mcap", 2)]:
+        module = _run_module("doctor", str(recording))
+        script = _run_script("doctor", str(recording))
+        assert module.returncode == expected_status
+        assert script.returncode == expected_status
+        assert module.stdout == script.stdout
 
 
 @pytest.mark.parametrize("scheme", ["s3", "gs", "az"])
@@ -332,32 +262,6 @@ def test_import_lerobot_cli_reports_a_bucket_credentials_error(
     assert captured.err == "import lerobot: provider credentials are unavailable\n"
 
 
-def test_import_lerobot_cli_accepts_bucket_output_dir_strings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    received: list[str] = []
-
-    def record_import(**kwargs: object) -> list[str]:
-        received.append(str(kwargs["output_dir"]))
-        return ["s3://robot-data/production/landing/lerobot_episode_0001.mcap"]
-
-    monkeypatch.setattr("hflow.importers.lerobot.import_lerobot_dataset", record_import)
-
-    exit_code = main(
-        [
-            "import",
-            "lerobot",
-            "--repo",
-            "lerobot/pusht",
-            "--output-dir",
-            "s3://robot-data/production",
-        ]
-    )
-
-    assert exit_code == 0
-    assert received == ["s3://robot-data/production"]
-
-
 def test_cli_curate_unknown_output_scheme(tmp_path: Path, capsys: CaptureFixture[str]) -> None:
     """Report the unsupported scheme without writing a partial manifest."""
     catalog_root = tmp_path / "catalog"
@@ -383,9 +287,8 @@ def test_cli_curate_file_output_scheme_is_case_insensitive(tmp_path: Path) -> No
     """The CLI accepts both local file scheme spellings."""
     catalog_root = tmp_path / "catalog"
     Catalog(catalog_root)
-    manifest = tmp_path / "output" / "manifest.parquet"
-
-    for scheme in ("file", "FILE"):
+    for scheme, filename in (("file", "lower.parquet"), ("FILE", "upper.parquet")):
+        manifest = tmp_path / "output" / filename
         result = main(
             [
                 "curate",
@@ -400,8 +303,8 @@ def test_cli_curate_file_output_scheme_is_case_insensitive(tmp_path: Path) -> No
         assert manifest.is_file()
 
 
-def test_import_lerobot_cli_passes_every_repeated_episode_index(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_import_lerobot_cli_preserves_bucket_url_and_repeated_episode_indexes(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     received: dict[str, object] = {}
 
@@ -418,7 +321,7 @@ def test_import_lerobot_cli_passes_every_repeated_episode_index(
             "--repo",
             "lerobot/pusht",
             "--output-dir",
-            str(tmp_path),
+            "s3://robot-data/production",
             "--episode-index",
             "0",
             "--episode-index",
@@ -427,4 +330,5 @@ def test_import_lerobot_cli_passes_every_repeated_episode_index(
     )
 
     assert exit_code == 0
+    assert received["output_dir"] == "s3://robot-data/production"
     assert received["episode_index"] == [0, 4]

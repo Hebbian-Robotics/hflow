@@ -1,36 +1,7 @@
-"""The episode catalog: append-only Parquet tables under the data root.
+"""Append-only Parquet catalog for local and object-store data roots.
 
-The production warehouse pattern, collapsed to its single-tenant equivalent
-(docs/ARCHITECTURE.md, "Catalog and curation storage"): every ingest appends
-one row per episode plus long-format measurement/observation/tag/interval rows, all as
-plain Parquet files DuckDB (or pandas, or anything) reads directly. No
-services, no database.
-
-Durability idioms honored here:
-
-- **Content-addressed episodes**: ``episode_id`` is a hash of the canonical
-  file's bytes, so re-ingesting an unchanged episode dedupes and a
-  reprocessed episode (new ``pipeline_version``) is a distinct fact.
-- **Create-if-absent appends**: each append writes one Parquet file per table
-  named ``<episode_id>-<run_fingerprint>.parquet``; if the file already
-  exists the append is a no-op. The fingerprint includes the observable
-  outcome and, when it recurs, its predecessor. Consecutive identical
-  outcomes deduplicate; returning to an older outcome appends a new fact.
-- **Append, never overwrite**: re-running a changed check (new
-  ``check_version``) adds new-version rows; curation picks or pins versions.
-
-Tables (subdirectories of the catalog root, one file per append):
-
-The catalog root may live on an object store (``gs://.../catalog``): appends
-become store-native conditional puts and reads sync through the root's local
-mirror (see ``hflow.storage``) -- the idioms above carry over unchanged.
-
-- ``episodes``: identity, stamps, episode/v1 semantics, quarantine state.
-- ``check_runs``: one row per (episode, check) invocation with its status --
-  the coverage denominator, present even when a check produced nothing.
-- ``measurements``: long format, one row per measurement key.
-- ``observations``: long format, one row per field of timestamped evidence.
-- ``tags`` / ``intervals``: as recorded by checks.
+An episodes file commits its dependent tables. Replays repair unfinished
+commits and deduplicate consecutive identical outcomes.
 """
 
 import hashlib
@@ -126,41 +97,26 @@ _FORMAT_MARKER_NAME = "format_version"
 # errors instead of a late database conversion failure.
 _MAX_CATALOG_TIMESTAMP_NS = 2**63 - 1
 
-# The quarantine state rendered as a queryable column by the curation
-# views (curation.py builds both episodes views with it). Declared here
-# because measurement keys are validated against the episodes view's full
-# column list -- the table's columns plus this derived one.
+
 EPISODES_VIEW_STATUS_COLUMN = "status"
 
-# The three values that derived column takes. An episode is 'quarantined' when
-# a critical check returned a False verdict, 'unverified' when a critical check
-# CRASHED and so never produced one, and 'ok' when every critical check that ran
-# answered. The middle value exists because the absence of a verdict used to be
-# spelled the same way as a good one, which made "episodes I have checked for
-# blur" silently include episodes where the blur check never finished (#164).
-#
-# 'unverified' is specifically the ERROR status and not "anything that is not
-# passed". A critical check can also be SKIPPED (the episode was already
-# quarantined upstream) or SUPERSEDED (the pipeline measures the same thing
-# itself); neither is a crash and neither leaves the episode unchecked.
+
 EPISODE_STATUS_OK = "ok"
 EPISODE_STATUS_QUARANTINED = "quarantined"
 EPISODE_STATUS_UNVERIFIED = "unverified"
 
 
-def episode_status_case_sql(*, quarantined_column: str, check_runs_relation: str) -> str:
-    """The canonical status rule as SQL, for one episode relation.
-
-    Every SQL site that renders the status column builds it here, so the wide
-    and narrow curation views and the snapshot export cannot drift apart.
-    ``quarantined_column`` is the stored flag as spelled in the caller's scope
-    (aliased or bare); ``check_runs_relation`` is a check-runs relation already
-    narrowed to one row per (episode, check).
-    """
+def episode_status_case_sql(
+    *, quarantined_column: str, check_runs_relation: str = "check_runs_latest"
+) -> str:
+    """Qualify the outer id so the EXISTS subquery correlates per episode."""
+    episode_alias, _, column_name = quarantined_column.rpartition(".")
+    if not episode_alias or not column_name:
+        raise ValueError("quarantined_column must be qualified by the episode relation's alias")
     return (
         f"CASE WHEN {quarantined_column} THEN '{EPISODE_STATUS_QUARANTINED}' "
         f"WHEN EXISTS (SELECT 1 FROM {check_runs_relation} status_check_runs "
-        f"WHERE status_check_runs.episode_id = {_episode_id_scope(quarantined_column)} "
+        f"WHERE status_check_runs.episode_id = {episode_alias}.episode_id "
         f"AND status_check_runs.critical "
         f"AND status_check_runs.status = '{CheckStatus.ERROR}') "
         f"THEN '{EPISODE_STATUS_UNVERIFIED}' "
@@ -168,28 +124,6 @@ def episode_status_case_sql(*, quarantined_column: str, check_runs_relation: str
     )
 
 
-def _episode_id_scope(quarantined_column: str) -> str:
-    """``episode_id`` qualified by the same alias the caller used for the flag.
-
-    The alias is required. An unqualified ``episode_id`` inside the correlated
-    subquery would bind to the check-runs relation instead of the episode row,
-    making the comparison a tautology and every non-quarantined episode
-    unverified. That failure is silent and total, so it is refused here rather
-    than left for a caller to discover.
-    """
-    alias, separator, _column = quarantined_column.rpartition(".")
-    if not separator:
-        raise ValueError(
-            "quarantined_column must be qualified by the episode relation's alias "
-            f"(got {quarantined_column!r}); an unqualified column would correlate "
-            "the status subquery against itself"
-        )
-    return f"{alias}{separator}episode_id"
-
-
-# Lowercased name -> canonical spelling of every column a measurement key
-# must not claim. Derived from the episodes DDL plus the derived column
-# above, so a new episode column is guarded without touching the check.
 _EPISODES_VIEW_RESERVED_COLUMNS: dict[str, str] = {
     **{
         column.split()[0].lower(): column.split()[0]
@@ -251,23 +185,10 @@ class AppendResult:
 
 
 class QuarantineHistory:
-    """Which episodes the catalog last recorded as quarantined, read once.
+    """Lazily snapshot quarantined episodes once per stage batch.
 
-    The labels and media stages gate on this per episode, and the ``episodes``
-    table is append-only with one parquet file per append -- so asking it one
-    episode at a time costs one scan of a file set that grows with the corpus,
-    per episode, plus one bucket-mirror sync each. Reading every quarantined
-    episode in a single pass makes a whole stage batch pay that once.
-
-    Scope is deliberately the batch, not the process: the snapshot is taken
-    when the first lookup arrives, which is what the gate wants. The meta
-    stage that decides quarantine has already finished by the time labels or
-    media reads it, and the rows a stage appends for its own episodes as it
-    runs cannot change another episode's answer.
-
-    Only quarantined episodes are held. A clean episode and an unknown one
-    lead the gate to the same decision -- proceed -- so carrying the rest of
-    the corpus in memory would be paying to learn nothing.
+    A clean episode and an unknown episode both proceed. Holding only
+    quarantined episodes avoids repeated corpus scans and mirror syncs.
     """
 
     def __init__(self, catalog_root: "Path | str | StorageRoot") -> None:
@@ -352,26 +273,7 @@ def content_episode_id(canonical_path: Path) -> str:
 def _normalized_measurements(
     check_name: str, measurements: dict[str, MeasurementValue]
 ) -> dict[str, MeasurementValue]:
-    """Coerce NumPy scalars to Python scalars; refuse anything else loudly.
-
-    A non-finite float is refused here too, after the coercion so that
-    ``np.float64("nan")`` is caught as well: NaN compares false against every
-    threshold and its complement at once, so storing one drops the episode
-    from both sides of a cut while the key still claims to be measured.
-
-    An empty or whitespace-only key is refused as well: the wide view pivots
-    every key into a column, so an empty key becomes a column whose name is
-    the SQL expression that produced it -- a queryable surface with no name
-    a person would write and no rename path (docs/CATALOG.md, "Naming
-    measurement keys"). Refusing it here means nothing has been written yet.
-
-    Real check code returns NumPy scalars (np.mean(), indexing, np.bool_
-    verdicts), and only np.float64 subclasses a Python type -- the rest used
-    to fall through every storage branch into all-NULL value columns while
-    the key still landed. Coercion happens here, before anything consumes
-    the values, so one np.float32(0.4) and float(0.4) outcome fingerprints
-    and stores identically instead of splitting into two runs.
-    """
+    """Normalize values before fingerprinting so equivalent scalars deduplicate."""
     return _normalized_scalar_values(
         owner_description=f"check {check_name!r}",
         values=measurements,
@@ -392,9 +294,6 @@ def _normalized_scalar_values(
     """Normalize the typed scalar map shared by measurements and observations."""
     normalized: dict[str, MeasurementValue] = {}
     for key, value in values.items():
-        # Before the value checks: the key is wrong independently of what it
-        # holds, and reporting the value first would send a check author to
-        # fix a NaN only to hit the real problem on the next run.
         if not isinstance(key, str):
             raise ValueError(
                 f"{owner_description} set a {key_kind} key as {type(key).__name__}: "
@@ -422,29 +321,10 @@ def _normalized_scalar_values(
 
 
 def _normalized_intervals(check_name: str, intervals: list[Interval]) -> list[Interval]:
-    """Validate the label, coerce NumPy scalar bounds to ints, refuse the rest.
-
-    A user check computing segment boundaries from ``channel.to_numpy()``
-    gets ``np.int64`` bounds from plain indexing, and those reach the run
-    fingerprint without the by-hand ``int(...)`` every built-in applies. Like
-    measurements, they are coerced here, before the fingerprint, so
-    ``np.int64(5)`` and ``5`` describe one interval and hash to one outcome
-    instead of splitting the run. A bound is nanoseconds and an ``int``: a
-    float bound (``np.float64(5.0).item()`` included) is not a timestamp and
-    is refused, naming the check and which bound.
-    """
+    """Normalize integer bounds before hashing. Equal bounds represent an instant."""
     normalized: list[Interval] = []
     for interval in intervals:
-        # The label first: the bound errors below interpolate it, and it
-        # reaches the run fingerprint, where it is sorted against the other
-        # intervals' labels. A non-string only meets one when two intervals
-        # share both bounds, so the TypeError it raises there fires on some
-        # corpora and not others, several frames from the check that caused
-        # it and naming neither the check nor the field.
-        #
-        # Empty is the dataclass default and stays legal. Padding is refused
-        # for the reason an observation id is: both are stored verbatim, so
-        # " freeze " and "freeze" would be two labels for one thing.
+        # Fingerprinting compares labels when two intervals share both bounds.
         label = interval.label
         if not isinstance(label, str):
             raise ValueError(
@@ -463,9 +343,6 @@ def _normalized_intervals(check_name: str, intervals: list[Interval]) -> list[In
             value = getattr(interval, bound_name)
             if isinstance(value, np.generic):
                 value = value.item()
-            # bool subclasses int, so True satisfies the test below and would
-            # store as 1 nanosecond. Excluded explicitly, the same way the port
-            # and measurement boundaries do it.
             if not isinstance(value, int) or isinstance(value, bool):
                 raise ValueError(
                     f"check {check_name!r} set interval {bound_name} as "
@@ -479,10 +356,6 @@ def _normalized_intervals(check_name: str, intervals: list[Interval]) -> list[In
             bounds[bound_name] = value
         start_ns = bounds["start_ns"]
         end_ns = bounds["end_ns"]
-        # The label, because a check emitting many intervals is otherwise a
-        # needle in a haystack: the bounds alone do not say which one is wrong.
-        # end_ns == start_ns is allowed on purpose -- an instant is a real thing
-        # to record, and only end_ns < start_ns is nonsense.
         if start_ns < 0 or end_ns < 0:
             raise ValueError(
                 f"check {check_name!r} set a negative bound on interval {interval.label!r} "
@@ -673,6 +546,14 @@ def _run_fingerprint(
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
+def _scalar_columns(value: MeasurementValue) -> tuple[float | None, str | None, bool | None]:
+    if isinstance(value, bool):
+        return None, None, value
+    if isinstance(value, str):
+        return None, value, None
+    return float(value), None, None
+
+
 def _insert_dependent_rows(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -705,13 +586,6 @@ def _insert_dependent_rows(
             ],
         )
         for key, value in row.measurements.items():
-            value_double = (
-                float(value)
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-                else None
-            )
-            value_text = value if isinstance(value, str) else None
-            value_bool = value if isinstance(value, bool) else None
             connection.execute(
                 "INSERT INTO measurements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
@@ -720,21 +594,12 @@ def _insert_dependent_rows(
                     row.check_name,
                     row.check_version,
                     key,
-                    value_double,
-                    value_text,
-                    value_bool,
+                    *_scalar_columns(value),
                     recorded_at,
                 ],
             )
         for observation in row.observations:
             for key, value in observation.values.items():
-                value_double = (
-                    float(value)
-                    if isinstance(value, (int, float)) and not isinstance(value, bool)
-                    else None
-                )
-                value_text = value if isinstance(value, str) else None
-                value_bool = value if isinstance(value, bool) else None
                 connection.execute(
                     "INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [
@@ -745,9 +610,7 @@ def _insert_dependent_rows(
                         observation.observation_id,
                         observation.timestamp_ns,
                         key,
-                        value_double,
-                        value_text,
-                        value_bool,
+                        *_scalar_columns(value),
                         recorded_at,
                     ],
                 )
@@ -907,22 +770,11 @@ class Catalog:
         execution_id: str | None,
         time_bounds: EpisodeTimeBounds | None,
     ) -> AppendResult:
-        # One stored representation of "no orchestrator". A blank arrives
-        # easily from an adapter reading its own environment
-        # (``os.environ.get("RUN_ID", "")``), and storing it verbatim would
-        # leave NULL and '' both meaning unorchestrated, so an IS NULL query
-        # would miss rows and a filter could match a value naming nothing.
-        # Blank-or-whitespace only: any other id is stored VERBATIM, because
-        # it has to compare equal to what the orchestrator's own API reports.
         if orchestrator_run_id is not None and not orchestrator_run_id.strip():
             orchestrator_run_id = None
         if execution_id is not None and not execution_id.strip():
             raise ValueError("execution_id must be non-empty when supplied")
         episode_id = known_episode_id or content_episode_id(canonical_path)
-        # One normalized shape feeds every consumer below -- the run
-        # fingerprint, the replay repair pass, and the dependent-table
-        # inserts. Normalizing any later would let np.float32(0.4) and
-        # float(0.4) hash as two outcomes while storing NULL columns.
         check_rows = [
             replace(
                 row,
@@ -962,12 +814,7 @@ class Catalog:
             )
             file_stem = f"{episode_id}-{run_fingerprint}"
 
-            # Create-if-absent: the episodes file is written last (manifest-last,
-            # in miniature), so its existence proves the whole append completed.
-            # A replay is also the retry lane for #51's residual crash window (a
-            # winner that died between creating episodes and force-aligning the
-            # dependents), so it reconciles dependent recorded_at before
-            # returning instead of trusting the previous attempt blindly.
+            # The winner can crash between committing episodes and repairing dependents.
             if self.location.exists(f"episodes/{file_stem}.parquet"):
                 self._reconcile_replayed_append(
                     append_connection,
@@ -1024,19 +871,7 @@ class Catalog:
                 recorded_at=recorded_at,
             )
 
-            # Build every table file locally first, then store dependents
-            # before the episodes file (see above). store_file_if_absent is
-            # atomic in both modes: rename-into-place locally, a conditional
-            # put (PutMode::Create) on a bucket.
-            #
-            # A dependent's create-if-absent can lose to either a genuinely
-            # stale file (a crashed earlier append -- its episodes file never
-            # landed, or we would have returned written=False above) or a
-            # LIVE concurrent racer appending the identical outcome right
-            # now: those two cases are indistinguishable from here (both
-            # look like "the dependent exists, episodes doesn't"), so a
-            # dependent that loses here is deliberately left alone instead
-            # of guessed at -- see the repair pass below.
+            # A pre-existing dependent can belong to a concurrent writer or a crashed one.
             with tempfile.TemporaryDirectory(prefix="hflow-catalog-append-") as staging_name:
                 staging_dir = Path(staging_name)
                 for table_name in _TABLE_NAMES:
@@ -1131,25 +966,10 @@ class Catalog:
         run_fingerprint: str,
         check_rows: Sequence[CheckRunRow],
     ) -> None:
-        """Heal dependents a crashed repair pass left behind (#51's residual).
+        """Align stale dependents with their immutable episode commit timestamp.
 
-        The episodes file's ``recorded_at`` is the one trustworthy timestamp
-        of a completed append: its create-if-absent is the atomic commit. A
-        winner that crashed between creating it and force-aligning the
-        dependents leaves dependent tables carrying a different (stale)
-        ``recorded_at``; replays used to early-return without ever revisiting
-        them, so the per-table "latest" rankings could stitch rows from two
-        different runs together. A replay holds content identical in every
-        fingerprinted column by construction -- the run fingerprint hashes
-        the check outcomes (``duration_s``, attempt wall clock, is
-        deliberately excluded and may differ) -- so it can safely rebuild any
-        disagreeing dependent with the committed timestamp. ``publish`` is an
-        atomic replace, and every repairer writes the same identity content
-        with the same committed ``recorded_at``, so concurrent replays
-        converge instead of fighting.
-
-        Verified stems are memoized per process: a replay pays this pass's
-        dependent file reads at most once per occurrence.
+        Concurrent retries reproduce the same fingerprinted content. Attempt
+        duration may differ because it does not participate in the identity.
         """
         memo_key = (str(self.location), file_stem)
         if memo_key in _reconciled_append_stems:
@@ -1168,10 +988,6 @@ class Catalog:
             "SELECT count(*) FROM committed_timestamp"
         ).fetchone() or (0,)
         if committed_count == 0:
-            # append_episode always inserts exactly one episodes row and
-            # publishes atomically, so a zero-row episodes file is not a
-            # state this system produces -- refuse loudly rather than
-            # silently skipping reconciliation against a corrupt marker.
             raise ValueError(
                 f"catalog file episodes/{file_stem}.parquet exists but holds no rows -- "
                 "the append commit marker is corrupt, so dependent tables cannot be "
@@ -1185,9 +1001,6 @@ class Catalog:
             try:
                 dependent_file = self.location.fetch(dependent_key)
             except FileNotFoundError:
-                # Dependents are stored before episodes, so this should
-                # not happen; if it somehow did, rebuilding it is the
-                # correct healing move either way.
                 stale_table_names.append(table_name)
                 continue
             dependent_pattern = quote_sql_string(exact_path_pattern(dependent_file))

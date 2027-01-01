@@ -34,16 +34,12 @@ HFlow reads and writes standard MCAP. The
 camera video, state streams, metadata, and provenance remain together while
 common readers still work unmodified.
 
-The transform encodes JPEG and PNG camera images as H.264 in protobuf
-`foxglove.CompressedVideo` messages. Existing [H.264 streams](./FORMAT.md#in-band-video)
-keep their protobuf or ROS 2 CDR encoding. HFlow can prepend a missing
-access-unit delimiter without re-encoding the video. Check the
-[input requirements](./how-to/write-a-converter.md#required-input-contract)
-before ingest. Run `hflow doctor` on the canonical output.
-
-Non-camera messages retain their schemas, encodings and payloads. Topic
-names and MCAP log and publish times stay unchanged unless you configure
-topic mappings or clock offsets.
+See the [input contract](./how-to/write-a-converter.md#required-input-contract)
+for accepted camera encodings and the [in-band video rules](./FORMAT.md#in-band-video)
+for when ingest can preserve H.264 without re-encoding. Use the
+[video importer](./how-to/run-embedded-workers.md#import-a-video-before-processing)
+or [LeRobot importer](./how-to/import-lerobot-v3.md) to prepare other sources.
+Run `hflow doctor` on the canonical output.
 
 ## Airflow is the scheduled runtime, not the programming model
 
@@ -106,6 +102,6 @@ choose a model's tensor layout, batch sampler, augmentation policy, or training
 framework. Those choices vary by model and belong in a downstream converter or
 dataloader.
 
-The [memory-mapped manifest recipe](./how-to/load-manifest-mmap.md) shows how a
-large training job can consume the delivered manifest without turning HFlow
-into a training framework.
+Use the [memory-mapped manifest recipe](./how-to/load-manifest-mmap.md)
+for large selections. The [LeRobot workflow](../examples/lerobot/workflow.py)
+shows how to convert a curated selection back to a training format.

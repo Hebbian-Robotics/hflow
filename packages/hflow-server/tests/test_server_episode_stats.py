@@ -62,24 +62,6 @@ def _build_stats_workspace(tmp_path: Path) -> Path:
 def test_the_orchestrator_run_filter_narrows_the_distributions_too(
     stats_api: TestClient,
 ) -> None:
-    """The listing and its distributions must describe the SAME rows.
-
-    ``parse_episode_list_filters`` owns that pairing for both endpoints, so
-    this pins the claim rather than trusting the shared dependency: a filter
-    that reached the listing alone would draw a sidebar describing episodes
-    the table is not showing.
-
-    Asserted as NARROWING, over a run that recorded some episodes of each
-    task. Filtering to nothing would also pass an ignored filter through the
-    degenerate-column rules, which drop every column once no row survives,
-    leaving nothing to make an assertion about.
-    """
-    unfiltered = _columns_by_name(stats_api.get("/api/v1/episodes/stats").json())
-    assert unfiltered["task"]["values"] == [
-        {"value": "fold", "count": 4},
-        {"value": "pour", "count": 2},
-    ]
-
     response = stats_api.get(
         "/api/v1/episodes/stats", params={"orchestrator_run_id": STATS_ORCHESTRATOR_RUN_ID}
     )
@@ -102,9 +84,9 @@ def test_an_unrecorded_run_leaves_the_distributions_empty(stats_api: TestClient)
     assert response.json()["columns"] == []
 
 
-@pytest.fixture()
-def stats_api(tmp_path: Path, unbuilt_assets_dir: Path) -> TestClient:
-    data_root = _build_stats_workspace(tmp_path)
+@pytest.fixture(scope="module")
+def stats_api(tmp_path_factory: pytest.TempPathFactory, unbuilt_assets_dir: Path) -> TestClient:
+    data_root = _build_stats_workspace(tmp_path_factory.mktemp("episode-stats"))
     settings = ServerSettings(data_root=str(data_root), assets_dir=unbuilt_assets_dir)
     return TestClient(create_app(settings))
 
@@ -144,17 +126,14 @@ def test_stats_shapes_numeric_histograms_and_categorical_top_values(
         "carol": 2,
     }
 
-
-def test_stats_skips_degenerate_columns(stats_api: TestClient) -> None:
-    column_names = set(_columns_by_name(stats_api.get("/api/v1/episodes/stats").json()))
-    # All-unique (id-like) columns are not distributions.
-    assert "episode_id" not in column_names
-    assert "uri" not in column_names
-    # Single-valued columns carry no information under these episodes.
-    assert "success" not in column_names
-    assert "pipeline_version" not in column_names
-    assert "schema_version" not in column_names
-    assert "status" not in column_names
+    assert {
+        "episode_id",
+        "uri",
+        "success",
+        "pipeline_version",
+        "schema_version",
+        "status",
+    }.isdisjoint(columns)
 
 
 def test_stats_respects_the_active_filters(stats_api: TestClient) -> None:

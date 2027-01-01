@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import duckdb
@@ -120,11 +121,15 @@ def test_step_selection_records_only_the_named_step(source_episode: Path, tmp_pa
     def unselected_enrichment(ep: hflow.Episode) -> hflow.EnrichmentResult:
         return hflow.EnrichmentResult(labels={"caption": "not requested"})
 
+    def requested_steps() -> Iterator[str]:
+        asyncio.get_running_loop()
+        yield "selected_check"
+
     report = asyncio.run(
         app.process(
             source_episode,
             stages={hflow.Stage.SYNC, hflow.Stage.META, hflow.Stage.LABELS},
-            step_names={"selected_check"},
+            step_names=requested_steps(),
         )
     )
 

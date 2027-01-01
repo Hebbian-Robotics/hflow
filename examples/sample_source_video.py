@@ -24,20 +24,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--maximum-window-millis", type=int, default=120_000)
-    parser.add_argument("--maximum-frames", type=int, default=16)
+    defaults = SourceFrameSampling()
+    parser.add_argument("--maximum-window-millis", type=int, default=defaults.maximum_window_millis)
+    parser.add_argument("--maximum-frames", type=int, default=defaults.maximum_frames)
     parser.add_argument(
         "--mode",
         type=SourceSamplingMode,
         choices=list(SourceSamplingMode),
-        default=SourceSamplingMode.UNIFORM,
+        default=defaults.mode,
+    )
+    parser.add_argument(
+        "--keyframe-positions",
+        type=float,
+        nargs="+",
+        default=defaults.keyframe_positions,
+        help="Relative positions from 0 to 1 in each window, required for nearest_keyframes",
     )
     arguments = parser.parse_args()
-    settings = SourceFrameSampling(
-        mode=arguments.mode,
-        maximum_frames=arguments.maximum_frames,
-        maximum_window_millis=arguments.maximum_window_millis,
-    )
+    try:
+        settings = SourceFrameSampling(
+            mode=arguments.mode,
+            maximum_frames=arguments.maximum_frames,
+            maximum_window_millis=arguments.maximum_window_millis,
+            keyframe_positions=tuple(arguments.keyframe_positions),
+        )
+    except ValueError as error:
+        parser.error(str(error))
     match probe_video(arguments.source):
         case VideoProperties() as properties:
             windows = plan_source_windows(

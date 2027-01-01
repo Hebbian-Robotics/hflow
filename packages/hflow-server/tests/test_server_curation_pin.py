@@ -133,10 +133,6 @@ def test_pin_names_without_ascii_alphanumerics_fall_back_to_a_slug(
 def test_concurrent_pins_all_land_in_the_registry(
     writable_api: TestClient, writable_workspace: PopulatedWorkspace
 ) -> None:
-    # FastAPI runs these sync endpoints on a threadpool; without a lock around
-    # the sidecar read-modify-write, overlapping pins would drop each other's
-    # acknowledged registry entry and strand parquet files. Fire several at
-    # once and assert every acknowledged pin is registered.
     names = [f"cut-{index}" for index in range(6)]
     with ThreadPoolExecutor(max_workers=len(names)) as pool:
         responses = list(
@@ -147,19 +143,20 @@ def test_concurrent_pins_all_land_in_the_registry(
                 names,
             )
         )
-    acknowledged_ids = set()
     for response in responses:
         assert response.status_code == 200, response.text
-        acknowledged_ids.add(response.json()["id"])
-    assert len(acknowledged_ids) == len(names)
-    registered_ids = {
-        manifest["id"] for manifest in writable_api.get("/api/v1/manifests").json()["manifests"]
+    acknowledged = {
+        response.json()["id"]: response.json()["manifest_path"] for response in responses
     }
-    # No acknowledged pin was silently dropped.
-    assert acknowledged_ids <= registered_ids
-    # And no parquet is stranded (every file on disk has a registry entry).
-    manifest_files = list((writable_workspace.data_root / "manifests").glob("*.parquet"))
-    assert len(manifest_files) == len(names)
+    assert len(acknowledged) == len(names)
+    registered = writable_api.get("/api/v1/manifests").json()["manifests"]
+    assert {entry["id"]: entry["manifest_path"] for entry in registered} == acknowledged
+    manifests = writable_workspace.data_root / "manifests"
+    assert {
+        path.relative_to(writable_workspace.data_root).as_posix()
+        for path in manifests.glob("*.parquet")
+    } == set(acknowledged.values())
+    assert len(set(acknowledged.values())) == len(names)
 
 
 def test_pin_refuses_sql_that_is_not_a_single_select(
@@ -315,19 +312,13 @@ def test_pin_and_preview_agree_on_empty_statements_before_the_query(
     assert pin_response.json()["row_count"] == preview_response.json()["row_count"] == 4
 
 
-def test_pin_accepts_from_first_and_parenthesized_selects(
-    writable_api: TestClient,
-) -> None:
-    # Parallel coverage with preview: the gate used to refuse every query
-    # that didn't start with SELECT or WITH, so FROM-first queries that
-    # preview accepts silently failed pin. They are legal DuckDB SELECTs
-    # that must reach both endpoints consistently.
-    for sql in (
-        "FROM episodes WHERE status = 'ok'",
-        "(SELECT episode_id FROM episodes)",
-        "VALUES (1, 'a'), (2, 'b')",
+def test_pin_and_preview_accept_alternate_select_forms(writable_api: TestClient) -> None:
+    for sql, expected_rows in (
+        ("FROM episodes WHERE status = 'ok'", 3),
+        ("(SELECT episode_id FROM episodes)", 4),
+        ("VALUES (1, 'a'), (2, 'b')", 2),
     ):
-        response = writable_api.post(
-            "/api/v1/curation/pin", json={"sql": sql, "name": f"accepts {sql[:10]}"}
-        )
-        assert response.status_code == 200, response.text
+        preview = writable_api.post("/api/v1/curation/preview", json={"sql": sql})
+        assert preview.status_code == 200, preview.text
+        pinned = _pin(writable_api, name=f"accepts {sql[:10]}", sql=sql)
+        assert preview.json()["row_count"] == pinned["row_count"] == expected_rows

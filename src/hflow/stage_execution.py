@@ -1,20 +1,4 @@
-"""Stage-run semantics: one owner for what every execution backend must do.
-
-The generated Airflow sub-DAGs (``hflow.runtime._templates``) are thin
-callers into this module, so the batch/online lane planning, the pipeline
-loading contract, the per-episode accounting loop, and the error/quarantine
-budgets live in the library rather than inside generated code strings. Any
-other backend that runs the pipeline -- a hosted executor, a different
-scheduler, a plain script -- reuses these functions instead of
-re-implementing semantics by copying template text. (Bundles pin
-``hflow==<renderer's version>``, so a rendered DAG and the library it calls
-can never skew.)
-
-Budget semantics (the mass-failure gates): a run tolerates up to
-``max(8, ceil(1% of total))`` failures of a kind; checks decide quarantine,
-so the quarantine budget applies only in the meta stage, and a run where
-EVERY episode errored always fails regardless of budget.
-"""
+"""Batch planning, execution and failure budgets shared by direct runs and generated DAGs."""
 
 import math
 import os
@@ -33,19 +17,18 @@ from hflow.catalog import QuarantineHistory
 from hflow.stage_planning import (
     EpisodeStagePlan,
     NoCanonicalEpisode,
-    OutstandingStages,
     StageSelection,
     outstanding_steps_for_stage,
 )
 from hflow.step_selection import (
     ALL_REGISTERED_STEPS,
-    AllRegisteredSteps,
+    ProcessSelection,
     RegisteredStepSelection,
     SelectedRegisteredSteps,
     selected_step_names_for_stage,
 )
 from hflow.steps import IngestMode, Stage
-from hflow.storage import LocalStorageRoot, is_bucket_url, parse_storage_root
+from hflow.storage import LocalStorageRoot, StorageRoot, is_bucket_url, parse_storage_root
 from hflow.uri import (
     DataRootRelativeUri,
     parse_data_root_relative_uri,
@@ -72,13 +55,9 @@ class StageBatchCounts(TypedDict):
     errors: int
 
 
-# Where the runtime mounts the user's pipeline directory by default;
-# HFLOW_USER_DIR relocates it on platforms that cannot mount there.
 USER_DIRECTORY_DEFAULT = "/opt/user"
 USER_DIRECTORY_ENVIRONMENT_VARIABLE = "HFLOW_USER_DIR"
 
-# The mass-failure budget: generous enough that a handful of bad episodes
-# never blocks a run, tight enough that systematic failure stays loud.
 RUN_FAILURE_BUDGET_MINIMUM = 8
 RUN_FAILURE_BUDGET_FRACTION = 0.01
 
@@ -94,30 +73,13 @@ def run_failure_budget(total_episodes: int) -> int:
 
 
 def resolve_user_pipeline_path(pipeline_filename: str) -> str:
-    """Where the runtime finds the user's pipeline file.
-
-    Managed platforms cannot always mount ``user/`` at the default location;
-    ``HFLOW_USER_DIR`` relocates it without re-rendering (DEPLOY.md names the
-    per-platform value).
-    """
+    """Resolve the pipeline under the deployment's user directory."""
     user_directory = os.environ.get(USER_DIRECTORY_ENVIRONMENT_VARIABLE) or USER_DIRECTORY_DEFAULT
     return user_directory.rstrip("/") + "/" + pipeline_filename
 
 
 def load_pipeline_application(pipeline_path: str, app_variable: str) -> "App":
-    """Import the user's pipeline file by path and resolve its App.
-
-    This is the execution contract a deployment wraps its isolation around:
-    the file is arbitrary user code, imported (executed) in the user venv,
-    and must expose an ``hflow.App`` under ``app_variable``.
-
-    A thin adapter over :func:`hflow._pipeline_loader.load_pipeline_application`, which
-    owns the loading itself so this path cannot drift from the CLI's and the
-    workspace UI's. The only thing that differs here is the error type: a
-    task boundary has no caller that recovers, so a failure is
-    ``RuntimeError`` rather than the ``ValueError`` the CLI catches to exit 2
-    and the server catches to degrade to an unavailable pipeline page.
-    """
+    """Surface pipeline loading failures as task errors."""
     from hflow._pipeline_loader import load_pipeline_application as load_application
 
     try:
@@ -189,27 +151,11 @@ def resolve_step_names_for_stage(
     )
 
 
-# The spellings a conf flag counts as true. Anything else, including the empty
-# string a cleared trigger-form field sends, is false.
 _TRUE_CONF_SPELLINGS = frozenset({"1", "true", "yes", "on"})
 
 
 def parse_conf_flag(value: object) -> bool:
-    """One trigger-conf boolean, however Airflow happened to render it.
-
-    Lives here for the reason ``mode`` is parsed here: the conf vocabulary has
-    one owner, shared by every execution backend, and a rendered DAG only
-    feeds it values. The two directions fail differently. Reading a true
-    spelling as false costs one wasted run and is obvious. Reading a false
-    spelling as true silently disables whatever the flag was gating, and for
-    ``all_stages`` that means a scheduled re-ingest goes on costing what it
-    cost before there was a filter.
-
-    ``bool()`` on the raw value gets that wrong, which is why this is a
-    function: with ``render_template_as_native_obj`` a native bool arrives as
-    itself, but a hand-typed conf value arrives as text, and every non-empty
-    string is truthy, ``"false"`` included.
-    """
+    """Handle native booleans and form strings such as the truthy string "false"."""
     if isinstance(value, str):
         return value.strip().lower() in _TRUE_CONF_SPELLINGS
     return bool(value)
@@ -223,19 +169,12 @@ def plan_stage_batches(
     data_root: str,
     step_names_by_uri: Mapping[str, Sequence[str]] | None = None,
 ) -> list[PlannedStageBatch]:
-    """Bin-pack uris into staggered batches; ``online`` is one immediate batch.
+    """Group episodes by outstanding steps for the scheduler.
 
-    The online lane is latency-first: one run per episode as it lands -- no
-    batching, no stagger, ``batch_count`` ignored. Returns plain JSON-able
-    dicts because the result crosses task (XCom) boundaries.
-
-    ``step_names_by_uri`` optionally specifies the steps owed by each URI.
-    Episodes that owe the same steps are grouped together into separate
-    batches tagged with ``step_names``.
+    Online groups start immediately. Batch groups split by size and stagger
+    across the entire run, including the boundaries between groups.
     """
     try:
-        # Parse the conf string at this boundary; steps.IngestMode owns the
-        # vocabulary (the master DAG validates against a render-time copy).
         ingest_mode = IngestMode(mode)
     except ValueError:
         raise ValueError(f"unknown mode {mode!r}; valid modes: {', '.join(IngestMode)}") from None
@@ -283,9 +222,8 @@ def plan_stage_batches(
         item_sizes = dict(executor.map(planned_item_size, validated_uris))
 
     all_planned: list[PlannedStageBatch] = []
-    current_delay_s = 0.0
     for steps, group_uris in uris_by_steps.items():
-        group_item_sizes = {u: item_sizes[u] for u in group_uris}
+        group_item_sizes = {uri: item_sizes[uri] for uri in group_uris}
         group_batch_count = (
             int(batch_count)
             if batch_count is not None
@@ -294,17 +232,15 @@ def plan_stage_batches(
         planned = plan_batches(
             group_item_sizes,
             batch_count=group_batch_count,
-            stagger_interval_s=DEFAULT_STAGGER_INTERVAL_S,
         )
         for batch in planned:
             batch_dict: PlannedStageBatch = {
                 "items": list(batch.items),
-                "start_delay_s": current_delay_s,
+                "start_delay_s": len(all_planned) * DEFAULT_STAGGER_INTERVAL_S,
             }
             if steps:
                 batch_dict["step_names"] = list(steps)
             all_planned.append(batch_dict)
-            current_delay_s += DEFAULT_STAGGER_INTERVAL_S
     return all_planned
 
 
@@ -315,86 +251,51 @@ async def process_stage_batch(
     orchestrator_run_id: str | None = None,
     *,
     step_names: Iterable[str] | None = None,
-    _registered_step_selection: RegisteredStepSelection | None = None,
-    _failed_uris: set[str] | None = None,
 ) -> StageBatchCounts:
-    """Run one stage over every episode in a batch, counting outcomes.
+    """Count per-episode failures without blocking other recordings.
 
-    Per-episode crashes are counted as errors, never batch-fatal; the budget
-    gates apply the run budget to the tallies, so mass failure stays loud
-    while a stray bad episode never blocks a run.
-
-    ``orchestrator_run_id`` is recorded on every episode this batch appends,
-    so the catalog can be asked which orchestrated run produced a row.
-
-    ``step_names`` optionally limits this stage to named registered steps.
-    It remains keyword-only because a scheduler crossing a serialization
-    boundary should name the filter it is applying, not depend on argument
-    position. ``None`` preserves complete-stage execution.
-
-    Named for the ROLE, not for Airflow, because this module is the one owner
-    of run semantics across execution backends and nothing here should have to
-    change to serve a second one. Whatever scheduled the work supplies its own
-    identifier for the attempt and this records it verbatim; the generated
-    Airflow DAGs hand over ``{{ run_id }}``, and a different backend would
-    hand over whatever it calls the same thing. Optional, so a caller with no
-    orchestrator at all (the dev loop, a bare script) keeps working and
-    records NULL.
+    The orchestrator run ID links catalog rows and failed attempts to the
+    same run. A missing ID denotes an unscheduled run.
     """
-    # Stage(stage_name) parses the conf string at this boundary: an unknown
-    # stage is a loud ValueError before any episode is touched.
     stage = Stage(stage_name)
-    if _registered_step_selection is not None:
-        if step_names is not None:
-            raise TypeError("step_names and _registered_step_selection cannot both be provided")
-        registered_step_selection = _registered_step_selection
-    elif step_names is None:
-        registered_step_selection = ALL_REGISTERED_STEPS
-    else:
-        registered_step_selection = resolve_step_selection(application, step_names, {stage})
+    counts, _ = await _run_stage_batch(
+        application,
+        uris,
+        stage,
+        resolve_step_selection(application, step_names, {stage}),
+        orchestrator_run_id,
+    )
+    return counts
+
+
+async def _run_stage_batch(
+    application: "App",
+    uris: Sequence[str],
+    stage: Stage,
+    registered_step_selection: RegisteredStepSelection,
+    orchestrator_run_id: str | None,
+) -> tuple[StageBatchCounts, set[str]]:
+    selection = ProcessSelection(frozenset({stage}), registered_step_selection)
+    failed_uris: set[str] = set()
     data_root = str(application.data_root)
     counts: StageBatchCounts = {"processed": 0, "quarantined": 0, "errors": 0}
-    # The labels and media gates read the episode's cataloged quarantine
-    # state; opening that reader once per batch rather than once per episode
-    # is the difference between one mirror sync and one per episode. Stages
-    # that decide quarantine themselves never read it.
+    # Bucket history synchronizes the catalog mirror once per batch.
     async with blocking_context(
-        _batch_quarantine_history(
-            application,
-            stage,
-            preserve_existing_quarantine=isinstance(
-                registered_step_selection, SelectedRegisteredSteps
-            ),
-        )
+        _batch_quarantine_history(application.workspace.catalog_root, selection)
     ) as quarantine_history:
         for uri in uris:
             try:
                 episode_reference = resolve_episode_reference(
                     data_root, parse_data_root_relative_uri(str(uri))
                 )
-                if isinstance(registered_step_selection, AllRegisteredSteps):
-                    report = await application.process(
-                        episode_reference,
-                        record=True,
-                        stages={stage},
-                        quarantine_history=quarantine_history,
-                        orchestrator_run_id=orchestrator_run_id,
-                    )
-                else:
-                    report = await application.process(
-                        episode_reference,
-                        record=True,
-                        stages={stage},
-                        _registered_step_selection=registered_step_selection,
-                        quarantine_history=quarantine_history,
-                        orchestrator_run_id=orchestrator_run_id,
-                    )
+                report = await application._process_selected(
+                    episode_reference,
+                    selection,
+                    quarantine_history=quarantine_history,
+                    orchestrator_run_id=orchestrator_run_id,
+                )
             except Exception as error:
                 traceback.print_exc()
-                # A source that never canonicalized has no catalog row to be,
-                # so without this the only trace of it is this traceback in
-                # whatever log happened to be watching -- and the in-process
-                # executor has no Airflow task log behind it at all.
                 await run_blocking(
                     _record_failure_quietly,
                     application,
@@ -404,22 +305,16 @@ async def process_stage_batch(
                     orchestrator_run_id=orchestrator_run_id,
                 )
                 counts["errors"] += 1
-                if _failed_uris is not None:
-                    _failed_uris.add(str(uri))
+                failed_uris.add(str(uri))
                 continue
             if report.has_errors:
-                # app.process collects per-step diagnostics for the dev loop
-                # and catalog, so step failures are explicit report outcomes
-                # rather than escaping exceptions. They still count against
-                # the runtime's infrastructure-error budget.
                 counts["errors"] += 1
-                if _failed_uris is not None:
-                    _failed_uris.add(str(uri))
+                failed_uris.add(str(uri))
             elif report.quarantined:
                 counts["quarantined"] += 1
             else:
                 counts["processed"] += 1
-    return counts
+    return counts, failed_uris
 
 
 @dataclass(frozen=True)
@@ -428,11 +323,6 @@ class StageOutcome:
 
     stage: Stage
     counts: StageBatchCounts
-    # Episodes the planner left out because the catalog already records this
-    # stage's steps as settled at their current versions. Reported rather than
-    # merely subtracted: a stage that quietly processed 3 of 400 episodes looks
-    # identical to a stage that was handed 3 episodes, and the difference is
-    # the whole reason to trust the number.
     skipped_as_current: int = 0
 
 
@@ -445,53 +335,16 @@ async def run_stages_directly(
     orchestrator_run_id: str | None = None,
     step_names: Iterable[str] | None = None,
 ) -> list[StageOutcome]:
-    """Run the stage graph in this process, with the runtime's own semantics.
+    """Run stages in dependency order with a separate budget for each stage.
 
-    The no-scheduler backend: the same per-episode accounting and the same
-    mass-failure budgets the generated DAGs apply, minus the scheduler. Nobody
-    should reimplement the loop, which is why this lives beside
-    :func:`process_stage_batch` rather than in the CLI -- a hand-rolled
-    ``for uri in uris: app.process(uri)`` silently drops the budgets, and a
-    run that quarantined half its input would then report success.
-
-    Lane planning is deliberately absent. Bin-packing and staggered starts
-    exist to spread work over workers that run concurrently; here there is one
-    process, so every episode is one batch and a stagger would be pure delay.
-
-    Stages run in stage-graph order (sync, then meta, then labels, then
-    media), and each stage's gate applies before the next begins -- so a
-    corpus that fails the error budget in ``sync`` never spends an ffmpeg
-    decode pass on ``meta``. The budgets themselves are per-stage exactly as
-    in the sub-DAGs: the quarantine budget only in ``meta``, because checks
-    are what decide quarantine.
-
-    Under the default :attr:`StageSelection.OUTSTANDING`, every stage after
-    ``sync`` runs on only the episodes whose steps the catalog does not already
-    record as settled at their current versions -- so re-ingesting an unchanged
-    corpus costs one source hash per episode instead of a decode pass and a
-    contact sheet. The plan is built from what ``sync`` just recorded, which is
-    why it is computed here between the stages rather than by the caller before
-    them; :mod:`hflow.stage_planning` explains why the ordering is what makes
-    it sound. Planning is skipped entirely when ``sync`` is not among the
-    stages, because then nothing has re-established which episode each
-    recording currently is, and a stale answer would skip real work.
-
-    The per-stage budgets apply to what each stage actually ran. That is the
-    honest denominator: a stage handed four outstanding episodes out of four
-    hundred should fail loudly when all four error, and it does.
-
-    ``step_names`` optionally selects registered steps across the enabled
-    stages. The selection is validated once before any source is touched and
-    partitioned by stage for execution. Unselected steps produce no outcomes
-    and remain outstanding in the catalog.
+    Plan only after sync establishes the current episode identities. Backfills
+    without sync run as requested. Only attempted episodes count toward the
+    failure budget, so even a small outstanding batch can fail a large run.
     """
     enabled_stages = set(stages)
     ordered_stages = [stage for stage in Stage if stage in enabled_stages]
     registered_step_selection = resolve_step_selection(application, step_names, enabled_stages)
     stage_by_step_name = application._registered_step_stages()
-
-    def selected_names_for_stage(stage: Stage) -> frozenset[str] | None:
-        return selected_step_names_for_stage(registered_step_selection, stage, stage_by_step_name)
 
     plan_against_catalog = selection is StageSelection.OUTSTANDING and Stage.SYNC in enabled_stages
 
@@ -500,12 +353,21 @@ async def run_stages_directly(
     sync_failed_uris: set[str] = set()
     for stage in ordered_stages:
         skipped_as_current = 0
-        stage_step_names = selected_names_for_stage(stage)
+        stage_step_names = selected_step_names_for_stage(
+            registered_step_selection, stage, stage_by_step_name
+        )
+        uris_by_selection: dict[RegisteredStepSelection, list[str]] = {}
         if stage is not Stage.SYNC and stage_step_names == frozenset():
-            # Explicitly unselected is not the same fact as already current.
-            stage_uris = []
+            # Explicitly unselected steps are not counted as already current.
+            pass
         elif stage is Stage.SYNC or not plan_against_catalog:
-            stage_uris = list(uris)
+            if uris:
+                requested = (
+                    ALL_REGISTERED_STEPS
+                    if stage_step_names is None
+                    else SelectedRegisteredSteps(stage_step_names)
+                )
+                uris_by_selection[requested] = list(uris)
         else:
             if plans is None:
                 plans = await run_blocking(
@@ -516,71 +378,27 @@ async def run_stages_directly(
                     registered_step_selection,
                     failed_sync_uris=sync_failed_uris,
                 )
-            stage_uris = []
             for uri in uris:
-                match plans[str(uri)]:
-                    case OutstandingStages(stages=planned_stages):
-                        if stage in planned_stages:
-                            stage_uris.append(str(uri))
-                        else:
-                            skipped_as_current += 1
-                    case NoCanonicalEpisode():
-                        # Sync failed on this recording. It is already counted
-                        # and classified as that stage's failure, so it is
-                        # neither run here nor reported as up to date.
-                        pass
-        # A stage with nothing to do is skipped outright rather than handed an
-        # empty batch: the batch path opens a catalog reader for its quarantine
-        # gate, which on a bucket workspace means syncing the catalog mirror to
-        # answer a question about no episodes.
-        counts: StageBatchCounts = {"processed": 0, "quarantined": 0, "errors": 0}
-        if stage_uris:
-            if stage is not Stage.SYNC and plan_against_catalog and plans is not None:
-                uris_by_steps: dict[tuple[str, ...], list[str]] = {}
-                for uri in stage_uris:
-                    plan = plans[str(uri)]
-                    if isinstance(plan, OutstandingStages):
-                        steps_for_stage = outstanding_steps_for_stage(
-                            plan, stage, stage_by_step_name
-                        )
-                    else:
-                        steps_for_stage = ()
-                    uris_by_steps.setdefault(steps_for_stage, []).append(str(uri))
+                plan = plans[str(uri)]
+                if isinstance(plan, NoCanonicalEpisode):
+                    continue
+                if stage not in plan.stages:
+                    skipped_as_current += 1
+                    continue
+                steps = outstanding_steps_for_stage(plan, stage, stage_by_step_name)
+                pending = SelectedRegisteredSteps(frozenset(steps))
+                uris_by_selection.setdefault(pending, []).append(str(uri))
 
-                for steps, group_uris in uris_by_steps.items():
-                    group_selection = (
-                        SelectedRegisteredSteps(frozenset(steps))
-                        if steps
-                        else (
-                            ALL_REGISTERED_STEPS
-                            if stage_step_names is None
-                            else SelectedRegisteredSteps(stage_step_names)
-                        )
-                    )
-                    batch_counts = await process_stage_batch(
-                        application,
-                        group_uris,
-                        stage.value,
-                        orchestrator_run_id=orchestrator_run_id,
-                        _registered_step_selection=group_selection,
-                        _failed_uris=sync_failed_uris if stage is Stage.SYNC else None,
-                    )
-                    counts["processed"] += batch_counts["processed"]
-                    counts["quarantined"] += batch_counts["quarantined"]
-                    counts["errors"] += batch_counts["errors"]
-            else:
-                counts = await process_stage_batch(
-                    application,
-                    stage_uris,
-                    stage.value,
-                    orchestrator_run_id=orchestrator_run_id,
-                    _registered_step_selection=(
-                        ALL_REGISTERED_STEPS
-                        if stage_step_names is None
-                        else SelectedRegisteredSteps(stage_step_names)
-                    ),
-                    _failed_uris=sync_failed_uris if stage is Stage.SYNC else None,
-                )
+        counts: StageBatchCounts = {"processed": 0, "quarantined": 0, "errors": 0}
+        for batch_selection, batch_uris in uris_by_selection.items():
+            batch_counts, failed_uris = await _run_stage_batch(
+                application, batch_uris, stage, batch_selection, orchestrator_run_id
+            )
+            if stage is Stage.SYNC:
+                sync_failed_uris.update(failed_uris)
+            counts["processed"] += batch_counts["processed"]
+            counts["quarantined"] += batch_counts["quarantined"]
+            counts["errors"] += batch_counts["errors"]
         outcomes.append(
             StageOutcome(stage=stage, counts=counts, skipped_as_current=skipped_as_current)
         )
@@ -609,7 +427,7 @@ def _plan_after_sync(
     that were actually written, and re-keying the answer back to the uri is
     what keeps the caller from having to know any of that.
     """
-    from hflow.stage_planning import NoCanonicalEpisode, plan_outstanding_stages
+    from hflow.stage_planning import _plan_selected_stages
 
     failed_sync_uri_set = {str(uri) for uri in failed_sync_uris}
     data_root = str(application.data_root)
@@ -630,11 +448,10 @@ def _plan_after_sync(
     successful_identities = sorted(
         {identity for uri, identity in identity_by_uri.items() if uri not in failed_sync_uri_set}
     )
-    plans = plan_outstanding_stages(
+    plans = _plan_selected_stages(
         application,
         successful_identities,
-        later_stages,
-        _registered_step_selection=registered_step_selection,
+        ProcessSelection(frozenset(later_stages), registered_step_selection),
     )
     return {
         uri: (
@@ -678,22 +495,14 @@ def _record_failure_quietly(
 
 @contextmanager
 def _batch_quarantine_history(
-    application: "App",
-    stage: Stage,
-    *,
-    preserve_existing_quarantine: bool = False,
+    catalog_root: StorageRoot,
+    selection: ProcessSelection,
 ) -> Generator[QuarantineHistory | None, None, None]:
-    """One catalog reader for a whole batch, or ``None`` when none is needed.
-
-    A complete meta stage decides quarantine entirely in memory. A selected
-    subset still reads prior state so unselected gates retain their last known
-    outcome; labels and media always read prior state because meta is absent.
-    """
-    if stage is Stage.META and not preserve_existing_quarantine:
+    if selection.partial_meta_run:
+        with QuarantineHistory(catalog_root) as history:
+            yield history
+    else:
         yield None
-        return
-    with QuarantineHistory(application.workspace.catalog_root) as history:
-        yield history
 
 
 def _tally_batch_counts(batch_counts: Sequence[StageBatchCounts]) -> tuple[int, int, int]:
@@ -709,11 +518,6 @@ def _tally_batch_counts(batch_counts: Sequence[StageBatchCounts]) -> tuple[int, 
 def _raise_if_error_budget_exceeded(total: int, errors: int, budget: int) -> None:
     """The error gate both summaries share: over budget, or every episode errored."""
     if errors > budget or (errors and errors == total):
-        # Deliberately does NOT assert a cause. It used to say "infrastructure,
-        # not data", which the ingest ledger can now contradict directly: a
-        # corrupt recording fails here and is classified `source-unreadable`
-        # there. The ledger carries the classification per source; this
-        # sentence carries the count, and points at the table that knows.
         raise RuntimeError(
             f"{errors} of {total} episodes had processing errors "
             f"(budget {budget}); each is recorded in the ingest_failures table "

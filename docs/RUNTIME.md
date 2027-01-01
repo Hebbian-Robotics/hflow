@@ -1,15 +1,9 @@
 # Run HFlow pipelines with Airflow
 
-Your pipeline already works: `await app.test("episode_0001.mcap")` runs every check
-in-process, in seconds, with no Docker and no scheduler. This page is the
-graduation step: running **the same pipeline, unchanged**, as an Airflow DAG.
-`hflow up` provisions a local Airflow in Docker Compose, `hflow ingest`
-triggers runs over batches of episodes, Airflow's own UI shows every step, and
-`hflow curate` cuts datasets from what landed in the catalog.
-
-Nothing here is required for development. Iterate with `app.test()`; come here
-when you want a scheduler doing the running (mapped batches, retries, a UI
-with per-task logs) instead of your terminal.
+Use `await app.test("episode_0001.mcap")` to iterate locally. When you need
+scheduler retries, mapped batches or per-task logs, run the same pipeline
+with Airflow. `hflow up` provisions a local runtime with Docker Compose,
+`hflow ingest` submits episodes and `hflow curate` queries the resulting catalog.
 
 ## `hflow ingest` without a runtime
 
@@ -39,59 +33,38 @@ valid bundle and disables the in-process fallback.
 
 ### Re-ingesting costs only what is not already current
 
-Ingesting the same episodes again does not redo work the catalog can already
-account for. Per episode, each stage after `sync` runs only when one of its
-steps has no outcome recorded against **this episode's content id at that
-step's current version** -- so a corpus that has not changed and a pipeline
-whose step versions have not changed cost one source hash apiece, not a decode
-pass and a contact sheet apiece. Add a check, bump a check's version after
-retuning a threshold, or replace an episode source file, and the affected
-stages come back on their own for exactly the episodes affected.
+When a profile includes `sync`, HFlow always runs it first. It reuses a
+canonical episode when its source bytes, pipeline version, format version and
+FFmpeg build still match. Later stages use the [catalog planner](../src/hflow/stage_planning.py)
+to select outstanding steps for that episode ID and step version. Errors and
+quarantine skips remain eligible for retry. Bump a step's version after
+retuning a threshold to rerun it on existing episodes.
 
 ```text
 sync: 400 processed, 0 quarantined, 0 errors
 meta: 3 processed, 0 quarantined, 0 errors, 397 already current
 ```
 
-`sync` is deliberately never skipped: it produces the canonical file every
-later stage reads, and it is already its own cache (it reuses a canonical
-episode whose source bytes, pipeline version, format version and ffmpeg build
-all match what its last completed run recorded). Leaving it in means the
-planning only ever reasons about whether *work* is current, never about
-whether a *file* still exists.
-
-The one thing the catalog cannot see is an artifact deleted out from under a
-step whose rows still say it ran -- a cleaned `media/` directory keeps its
-`media/contact_sheet` rows. Use `--all-stages` for an in-process rerun.
+Airflow skips stages with no outstanding work. If you deleted a generated
+artifact such as a contact sheet, its catalog rows can still look current.
+Force a rerun with `--all-stages` in-process or set `"all_stages": true` in
+the Airflow trigger configuration for the master or an individual sub-DAG.
 
 ```bash
 hflow ingest --all-stages episodes-in/run_0001.mcap
 ```
 
-The Airflow lane plans too, and asks the same question in the same place. Each
-stage sub-DAG filters its own `uris` at plan time, after the sync sub-DAG has
-finished, so it reads the catalog state the in-process plan would read. A stage
-left with nothing outstanding skips rather than reporting a hollow success.
-
-Use repeatable `--step` flags for a targeted check or enrichment pass. The
-same selection works in-process and through a rendered Airflow bundle. Keep
-episode URIs together, with flags before or after the list:
+Repeat `--step` to select specific checks, enrichments or media steps in
+either mode. Keep episode URIs together, with flags before or after the list.
 
 ```bash
 hflow ingest episodes-in/run_0001.mcap --profile metadata-backfill \
   --step episode_duration --step timestamp_regularity
 ```
 
-The profile must enable every selected step's owning stage. In-process, a name
-no step is registered under, or one whose stage the profile disables, is
-refused with exit code 2 before any episode is read. `sync` still runs
-when the profile includes it; unselected steps write no catalog rows and
-remain available to a later run.
-
-For Airflow, set `"all_stages": true` directly in the trigger configuration.
-The CLI's `--all-stages` flag only applies in-process. The master passes the
-setting to each enabled sub-DAG, and you can also set it when triggering a
-sub-DAG directly.
+The profile must enable each selected step’s stage. An unknown or disabled
+step causes in-process ingest to exit with code 2 before reading any episode.
+Unselected steps write no rows and remain available to a later run.
 
 ## Prerequisites
 
@@ -105,21 +78,10 @@ sub-DAG directly.
   the bundle records your Unix UID for container file ownership and bind-mounts
   the data root, both of which assume a Linux-side path.
 
-No cloud account, no billing, no telemetry: everything below is containers on
-your machine, and the only recurring costs are disk and CPU.
-
 ### Global flags
 
-The following options apply to the `hflow` command itself and must appear
-before the subcommand:
-
-- `--version` prints the installed HFlow version and exits.
-- `-v`, `--verbose` enables verbose logging.
-
-Every subcommand follows the same three-value exit-code convention (0 success,
-1 ran and found something to report, 2 bad input and nothing happened), which
-matters when scripting `up` or `ingest`: see
-[Exit codes](./FORMAT.md#exit-codes).
+Use `hflow --help` for global flags and `hflow ingest --help` for supported
+profiles and ingest options. For scripts, see [Exit codes](./FORMAT.md#exit-codes).
 
 ## What `up` builds: anatomy of the bundle
 
@@ -131,21 +93,26 @@ hflow up --pipeline pipeline.py --data-root ./data
 the pipeline file itself; unguarded, the runtime's own workers would re-run
 it when they import your pipeline.)
 
-This renders a self-contained bundle at `<data-root>/runtime` (override with
-`--bundle-dir`) that you can inspect, edit, and drive with plain
-`docker compose`. The SDK provisions the runtime; it never *becomes* the
-runtime:
+By default, `up` renders a local bundle at `<data-root>/runtime`. Override
+the path with `--bundle-dir`. Inspect the rendered configuration from the
+bundle directory without printing credentials.
 
-| file | what it is |
+```bash
+docker compose config --services
+docker compose config --images
+cat hflow-bundle.json
+```
+
+| Path | What to expect |
 |---|---|
-| `docker-compose.yaml` | The official Airflow 3.3.1 reference compose reduced to LocalExecutor: `postgres`, `airflow-init`, `user-venv-init`, `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor`, `airflow-triggerer`. No Redis, no Celery worker. The API binds to `127.0.0.1` only (widen deliberately via `API_BIND_HOST` in `.env`). Overwritten on every re-render. |
-| `.env` | Generated secrets (JWT secret, admin password, Postgres password), the API port and bind host, image tags, your UID. **Create-if-absent**: written once at `0600`, never overwritten by a re-render; your secrets and edits survive, and what's on disk wins over config. |
-| `dags/` | The five generated DAG files (below): the master `ingest.py` (`dag_id` defaults to `<pipeline stem>_ingest`) plus the four stage sub-DAGs `ingest_sync.py` / `ingest_meta.py` / `ingest_labels.py` / `ingest_media.py` (`<stem>_sync` etc.). |
-| `user/` | A copy of your pipeline file's **directory** -- sibling modules, `pyproject.toml`, `uv.lock`, `requirements.txt` -- minus environments (`.venv`), caches, version-control metadata and `data/`. Mounted read-only into the containers. Refreshed on every re-render; re-run `up` after editing your pipeline. |
+| `docker-compose.yaml` | Airflow with LocalExecutor and Postgres. HFlow rewrites the file on every render. |
+| `.env` | Generated secrets, API port and bind host, image tags and UID. Created once at `0600`. Existing values override new render settings. |
+| `dags/` | Generated [master and stage DAGs](#the-five-ingest-dags-a-master-and-four-stage-sub-dags). |
+| `user/` | Read-only mount of the pipeline file's directory, refreshed on each render. The [project copier](../src/hflow/runtime/_bundle.py) excludes the local data root, bundle and common development directories. Keep secrets outside the copied directory. |
 | `logs/` | Airflow task logs, readable from the host. |
-| `hflow-bundle.json` | The bundle described as data: manifest version, kind (`compose`/`deploy`), hflow version, master and sub-DAG ids, data root, pipeline filename, app variable, whether requirements were included, task queue, and the task venv's interpreter path. What tooling (and `load_bundle`) reads instead of parsing generated code; `hflow deploy` emits the same file. |
+| `hflow-bundle.json` | Machine-readable deployment settings and DAG IDs for both `up` and `deploy`. |
 
-Two details exist because their absence bites:
+Two properties matter when running multiple projects on one machine.
 
 - **A unique Compose project name.** Without one, Compose names every project
   after the bundle directory's basename (`runtime` for every default bundle),
@@ -159,7 +126,7 @@ Two details exist because their absence bites:
   resolved, and a `requirements.txt` applies on top either way (so
   `--requirements` remains, for one that lives somewhere else). Every DAG task
   runs in *your* venv via `@task.external_python`, so your dependencies and
-  Airflow's ~128 pins never meet. The venv is keyed to a content hash of your
+  Airflow's dependencies never meet. The venv is keyed to a content hash of your
   project files and the exact HFlow install target: unchanged inputs skip the
   rebuild entirely; a changed dependency or HFlow version rebuilds exactly
   once, and editing the pipeline itself rebuilds nothing. Provisioning refuses
@@ -176,21 +143,9 @@ automatically so local changes reach the runtime. Pass
 
 ## The loop
 
-**1. `up`.** The first start takes minutes, and narrates so it never looks
-hung: rendering the bundle, pulling images and building the venv, a ~15 s
-heartbeat while Airflow's components come up, then waiting for all five
-ingest DAGs (the master and its four sub-DAGs) to actually register. `up`
-only declares victory once every one is triggerable, so an immediate `ingest`
-never 404s and the master never fires at an unregistered sub-DAG. It ends by
-printing what you need:
-
-```text
-Airflow UI:  http://127.0.0.1:8080
-credentials: airflow / <generated password>
-ingest DAG:  pipeline_ingest
-bundle:      data/runtime
-ingest with: hflow ingest <episode-uri> --bundle-dir data/runtime
-```
+**1. `up`.** Wait for the services to start and every generated DAG to
+register. The command prints the Airflow UI URL, credentials, ingest DAG ID,
+bundle path and an ingest command for this bundle.
 
 **2. `ingest`.** Trigger the master DAG over episode files, by path **relative
 to the data root** (they resolve against `/opt/airflow/data` inside the
@@ -207,34 +162,36 @@ refused when the episode is processed and counted as that episode's error. To
 keep recordings on another disk, mount that disk inside the data root or point
 the data root itself at it.
 
-Three flags select what runs and how:
+Use `--profile` to choose stages. The default `full` runs them all.
+`metadata-backfill` runs checks and catalog registration, while `relabel`
+runs enrichments. Both reuse existing canonical files. Use
+[`--step` for a narrower selection](#re-ingesting-costs-only-what-is-not-already-current).
+For a rig submitting each recording as it lands, add `--online` to avoid
+batch staggering.
 
-- **`--profile`** picks the run profile: which stage sub-DAGs the master
-  enables. `full` (default) runs everything; `metadata-backfill` re-runs only
-  checks + catalog registration; `relabel` re-runs only enrichments (the
-  canonical files are never rewritten). Same graph, different toggles. Note
-  the catalog stays idempotent per episode content and step versions: a
-  backfill or relabel pass appends rows when the pipeline declares a new check
-  or enrichment version; re-running the same declared versions over identical
-  episodes is a recorded no-op, not duplicate evidence.
-- **`--step NAME`** limits work to one registered check, enrichment, or media
-  step; repeat the flag to select several. The selected names travel in the
-  DAG-run configuration and each sub-DAG takes only its own share.
-- **`--online`** selects the latency-first trigger lane: the sub-DAGs process
-  the URIs as **one immediate batch**, no bin-packing, no stagger delays.
-  Meant for one run per episode as it lands (a collection rig posting each
-  finished file); the default batch lane staggers near-equal-byte batches for
-  throughput over shards.
+You can also submit a run to Airflow's REST API v2 `dagRuns` endpoint.
+For example, the CLI spelling `--profile metadata-backfill` corresponds to
+`metadata_backfill` in the run configuration.
 
-This wraps Airflow's REST API v2 `dagRuns` endpoint with
-`{"uris": [...], "profile": "full", "mode": "batch", "step_names": [...]}`
-in the run conf (`step_names` is omitted without `--step`). A
-collection rig or upload script can call the same endpoint directly, no CLI
-required (`"mode": "online"` is the `--online` lane).
+```json
+{
+  "logical_date": null,
+  "conf": {
+    "uris": ["episodes-in/run_0001.mcap"],
+    "profile": "metadata_backfill",
+    "mode": "batch",
+    "step_names": ["episode_duration", "timestamp_regularity"]
+  }
+}
+```
 
-**3. Watch it in the Airflow UI.** Open the printed URL, log in with the
-printed credentials. HFlow ships no UI of its own: per-task status, logs,
-retries, and re-runs are Airflow's screens, exposed on localhost.
+Omit `step_names` for all registered steps in the profile. Use
+`"mode": "online"` for immediate processing. Python clients can use
+[`AirflowClient.ingest`](../src/hflow/runtime/_client.py) to build and send the request.
+
+**3. Watch it in the Airflow UI.** Log in with the printed credentials
+for per-task status, logs, retries and reruns. The optional
+[workspace server](./SERVE.md) also shows run information.
 
 **4. `curate`.** Every processed episode appended rows to the Parquet catalog
 under the data root, the same files whether the run came from `app.test(...,
@@ -249,65 +206,41 @@ See [the catalog guide](./CATALOG.md) for the views and the query patterns.
 
 ## The five ingest DAGs: a master and four stage sub-DAGs
 
-> **The ingest stage graph.** A master DAG resolves the run profile and
-> triggers only the sub-DAGs it enables. Two trigger lanes lead in: online
-> (per-episode, latency-first) and batch (per-shard, staggered).
+The master runs in Airflow's environment. It checks the profile and mode,
+then triggers enabled stages in sequence. A disabled stage appears as
+**skipped**. A **deferred** trigger is waiting for its sub-DAG to finish.
+A failed stage stops the chain. Filter by pipeline stem in the Airflow UI
+and open the master's **Docs** tab for the profile table generated with
+your bundle.
 
-**The master (`<stem>_ingest`)** runs entirely in Airflow's own environment:
-no user venv, no hflow import. A `resolve_profile` task validates
-the conf's `profile` against the profile vocabulary (baked in from
-`hflow.steps.RUN_PROFILES` at render time, so the runner and the DAGs can
-never disagree); each stage's trigger then sits behind an `enabled_<stage>`
-gate task that skips when the profile disables its stage, and one
-`TriggerDagRunOperator` per **enabled** stage fires
-its sub-DAG and waits for it (deferrable; the triggerer service carries the
-wait), chained strictly `sync → meta → labels → media`. Disabled stages show
-as skipped tasks in the UI; a failed sub-DAG stops the chain and fails the
-master run.
+To inspect the stage order, DAG IDs, profiles and gate tasks before
+starting Airflow, pass your master DAG ID to HFlow's topology API.
 
-**What you see in the Airflow UI.** Every generated DAG is tagged with your
-pipeline's stem, so one click on that tag in the DAG list filters to exactly
-this pipeline's five DAGs (plus a `master` / `stage:<name>` role tag each).
-Display names read as `<stem> · ingest (master)` and `<stem> · <stage>`, each
-DAG's **Docs** tab renders a generated explainer (the master's includes the
-profile table, baked from the same vocabulary the runner uses), and profile
-toggling is visible live: a disabled stage shows as skipped tasks, while a
-teal **deferred** trigger task is intentionally waiting on its sub-DAG; its
-display name says so. Direct per-stage reruns show up in that sub-DAG's own
-run history, which is the demo view of "same graph, different sub-DAGs
-enabled."
+```python
+from hflow.runtime import ingest_dag_topology
 
-**The four sub-DAGs** are each `plan → process_batch (mapped) → gate`, every
-task running in your venv, and each runs exactly its own stage via
-`app.process(uri, stages={...})`:
+for stage in ingest_dag_topology("pipeline_ingest").stages:
+    print(stage.dag.dag_id, stage.enabling_profiles)
+    print(" → ".join(task.task_id for task in stage.dag.tasks))
+```
 
-| sub-DAG | stage | gate |
-|---|---|---|
-| `<stem>_sync` | Transform & sync: the canonical transform (critical path). Idempotent per source content -- an unchanged recording keeps the canonical episode it already produced instead of transcoding it again | error budget |
-| `<stem>_meta` | Metadata: checks + catalog registration | **quarantine budget** + error budget |
-| `<stem>_labels` | Labels & artifacts: enrichments (non-critical) | error budget |
-| `<stem>_media` | Media: derived media (contact sheets) | error budget |
+Each stage runs in the pipeline environment. You can rerun a stage directly
+from its own DAG using the same episode URIs.
 
-1. **`plan`** bin-packs the conf's URIs into near-equal-*byte* batches
-   (first-fit-decreasing over file sizes, which vary widely and unbalance
-   workers otherwise) and assigns each batch a staggered start
-   delay. Batch count defaults to `min(4, episodes)`; override per run with
-   `"batch_count"` in the conf. In **online mode** it instead returns the
-   URIs as one immediate batch: no packing, no stagger, `batch_count`
-   ignored.
-2. **`process_batch`**, dynamically mapped over the batches, sleeps its
-   stagger delay, imports your pipeline, and calls `app.process(uri,
-   stages={<stage>})` per episode with catalog recording on: the same code
-   path as `app.test()`, same gate semantics, same quarantine tags. A
-   per-episode exception or collected step error is counted and skipped,
-   never batch-fatal, so one corrupt file cannot sink its batch-mates.
-3. **The gate** sums the counts and fails the run loudly over the budget of
-   `max(8, ⌈1% of total⌉)` (and a run where every episode errors always
-   fails). Checks decide quarantine, so the **quarantine half of the budget
-   lives only in `_meta`'s `quarantine_budget_gate`**; the other stages keep
-   the `error_budget_gate` half. Quarantine is a tag, never a deletion. The
-   gate does not undo any work; it makes mass failure visible instead of
-   letting a run that quarantined half its input report green.
+1. **Plan.** Group episodes by the steps they still need. Batch mode
+   balances file sizes within each group and staggers starts. Set
+   `batch_count` in the trigger configuration to override the count per
+   group. Online mode starts one batch per group immediately and ignores
+   `batch_count`.
+2. **Process.** A mapped task runs the stage for each episode in its batch
+   and records results in the catalog. A corrupt recording or a step error
+   counts against the stage's budget while other episodes continue.
+3. **Gate.** The [stage runner](../src/hflow/stage_execution.py) computes
+   `run_failure_budget` from the number of episodes the stage actually ran.
+   Each stage fails if errors exceed that budget or every episode errors.
+   The metadata stage also compares quarantines against the budget
+   separately. Quarantine tags the episode. Gate failures preserve data
+   and completed work.
 
 ## The one rule: the App's data root is the runtime's data root
 
@@ -376,21 +309,16 @@ every task environment must provide.
 
 ## Bucket data roots: `--data-root gs://bucket/prefix`
 
-The Compose runtime also runs directly against an object store, the shape
-production robot fleets actually have (robots upload to a bucket; nothing
-lands on the machine running Airflow):
+To process recordings directly from an object store, use the bucket prefix
+as the data root.
 
 ```bash
 hflow up --pipeline pipeline.py --data-root gs://my-bucket/robot-data
 hflow ingest landing/run_0001.mcap
 ```
 
-What changes against local mode, all decided at render time:
-
-- **No data mount.** Episodes never touch the host filesystem; the App is
-  constructed with the bucket URL itself
-  (`data_root="gs://my-bucket/robot-data"`; the same one-rule check applies,
-  now against the URL). URIs in ingest conf are keys under the prefix.
+- **No data mount.** The App receives the bucket URL as its data root.
+  Episode URIs resolve relative to that prefix.
 - **The task venv gets the `[bucket]` extra** (obstore) and every task spools
   through an etag-validated local mirror under the containers'
   `XDG_CACHE_HOME` (the user-venv volume), so downloads persist across
@@ -430,17 +358,10 @@ hflow ingest episodes-in/run_0001.mcap \
 hflow status --airflow-url https://workspace.example.com --dag-id kitchen_ingest
 ```
 
-- The URL and DAG id also resolve from `HFLOW_AIRFLOW_URL` and
-  `HFLOW_AIRFLOW_DAG_ID`, so a shell profile (or a control plane's injected
-  environment) can set the workspace once and the plain commands just work.
-- Credentials come from the environment only, never flags -- command lines
-  leak into process listings and shell history. A pre-issued bearer token
-  (`HFLOW_AIRFLOW_TOKEN`) wins over username/password.
-- An explicit `--bundle-dir` keeps a command local even when
-  `HFLOW_AIRFLOW_URL` is exported; an explicit `--airflow-url` wins the other
-  way.
-- Remote `status` reports health, DAG registration, and recent run states
-  over the REST API alone (the local `docker compose ps` half does not apply).
+To reuse the same workspace across commands, export `HFLOW_AIRFLOW_URL`
+and `HFLOW_AIRFLOW_DAG_ID`. See [environment settings](./ENVIRONMENT.md#runtime-configuration)
+for credential and bundle precedence. Remote `status` reports health,
+DAG registration and recent runs over the REST API.
 
 ## `status`: diagnostics
 
@@ -459,9 +380,7 @@ hint:    dag_processor is unhealthy: DAG files are not being parsed, so the
          airflow-dag-processor`
 ```
 
-The SDK explains; Airflow's UI observes. For anything deeper, the bundle is
-plain Compose: `docker compose --file data/runtime/docker-compose.yaml logs
-<service>` is endorsed usage.
+Inspect a service with `docker compose --file data/runtime/docker-compose.yaml logs <service>`.
 
 ## `down`: what stops, what survives
 
@@ -546,18 +465,9 @@ state *is* the diagnosis. `hflow status` to look, `docker compose ... logs
 refreshed at render time: re-run `hflow up` (idempotent; running
 containers pick up the new files, secrets survive).
 
-**"Is this costing me anything?"** No. The stack is local containers with
-local storage; there is no hosted service, account, or metered anything
-behind it. The costs are ~2 GB of images plus the venv on disk, and your CPU
-while runs execute.
-
 ## Runtime overhead
 
 Airflow scheduling and interpreter startup add seconds per task.
-Each enabled stage runs a sub-DAG with a planner, one or more mapped
-`process_batch` tasks and a gate. The master DAG triggers these stages
-in sequence. Each task starts a Python interpreter in the pipeline
-environment.
 
 Use `app.test()` for local iteration. For scheduled processing, submit
 several episodes in one `ingest` call to share scheduling costs across

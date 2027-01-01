@@ -1,31 +1,7 @@
-"""Hand detection with Google's MediaPipe Hand Landmarker.
+"""MediaPipe hand detections per sampled frame.
 
-This is **not** one of hflow's deterministic built-in checks. It runs a model,
-and the model is named at every call site on purpose: what it records is what
-MediaPipe *detected*, which is not the same claim as what was in the frame.
-A gloved hand is present, is visible, and is not detected -- Google's model
-card puts gloves out of scope outright. That gap is the whole reason this
-module is separate from :mod:`hflow.checks`, and why nothing here ships a
-recommended gate;
-``docs/how-to/measure-hand-presence-with-mediapipe.md`` collects the rest.
-
-Mechanism: frames are sampled from a camera at a declared rate, decoded
-straight to RGB by the pinned ffmpeg, and passed to the Hand Landmarker in
-VIDEO mode. A sampled image is omitted when it does not match the decoded
-source picture at that tick, and its original sample time is retained so later
-detections are not relabelled. Per frame, how many hands it found and which;
-per camera, the share of sampled frames those add up to, plus the spans where
-it found none.
-Landmark coordinates are deliberately not recorded: 21 image and 21 world
-landmarks per hand is a nested shape the flat catalog cannot hold, and the
-counts are what the shares need.
-
-Counts are over FRAMES, never an average of per-episode shares, so a
-measurement here is comparable to a frame-labelled reference set.
-
-Requires the ``mediapipe`` extra (``uv add 'hflow[mediapipe]'``) and a
-model asset, which is downloaded once and digest-verified like the pinned
-ffmpeg build.
+Gloves, poor lighting and occlusion can hide hands from the model.
+See docs/how-to/measure-hand-presence-with-mediapipe.md for interpretation.
 """
 
 import importlib
@@ -55,9 +31,6 @@ from hflow.steps import CheckResult, Interval, MeasurementValue
 
 logger = logging.getLogger(__name__)
 
-# COORDINATE: this digest is the model's identity. If this pin changes, the
-# built-in's maintainer notes that change and pipeline authors decide whether
-# to bump the explicit version on their registered hand-detection check.
 PINNED_HAND_MODEL_FILENAME = "hand_landmarker_float16_v1.task"
 PINNED_HAND_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -67,19 +40,10 @@ PINNED_HAND_MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf
 
 HAND_LANDMARKER_MODEL_ENV_VAR = "HFLOW_HAND_LANDMARKER_MODEL"
 
-# The model's own cap. Two is right for one operator and wrong for a frame with
-# a bystander in it: the extra hands do not raise the count past two, they
-# compete for the two slots. Not a parameter, because raising it would change
-# what every recorded share means without changing its name.
 MAXIMUM_HANDS = 2
-# What ``two_hand_detected_frame_share`` counts. Spelled separately from the cap
-# above even though both are 2: they are equal by coincidence, and defining the
-# share as "at the cap" would silently redefine the measurement if the cap moved.
+# Changing the detector cap must not redefine the two-hand share.
 _TWO_HANDS = 2
 
-# One frame a second: enough to characterize an episode, cheap at ~11 ms of
-# inference per frame, and the rate a frames-only VLM reads the same footage
-# at -- which is what makes the two answers comparable.
 DEFAULT_SAMPLE_FPS = 1.0
 DEFAULT_MINIMUM_CONFIDENCE = 0.5
 
@@ -102,12 +66,7 @@ class HandLandmarkerError(RuntimeError):
 
 
 class Handedness(StrEnum):
-    """MediaPipe's handedness labels, plus a preserved unknown case.
-
-    ``UNKNOWN`` is kept rather than guessed: a detection whose label did not
-    parse is still a detected hand, and silently calling it left or right
-    would put a fabricated fact in the catalog.
-    """
+    """Unknown labels still count toward the total number of detected hands."""
 
     LEFT = "left"
     RIGHT = "right"
@@ -116,22 +75,11 @@ class Handedness(StrEnum):
 
 @dataclass(frozen=True)
 class FrameHandCounts:
-    """What the model found in one frame.
-
-    ``left``/``right`` are recorded beside the total because "two hands" and
-    "one hand seen twice" are different facts that a count alone cannot tell
-    apart, and because the handedness label is the only thing that
-    distinguishes them.
-    """
-
     hand_count: int
     left_hand_count: int
     right_hand_count: int
 
     def __post_init__(self) -> None:
-        # The labelled hands are a subset of the detected ones, so a count that
-        # breaks that is a parsing bug, and every share computed from it would
-        # be wrong in a way no downstream assertion would catch.
         if min(self.hand_count, self.left_hand_count, self.right_hand_count) < 0:
             raise ValueError(f"hand counts must not be negative: {self}")
         if self.left_hand_count + self.right_hand_count > self.hand_count:
@@ -150,12 +98,7 @@ class HandDetectionSummary:
 
     @property
     def any_hand_share(self) -> float | None:
-        """Share of sampled frames with at least one detection.
-
-        ``None`` when nothing was measured, which is not a share of zero: an
-        episode whose camera could not be sampled did not have hands absent
-        from it, and recording 0.0 would put that claim in the catalog.
-        """
+        """No samples means no evidence for a share, even a share of zero."""
         return self._share(self.frames_with_any_hand)
 
     @property
@@ -167,11 +110,6 @@ class HandDetectionSummary:
 
 
 def summarize_hand_detections(detections: Sequence[FrameHandCounts]) -> HandDetectionSummary:
-    """Reduce per-frame counts to per-camera counts.
-
-    Pure: it takes rows that have already been measured and returns data, so
-    the arithmetic is testable without the model or the extra installed.
-    """
     return HandDetectionSummary(
         frame_count=len(detections),
         frames_with_any_hand=sum(1 for frame in detections if frame.hand_count >= 1),
@@ -186,24 +124,11 @@ def _no_detection_intervals(
     detections: Sequence[FrameHandCounts],
     label: str,
     *,
-    sample_indices: Sequence[int] | None = None,
+    sample_indices: Sequence[int],
 ) -> list[Interval]:
-    """Spans of consecutive sampled ticks in which the model found no hand.
-
-    A run ends at the log time of the next frame that DID show a hand, so the
-    interval covers the footage the absence actually spans. A run that reaches
-    the end of the episode can only be closed at the last sampled frame, so a
-    trailing absence is under-reported by up to one sample period -- stated
-    rather than papered over, because the alternative is inventing an end
-    time from a rate.
-
-    A skipped sample tick breaks a run: no-hand evidence on either side cannot
-    establish what happened during that unsampled time.
-    """
+    """Close each absence at the next detection or the last sample before a gap or EOF."""
     if len(log_times_ns) != len(detections):
         raise ValueError("log_times_ns and detections must have equal lengths")
-    if sample_indices is None:
-        sample_indices = range(len(detections))
     if len(sample_indices) != len(detections):
         raise ValueError("sample_indices and detections must have equal lengths")
 
@@ -243,22 +168,7 @@ def _no_detection_intervals(
 
 
 def _import_mediapipe() -> ModuleType:
-    """MediaPipe, imported on use so the core install never needs it.
-
-    Typed as the module rather than the package so a missing extra is one
-    clear error at the call site instead of an ImportError at ``import
-    hflow``. Nothing in this module may reach the import at REGISTRATION time
-    either: a check whose registration touches its instrument cannot be
-    registered without the instrument installed.
-    """
-    # Imported by name rather than with an import statement, which
-    # The video-measurements package does not need this indirection for OpenCV:
-    # that extra is mirrored into the dev group, so the typechecker can resolve
-    # it, while this one is
-    # deliberately absent (~430 MB and a second OpenCV distribution). A plain
-    # import here would be unresolvable in a default environment and resolvable
-    # in an opted-in one, so any suppression for it would itself be flagged as
-    # unused half the time.
+    """Defer the optional model dependency until inference so registration works without it."""
     try:
         return importlib.import_module("mediapipe")
     except ModuleNotFoundError as error:  # pragma: no cover - exercised by hand
@@ -272,18 +182,7 @@ def _import_mediapipe() -> ModuleType:
 
 @lru_cache(maxsize=1)
 def hand_landmarker_model_path() -> Path:
-    """The Hand Landmarker weights: an override, else the pinned download.
-
-    Resolution mirrors the pinned ffmpeg build (:mod:`hflow.ffmpeg._binary`),
-    for the same reason -- the asset is a measuring instrument, so hflow never
-    uses whatever happens to be on the machine:
-
-    1. ``HFLOW_HAND_LANDMARKER_MODEL``, for a user managing their own asset.
-       Verified against the pin only if it matches by name; a deliberately
-       different model is the user's to own, and recorded as its own digest.
-    2. The pinned float16 asset, downloaded once into
-       ``<user cache>/hflow/models`` and sha256-verified.
-    """
+    """Use the caller's model as supplied, or verify the pinned asset on download."""
     override = os.environ.get(HAND_LANDMARKER_MODEL_ENV_VAR)
     if override:
         override_path = Path(override)
@@ -308,12 +207,6 @@ def hand_landmarker_model_path() -> Path:
 
 @lru_cache(maxsize=1)
 def _resolved_hand_model_digest() -> str:
-    """The digest of the model actually in use, hashed once per process.
-
-    Not assumed from the pin: an override may point at a different asset, and
-    the recorded digest has to describe what ran rather than what was
-    intended.
-    """
     return sha256_hex_of_file(hand_landmarker_model_path())
 
 
@@ -389,22 +282,7 @@ def detect_hands_in_frames(
 
 
 def _frame_hand_counts(result: Any) -> FrameHandCounts:
-    """Parse one MediaPipe result into counts.
-
-    This is the boundary, and the one place ``Any`` is allowed: MediaPipe's
-    result classes are not typed in a way this module can rely on across
-    builds, so the loose value is accepted here and converted immediately into
-    :class:`FrameHandCounts`, which everything downstream uses. Two safeguards
-    stand in for the types. An unrecognized handedness label becomes
-    :attr:`Handedness.UNKNOWN` rather than a guess, and attributes are read
-    directly rather than through ``getattr`` defaults -- a renamed field then
-    raises instead of quietly reading as "no hands detected", which would
-    record a wrong zero rather than failing the run.
-
-    Mismatched list lengths raise for the same reason: one detection without
-    its label means this build returns a shape this code was not written
-    against.
-    """
+    """Require matching result arrays so incompatible model versions fail visibly."""
     hand_landmarks = result.hand_landmarks
     handedness_per_hand = result.handedness
     if len(handedness_per_hand) != len(hand_landmarks):
@@ -520,14 +398,14 @@ def _measure_mediapipe_hands(
             source_fps=1.0 / median_interval_s,
         ) as frames:
             sampled_source_frame_indices: list[int] = []
-            sampled_sample_indices: list[int] = []
+            sample_indices: list[int] = []
             detections = detect_hands_in_frames(
                 _validated_sampled_frames(
                     frames,
                     source_frame_count=len(stamps_ns),
                     topic=topic,
                     collected_source_frame_indices=sampled_source_frame_indices,
-                    collected_sample_indices=sampled_sample_indices,
+                    collected_sample_indices=sample_indices,
                 ),
                 sample_fps=sample_fps,
                 minimum_hand_detection_confidence=minimum_hand_detection_confidence,
@@ -540,9 +418,6 @@ def _measure_mediapipe_hands(
         measurements[f"{topic}/hand_sample_fps"] = sample_fps
         if inference_long_edge_pixels is not None:
             measurements[f"{topic}/hand_inference_long_edge_pixels"] = inference_long_edge_pixels
-        # No share when nothing was sampled, rather than a share of zero. The
-        # optional return type is what makes that a type error to get wrong
-        # here instead of a wrong number in the catalog.
         any_hand_share = summary.any_hand_share
         two_hand_share = summary.two_hand_share
         if any_hand_share is None or two_hand_share is None:
@@ -553,8 +428,6 @@ def _measure_mediapipe_hands(
                 f"{topic}/two_hand_detected_frame_share": two_hand_share,
                 f"{topic}/left_hand_detected_frame_count": summary.frames_with_a_left_hand,
                 f"{topic}/right_hand_detected_frame_count": summary.frames_with_a_right_hand,
-                # Record the instrument in the row so results remain auditable
-                # independently of the pipeline author's explicit version.
                 f"{topic}/mediapipe_version": _import_mediapipe().__version__,
                 f"{topic}/hand_model_digest": _resolved_hand_model_digest(),
             }
@@ -565,7 +438,7 @@ def _measure_mediapipe_hands(
                 log_times_ns,
                 detections,
                 f"no_hand_detected:{topic}",
-                sample_indices=sampled_sample_indices,
+                sample_indices=sample_indices,
             )
         )
     return CheckResult(measurements=measurements, intervals=intervals)

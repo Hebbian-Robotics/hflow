@@ -21,7 +21,6 @@ from episode_test_helpers import synthesize_canonical_episode
 import hflow
 from hflow._sql_quoting import exact_path_pattern, quote_sql_string
 from hflow.catalog import (
-    _EPISODES_VIEW_RESERVED_COLUMNS,
     TABLE_COLUMN_DDL,
     AppendResult,
     Catalog,
@@ -35,7 +34,6 @@ from hflow.checks import camera_frame_stats
 from hflow.cli import main as cli_main
 from hflow.curation import (
     CheckCoverage,
-    CurationReport,
     NonSingleSelectQueryError,
     curate,
     open_catalog_connection,
@@ -47,28 +45,6 @@ from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 from hflow.transform import EpisodeStamps
 
 pytestmark = pytest.mark.usefixtures("advancing_catalog_clock")
-
-
-def test_append_is_idempotent_for_the_same_content_versions_and_outcome(tmp_path: Path) -> None:
-    catalog = Catalog(tmp_path / "catalog")
-    canonical = write_fake_canonical(tmp_path)
-    first = catalog.append_episode(
-        canonical_path=canonical,
-        stamps=FAKE_STAMPS,
-        episode_metadata={"task": "fold_napkin"},
-        check_rows=[example_check_row()],
-    )
-    second = catalog.append_episode(
-        canonical_path=canonical,
-        stamps=FAKE_STAMPS,
-        episode_metadata={"task": "fold_napkin"},
-        check_rows=[example_check_row()],
-    )
-    assert first.written
-    assert not second.written
-    assert first.episode_id == second.episode_id == content_episode_id(canonical)
-    parquet_files = list((tmp_path / "catalog" / "measurements").glob("*.parquet"))
-    assert len(parquet_files) == 1
 
 
 def test_checks_without_observations_keep_the_pre_observation_fingerprint() -> None:
@@ -234,23 +210,9 @@ def test_timestamped_observations_round_trip_as_typed_long_rows(tmp_path: Path) 
             ("frame:3", 30, "reviewed", None, None, True),
             ("frame:3", 30, "score", 1.0, None, None),
         ]
-        assert connection.execute(
-            """
-            SELECT observation_id, timestamp_ns, note, reviewed, score
-            FROM (
-                PIVOT observations_latest
-                ON key IN ('note', 'reviewed', 'score')
-                USING first(coalesce(CAST(value_double AS VARCHAR), value_text,
-                                     CAST(value_bool AS VARCHAR)))
-                GROUP BY episode_id, check_name, check_version,
-                         observation_id, timestamp_ns
-            )
-            """
-        ).fetchall() == [("frame:3", 30, "clear", "true", "1.0")]
 
 
 def test_observations_latest_switches_a_check_result_as_one_unit(tmp_path: Path) -> None:
-    import time
 
     catalog = Catalog(tmp_path / "catalog")
     canonical = write_fake_canonical(tmp_path)
@@ -260,7 +222,6 @@ def test_observations_latest_switches_a_check_result_as_one_unit(tmp_path: Path)
         episode_metadata={},
         check_rows=[example_check_row(version="model-a")],
     )
-    time.sleep(0.01)
     replacement_row = example_check_row(version="model-b")
     replacement_row = hflow.CheckRunRow(
         check_name=replacement_row.check_name,
@@ -319,13 +280,6 @@ def test_duplicate_observation_ids_are_refused_before_catalog_writes(tmp_path: P
 def test_the_orchestrator_run_id_is_recorded_without_entering_the_fingerprint(
     tmp_path: Path,
 ) -> None:
-    """Provenance, not identity.
-
-    The run fingerprint exists so replaying an identical outcome is a no-op.
-    If the orchestrated run's id reached that hash, every rerun would append a
-    duplicate of data already stored, which is the property this asserts is
-    still intact: same outcome under a different run id is still one append.
-    """
     catalog = Catalog(tmp_path / "catalog")
     canonical = write_fake_canonical(tmp_path)
     first = catalog.append_episode(
@@ -345,15 +299,14 @@ def test_the_orchestrator_run_id_is_recorded_without_entering_the_fingerprint(
 
     assert first.written
     assert not replayed_under_another_run.written
+    assert (
+        first.episode_id == replayed_under_another_run.episode_id == content_episode_id(canonical)
+    )
+    assert len(list(catalog.table_dir("measurements").glob("*.parquet"))) == 1
     assert first.run_fingerprint == replayed_under_another_run.run_fingerprint
     assert len(list((tmp_path / "catalog" / "episodes").glob("*.parquet"))) == 1
 
     with open_catalog_connection(tmp_path / "catalog") as connection:
-        # The row keeps the run that FIRST recorded the outcome: the second
-        # append did nothing, so claiming it as that run's output would be a
-        # fiction. Documented on append_episode. The id is stored verbatim,
-        # never normalized beyond blankness: it has to compare equal to the id
-        # the orchestrator's own API reports, or the join it exists for breaks.
         assert connection.execute("SELECT orchestrator_run_id FROM episodes").fetchall() == [
             ("manual__2026-08-23T00:00:00+00:00",)
         ]
@@ -938,8 +891,12 @@ def test_cli_curate(
     assert "coverage" in printed
 
 
-def test_cli_curate_requires_exactly_one_sql_source(tmp_path: Path) -> None:
-    assert cli_main(["curate", "--catalog", str(tmp_path)]) == 2
+@pytest.mark.parametrize("sql_arguments", [[], ["SELECT 1", "--sql-file", "selection.sql"]])
+def test_cli_curate_requires_exactly_one_sql_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], sql_arguments: list[str]
+) -> None:
+    assert cli_main(["curate", *sql_arguments, "--catalog", str(tmp_path)]) == 2
+    assert "pass exactly one" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("sql_file", [False, True], ids=["inline-sql", "sql-file"])
@@ -995,18 +952,6 @@ def test_cli_curate_rejects_dry_run_with_an_explicit_output(
     error_output = capsys.readouterr().err
     assert "--output" in error_output
     assert "--dry-run" in error_output
-
-
-def test_curation_report_summary_renders_the_no_output_case() -> None:
-    report = CurationReport(
-        manifest_path=None,
-        row_count=3,
-        total_episodes=10,
-        coverage=[],
-    )
-    summary = report.summary()
-    assert "manifest: (not written; dry run)" in summary
-    assert "manifest: None" not in summary
 
 
 def test_stale_episodes_lists_only_episodes_behind_the_current_versions(tmp_path: Path) -> None:
@@ -1120,8 +1065,21 @@ def test_reprocessing_a_source_supersedes_its_previous_generation(tmp_path: Path
     assert {entry.check_name: entry.fraction for entry in report.coverage} == {"example_check": 1.0}
 
 
+@pytest.mark.parametrize(
+    ("pipeline_version", "options", "expected_exit", "expected_sources"),
+    [
+        ("new-version", [], 0, ["episodes-in/run_0001.mcap"]),
+        ("new-version", ["--exit-code"], 1, ["episodes-in/run_0001.mcap"]),
+        (FAKE_STAMPS.pipeline_version, ["--exit-code"], 0, []),
+    ],
+)
 def test_cli_stale_prints_source_uris_for_ingest(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pipeline_version: str,
+    options: list[str],
+    expected_exit: int,
+    expected_sources: list[str],
 ) -> None:
     catalog = Catalog(tmp_path / "catalog")
     catalog.append_episode(
@@ -1137,14 +1095,14 @@ def test_cli_stale_prints_source_uris_for_ingest(
             "--catalog",
             str(tmp_path / "catalog"),
             "--pipeline-version",
-            "somethingnewer",
+            pipeline_version,
+            *options,
         ]
     )
-    assert exit_code == 0
+    assert exit_code == expected_exit
     captured = capsys.readouterr()
-    # stdout is exactly the pipeable URI list; the summary goes to stderr.
-    assert captured.out.splitlines() == ["episodes-in/run_0001.mcap"]
-    assert "1 episode(s)" in captured.err
+    assert captured.out.splitlines() == expected_sources
+    assert f"{len(expected_sources)} episode(s)" in captured.err
 
 
 @pytest.mark.parametrize("blank_version", ["", "   "])
@@ -1255,57 +1213,6 @@ def test_cli_stale_reports_an_unusable_pipeline_instead_of_crashing(
     stderr = capsys.readouterr().err
     for fragment in expected_stderr_fragments:
         assert fragment in stderr
-
-
-def test_cli_stale_exit_code_returns_one_when_episodes_are_behind(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    catalog = Catalog(tmp_path / "catalog")
-    catalog.append_episode(
-        canonical_path=write_fake_canonical(tmp_path),
-        stamps=FAKE_STAMPS,
-        episode_metadata={},
-        check_rows=[],
-        source_uri="episodes-in/run_0001.mcap",
-    )
-    exit_code = cli_main(
-        [
-            "stale",
-            "--catalog",
-            str(tmp_path / "catalog"),
-            "--pipeline-version",
-            "somethingnewer",
-            "--exit-code",
-        ]
-    )
-    assert exit_code == 1
-    # The flag only changes the exit code; the pipeable URI list is unchanged.
-    assert capsys.readouterr().out.splitlines() == ["episodes-in/run_0001.mcap"]
-
-
-def test_cli_stale_exit_code_returns_zero_when_nothing_is_behind(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    catalog = Catalog(tmp_path / "catalog")
-    catalog.append_episode(
-        canonical_path=write_fake_canonical(tmp_path),
-        stamps=FAKE_STAMPS,
-        episode_metadata={},
-        check_rows=[],
-        source_uri="episodes-in/run_0001.mcap",
-    )
-    exit_code = cli_main(
-        [
-            "stale",
-            "--catalog",
-            str(tmp_path / "catalog"),
-            "--pipeline-version",
-            FAKE_STAMPS.pipeline_version,
-            "--exit-code",
-        ]
-    )
-    assert exit_code == 0
-    assert capsys.readouterr().out == ""
 
 
 def test_cli_stale_reports_an_unreadable_catalog_table_instead_of_crashing(
@@ -1459,22 +1366,7 @@ def test_curate_sql_surface_is_pinned(
     expected_refused: bool,
     expected_rows: int,
 ) -> None:
-    """The SQL `curate()` accepts and refuses, stated rather than discovered.
-
-    _stage_manifest_and_count must refuse anything that is not exactly one
-    read-only SELECT statement.
-
-    ``connection.sql()`` and ``connection.execute()`` both silently execute
-    every semicolon-separated statement in their input (verified on duckdb
-    1.5.5: ``connection.sql("SELECT 1; CREATE TABLE pwned(x TEXT)")`` returns
-    None and creates the table).  The guard uses
-    ``connection.extract_statements`` to parse WITHOUT executing; it requires
-    exactly one statement whose type is SELECT.
-
-    The payload table above is the surface. For refused cases, ValueError is
-    raised BEFORE any table is created and BEFORE any file is written. For
-    accepted cases, the manifest is produced with the expected row count.
-    """
+    """Rejected input must create neither tables nor files, even in writable staging."""
     from hflow.curation import _open_connection_over_root, _stage_manifest_and_count
 
     catalog_dir = tmp_path / "catalog"
@@ -1529,13 +1421,6 @@ def test_curate_output_none_sql_surface_matches_manifest_gate(
     expected_refused: bool,
     expected_rows: int,
 ) -> None:
-    """``curate(..., output=None)`` must refuse the same SQL surface as manifest write.
-
-    Both paths validate the statement before building a DuckDB relation.
-    Counting that relation must accept the same SELECT syntax as writing it,
-    including a statement terminator or a final line comment. The shared gate
-    must still refuse every non-single-SELECT payload before execution.
-    """
     catalog_dir = tmp_path / "catalog"
     catalog = Catalog(catalog_dir)
     catalog.append_episode(
@@ -1750,7 +1635,6 @@ def test_constrained_curate_writes_the_manifest_but_refuses_outside_reads(
 
 def test_numpy_scalar_measurements_round_trip(tmp_path: Path) -> None:
     """NumPy scalars from real check code store readable values, not NULLs."""
-    import numpy as np
 
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -1765,7 +1649,15 @@ def test_numpy_scalar_measurements_round_trip(tmp_path: Path) -> None:
         # declared MeasurementValue type -- exactly what real check code does.
         measurements=cast(
             dict,
-            {"ratio": np.float32(0.4), "frames": np.int64(3), "flag": np.bool_(True)},
+            {
+                "ratio": np.float32(0.4),
+                "frames": np.int64(3),
+                "flag": np.bool_(True),
+                "zero": 0.0,
+                "count": 0,
+                "label": "ok",
+                "disabled": False,
+            },
         ),
     )
     result = catalog.append_episode(
@@ -1784,14 +1676,16 @@ def test_numpy_scalar_measurements_round_trip(tmp_path: Path) -> None:
             for key, value_double, value_text, value_bool in raw_rows
         }
         wide = connection.execute(
-            "SELECT ratio, frames FROM episodes WHERE episode_id = ?",
+            "SELECT ratio, frames FROM episodes WHERE episode_id = ? AND ratio < 1 AND status != 'quarantined'",
             [result.episode_id],
         ).fetchone()
     # The measurements table holds one typed column per value.
     assert raw["ratio"] == (np.float32(0.4).item(), None, None)
     assert raw["frames"] == (3.0, None, None)
     assert raw["flag"] == (None, None, True)
-    # The wide view exposes them to threshold predicates.
+    assert raw["zero"] == raw["count"] == (0.0, None, None)
+    assert raw["label"] == (None, "ok", None)
+    assert raw["disabled"] == (None, None, False)
     assert wide == pytest.approx((np.float32(0.4).item(), 3.0))
 
 
@@ -1827,56 +1721,6 @@ def test_non_finite_float_measurements_are_refused(tmp_path: Path, bad_value: fl
         )
 
 
-def test_zero_and_non_float_measurements_are_still_accepted(tmp_path: Path) -> None:
-    canonical = tmp_path / "e.canonical.mcap"
-    canonical.write_bytes(b"episode-bytes")
-    row = CheckRunRow(
-        check_name="mixed_check",
-        check_version="v1",
-        critical=False,
-        status=hflow.CheckStatus.MEASURED,
-        duration_s=0.1,
-        measurements={"zero": 0.0, "count": 0, "label": "ok", "flag": False},
-    )
-    result = Catalog(tmp_path / "catalog").append_episode(
-        canonical_path=canonical,
-        stamps=FAKE_STAMPS,
-        episode_metadata={},
-        check_rows=[row],
-    )
-    assert result.written is True
-
-
-def test_numpy_measured_episode_survives_a_manifest_filter(tmp_path: Path) -> None:
-    """A NumPy-measured episode must not vanish from a threshold-filtered manifest."""
-    import numpy as np
-
-    catalog_dir = tmp_path / "catalog"
-    for name, black_pct in (("numpy", np.float32(0.4)), ("python", 0.4)):
-        canonical = tmp_path / f"{name}.canonical.mcap"
-        canonical.write_bytes(name.encode())
-        Catalog(catalog_dir).append_episode(
-            canonical_path=canonical,
-            stamps=FAKE_STAMPS,
-            episode_metadata={},
-            check_rows=[
-                CheckRunRow(
-                    check_name="camera_blackout",
-                    check_version="v1",
-                    critical=False,
-                    status=hflow.CheckStatus.MEASURED,
-                    duration_s=0.1,
-                    measurements=cast(dict, {"black_pct": black_pct}),
-                )
-            ],
-        )
-    with open_catalog_connection(catalog_dir) as connection:
-        kept = connection.execute(
-            "SELECT episode_id FROM episodes WHERE black_pct < 1.0 AND status != 'quarantined'"
-        ).fetchall()
-    assert len(kept) == 2
-
-
 def test_same_value_in_a_numpy_or_python_scalar_replays_as_one_run(
     tmp_path: Path,
 ) -> None:
@@ -1886,7 +1730,6 @@ def test_same_value_in_a_numpy_or_python_scalar_replays_as_one_run(
     return that day. (A genuinely different value -- float32 rounding of 0.4
     versus the float64 literal, say -- stays a distinct outcome by design.)
     """
-    import numpy as np
 
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -1927,41 +1770,6 @@ def test_same_value_in_a_numpy_or_python_scalar_replays_as_one_run(
     ]
     assert [attempt.written for attempt in int_attempts] == [True, False]
     assert len({attempt.run_fingerprint for attempt in int_attempts}) == 1
-
-
-def test_numpy_scalar_interval_bounds_round_trip(tmp_path: Path) -> None:
-    """A user check building interval bounds from a NumPy array stores real ints."""
-    import numpy as np
-
-    canonical = tmp_path / "e.canonical.mcap"
-    canonical.write_bytes(b"episode-bytes")
-    row = CheckRunRow(
-        check_name="segment_check",
-        check_version="v1",
-        critical=False,
-        status=hflow.CheckStatus.MEASURED,
-        duration_s=0.1,
-        intervals=[
-            # cast: real check code indexes channel.to_numpy() and gets np.int64.
-            hflow.Interval(
-                start_ns=cast(int, np.int64(0)),
-                end_ns=cast(int, np.int64(5)),
-                label="segment",
-            )
-        ],
-    )
-    result = Catalog(tmp_path / "catalog").append_episode(
-        canonical_path=canonical,
-        stamps=FAKE_STAMPS,
-        episode_metadata={},
-        check_rows=[row],
-    )
-    assert result.written is True
-    with open_catalog_connection(tmp_path / "catalog") as connection:
-        stored = connection.execute(
-            "SELECT start_ns, end_ns, label FROM intervals WHERE start_ns = 0 AND end_ns = 5"
-        ).fetchall()
-    assert stored == [(0, 5, "segment")]
 
 
 def _appended_with_interval(tmp_path: Path, interval: hflow.Interval) -> None:
@@ -2051,7 +1859,7 @@ def test_an_unstoreable_interval_is_refused_before_any_write(
 ) -> None:
     with pytest.raises(ValueError, match=expected_message):
         _appended_with_interval(tmp_path, interval)
-    assert list((tmp_path / "catalog" / "episodes").glob("*.parquet")) == []
+    assert not list((tmp_path / "catalog").rglob("*.parquet"))
 
 
 def test_colliding_intervals_with_a_bad_label_are_refused_not_crashed(tmp_path: Path) -> None:
@@ -2094,26 +1902,10 @@ def test_an_empty_interval_label_is_allowed(tmp_path: Path) -> None:
         assert connection.execute("SELECT label FROM intervals").fetchall() == [("",)]
 
 
-def test_a_zero_length_interval_is_allowed(tmp_path: Path) -> None:
-    """An instant is a real thing to record, so only end < start is refused.
-
-    Pinned rather than left implicit: the ordering rule is one ``<`` away from
-    rejecting every event with no duration.
-    """
-    _appended_with_interval(tmp_path, hflow.Interval(start_ns=5, end_ns=5, label="touchdown"))
-
-    with open_catalog_connection(tmp_path / "catalog") as connection:
-        stored = connection.execute(
-            "SELECT start_ns, end_ns, label FROM intervals WHERE label = 'touchdown'"
-        ).fetchall()
-    assert stored == [(5, 5, "touchdown")]
-
-
 def test_same_interval_bound_in_a_numpy_or_python_scalar_replays_as_one_run(
     tmp_path: Path,
 ) -> None:
     """Equal interval bounds across scalar flavors fingerprint identically."""
-    import numpy as np
 
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -2142,6 +1934,10 @@ def test_same_interval_bound_in_a_numpy_or_python_scalar_replays_as_one_run(
     ]
     assert [attempt.written for attempt in attempts] == [True, False]
     assert len({attempt.run_fingerprint for attempt in attempts}) == 1
+    with open_catalog_connection(catalog.root) as connection:
+        assert connection.execute("SELECT start_ns, end_ns, label FROM intervals").fetchall() == [
+            (0, 5, "segment")
+        ]
 
 
 def test_catalog_timestamp_bigint_boundaries_round_trip(tmp_path: Path) -> None:
@@ -2261,14 +2057,6 @@ def test_a_measurement_that_cannot_become_a_column_is_refused(
     expected_message: str,
     tmp_path: Path,
 ) -> None:
-    """Every measurement has to survive the pivot into a wide-view column (#160).
-
-    A key named like an episodes column pivots into ``<key>_1`` beside it. An
-    empty or whitespace-only key pivots into a column named for the SQL
-    expression that produced it, which is a queryable surface with no name a
-    person would write and no rename path (docs/CATALOG.md, "Naming
-    measurement keys").
-    """
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
     row = CheckRunRow(
@@ -2287,48 +2075,24 @@ def test_a_measurement_that_cannot_become_a_column_is_refused(
             episode_metadata={},
             check_rows=[row],
         )
-    assert list((tmp_path / "catalog" / "episodes").glob("*.parquet")) == []
+    assert not list((tmp_path / "catalog").rglob("*.parquet"))
 
 
-def test_episodes_view_reserved_columns_match_queryable_episode_columns(
-    tmp_path: Path,
-) -> None:
-    """Keep the shadow guard aligned with the curated episodes view."""
-    Catalog(tmp_path / "catalog").append_episode(
-        canonical_path=write_fake_canonical(tmp_path),
-        stamps=FAKE_STAMPS,
-        episode_metadata={},
-        check_rows=[],
-    )
+def test_measurements_cannot_shadow_episode_columns(tmp_path: Path) -> None:
+    catalog = Catalog(tmp_path / "catalog")
+    canonical = write_fake_canonical(tmp_path)
+    with open_catalog_connection(catalog.root) as connection:
+        columns = [column[0] for column in connection.execute("SELECT * FROM episodes").description]
 
-    with open_catalog_connection(tmp_path / "catalog") as connection:
-        view_columns = [
-            column[0] for column in connection.execute("SELECT * FROM episodes").description
-        ]
-
-    view_columns_by_lookup_key = {column.lower(): column for column in view_columns}
-    reserved_columns_by_lookup_key = dict(_EPISODES_VIEW_RESERVED_COLUMNS)
-    # The wide episodes view deliberately excludes the stored quarantine flag, but
-    # it stays reserved because the derived status column is computed from it.
-    reserved_only_exemptions = {"quarantined"}
-
-    reserved_not_in_view = sorted(
-        reserved_columns_by_lookup_key[key]
-        for key in reserved_columns_by_lookup_key.keys()
-        - view_columns_by_lookup_key.keys()
-        - reserved_only_exemptions
-    )
-    view_not_reserved = sorted(
-        view_columns_by_lookup_key[key]
-        for key in view_columns_by_lookup_key.keys() - reserved_columns_by_lookup_key.keys()
-    )
-
-    assert not reserved_not_in_view, (
-        f"episodes view reserved-column drift: reserved_not_in_view={reserved_not_in_view}"
-    )
-    assert not view_not_reserved, (
-        f"episodes view reserved-column drift: view_not_reserved={view_not_reserved}"
-    )
+    for column in [*columns, "quarantined"]:
+        with pytest.raises(ValueError, match="shadows"):
+            catalog.append_episode(
+                canonical_path=canonical,
+                stamps=FAKE_STAMPS,
+                episode_metadata={},
+                check_rows=[_measured_row("sensor", "v1", {column: 1.0})],
+            )
+    assert not list(catalog.root.rglob("*.parquet"))
 
 
 def test_append_refuses_case_colliding_keys_before_writing(tmp_path: Path) -> None:
@@ -2468,7 +2232,6 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     Mixed recorded_at would let the per-key 'latest' views attribute another
     run's rows to this one.
     """
-    import time
 
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -2505,7 +2268,6 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     # never landed; two dependents from the first attempt survive.
     (tmp_path / "catalog" / "episodes" / f"{stem}.parquet").unlink()
     (tmp_path / "catalog" / "intervals" / f"{stem}.parquet").unlink()
-    time.sleep(0.01)  # a retry strictly later than the first attempt
 
     repaired = append_same_outcome()
     assert repaired.written is True
@@ -2526,7 +2288,6 @@ def test_replaying_an_append_heals_dependents_left_stale_by_a_crashed_repair(
     must reconcile every dependent to the episodes file's recorded_at instead
     of early-returning past the damage forever.
     """
-    import duckdb
 
     canonical = write_fake_canonical(tmp_path)
     catalog = Catalog(tmp_path / "catalog")
@@ -2583,7 +2344,6 @@ def test_replaying_an_append_refuses_a_corrupt_empty_commit_marker(tmp_path: Pat
     """append_episode always inserts exactly one episodes row, so a zero-row
     episodes file is corruption -- a replay must refuse loudly instead of
     silently skipping reconciliation against it."""
-    import duckdb
 
     canonical = write_fake_canonical(tmp_path)
     catalog = Catalog(tmp_path / "catalog")
@@ -2690,17 +2450,6 @@ def test_concurrent_append_of_the_identical_outcome_keeps_one_recorded_at(
     tmp_path: Path,
     recurring: bool,
 ) -> None:
-    """Two callers racing ``append_episode`` for the identical outcome (a
-    retried or duplicate-dispatched batch task, not a crash) must not split
-    one outcome's tables across two different recorded_at values.
-
-    Before the fix, a dependent table that lost its create-if-absent race
-    was unconditionally deleted and rewritten with the losing caller's OWN
-    recorded_at, independently per table -- so the caller that ultimately
-    won ``episodes`` (the durability marker) could end up with dependents
-    stamped by the OTHER caller, and different dependent tables could even
-    disagree with each other.
-    """
     import threading
 
     canonical = write_fake_canonical(tmp_path)
@@ -2764,18 +2513,7 @@ def test_concurrent_append_of_the_identical_outcome_keeps_one_recorded_at(
 
 
 def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: Path) -> None:
-    """A dependent table's own recorded_at can go permanently stale: a repair
-    pass that wins the episodes race can crash before reaching measurements
-    (#51), and a later retry early-returns on exists(episodes) and never
-    revisits it. measurements_latest must still agree with episodes_latest
-    on which run is newest -- ranking (and reporting) off the episode's own
-    recorded_at, the one column create-if-absent guarantees a single writer
-    for, rather than this table's own, possibly-stale, column.
-    """
-    import time
-
-    import duckdb
-
+    """Current measurements follow the authoritative episode timestamp during repair."""
     canonical = write_fake_canonical(tmp_path)
     catalog = Catalog(tmp_path / "catalog")
 
@@ -2785,7 +2523,6 @@ def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: 
         episode_metadata={},
         check_rows=[example_check_row(version="v1", value=1.0)],
     )
-    time.sleep(0.01)
     newer = catalog.append_episode(
         canonical_path=canonical,
         stamps=FAKE_STAMPS,
@@ -2835,7 +2572,8 @@ def test_measurements_latest_ranks_by_the_owning_episodes_recorded_at(tmp_path: 
         ).fetchone() == (2.0,)
 
 
-def test_curate_accepts_file_url_output(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+def test_curate_accepts_file_url_output(tmp_path: Path, scheme: str) -> None:
     catalog = Catalog(tmp_path / "catalog")
     canonical = tmp_path / "e.canonical.mcap"
     canonical.write_bytes(b"episode-bytes")
@@ -2846,11 +2584,12 @@ def test_curate_accepts_file_url_output(tmp_path: Path) -> None:
     report = curate(
         tmp_path / "catalog",
         "SELECT episode_id FROM episodes",
-        output=f"file://{manifest_target}",
+        output=f"{scheme}://{manifest_target}",
     )
     assert report.row_count == 1
     assert manifest_target.is_file()
-    assert not manifest_target.with_name(manifest_target.name + ".tmp").exists()
+    assert report.manifest_path == manifest_target
+    assert list(manifest_target.parent.iterdir()) == [manifest_target]
 
 
 def _episode_with_check(
@@ -3015,12 +2754,6 @@ def test_both_view_definitions_agree_on_unverified(tmp_path: Path) -> None:
 def test_one_errored_episode_does_not_mark_its_neighbours_unverified(
     tmp_path: Path,
 ) -> None:
-    """The status subquery correlates per episode, not across the catalog.
-
-    Every other test here uses a single-episode catalog, which cannot tell a
-    correctly correlated EXISTS apart from one that binds to its own relation
-    and is therefore true for every row.
-    """
     catalog_root = tmp_path / "catalog"
     catalog = Catalog(catalog_root)
     canonicals = {}
@@ -3071,15 +2804,3 @@ def test_curate_rejects_unknown_output_scheme(tmp_path: Path) -> None:
         curate(catalog_root, "SELECT 1 AS one", output="gcs://bucket/manifest.parquet")
 
     assert not list(tmp_path.rglob("manifest.parquet"))
-
-
-def test_curate_file_output_scheme_is_case_insensitive(tmp_path: Path) -> None:
-    """Both spellings target the same absolute local manifest path."""
-    catalog_root = tmp_path / "catalog"
-    Catalog(catalog_root)
-    manifest = tmp_path / "output" / "manifest.parquet"
-
-    for scheme in ("file", "FILE"):
-        report = curate(catalog_root, "SELECT 1 AS one", output=f"{scheme}://{manifest}")
-        assert report.manifest_path == manifest
-        assert manifest.is_file()

@@ -234,7 +234,9 @@ def test_moving_foreground_does_not_become_camera_motion() -> None:
         left = 10 + 4 * frame_index
         frame[70:170, left : left + 100] = foreground
         frames.append(frame)
-    for observation in iter_frame_motion(frames, settings=CameraMotionStreamSettings(30)):
+    observations = list(iter_frame_motion(frames, settings=CameraMotionStreamSettings(30)))
+    assert len(observations) == len(frames) - 1
+    for observation in observations:
         assert isinstance(observation.measurement, MeasuredCameraMotion)
         transform = observation.measurement.transform
         assert (

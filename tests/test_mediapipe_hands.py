@@ -1,16 +1,4 @@
-"""Tests for the MediaPipe hand-detection check.
-
-The extra is deliberately absent from the development environment (it is a
-model; see pyproject.toml), so almost everything here tests the layer that does
-not need it: the frame arithmetic, the interval construction, the model-asset
-resolution, and the promise that registering the check does not require the
-model to be installed. The end-to-end case is opt-in via
-``HFLOW_MEDIAPIPE_TESTS=1``.
-
-The mocked detector test exercises the timestamp and interval plumbing without
-the optional model. The opt-in test below covers the real MediaPipe integration;
-synthetic footage still cannot prove that the model detects a real hand.
-"""
+"""Frame arithmetic, model acquisition, registration and optional inference."""
 
 import asyncio
 import hashlib
@@ -32,7 +20,6 @@ from hflow.mediapipe_hands import (
     PINNED_HAND_MODEL_SHA256,
     FrameHandCounts,
     HandModelNotAvailableError,
-    _measure_mediapipe_hands,
     _no_detection_intervals,
     _resolved_hand_model_digest,
     hand_landmarker_model_path,
@@ -69,19 +56,12 @@ class TestFrameArithmetic:
         assert summary.two_hand_share == 0.5
 
     def test_nothing_measured_is_not_a_share_of_zero(self) -> None:
-        """A camera that could not be sampled did not have hands absent from
-        it. Recording 0.0 would put that claim in the catalog, so the share is
-        absent and only the denominator is recorded.
-        """
         summary = summarize_hand_detections([])
         assert summary.frame_count == 0
         assert summary.any_hand_share is None
         assert summary.two_hand_share is None
 
     def test_handedness_counts_separate_two_hands_from_one_hand_twice(self) -> None:
-        """Two detections labelled the same way is a different fact from one of
-        each, and the total alone cannot tell them apart.
-        """
         one_of_each = summarize_hand_detections([_frame(2, left=1, right=1)])
         assert (one_of_each.frames_with_a_left_hand, one_of_each.frames_with_a_right_hand) == (1, 1)
 
@@ -124,23 +104,13 @@ class TestAbsenceIntervals:
     ) -> None:
         log_times_ns = [index * _SECOND_NS for index in range(len(hand_counts))]
         intervals = _no_detection_intervals(
-            log_times_ns, [_frame(count) for count in hand_counts], "no_hand_detected:/cam"
+            log_times_ns,
+            [_frame(count) for count in hand_counts],
+            "no_hand_detected:/cam",
+            sample_indices=range(len(hand_counts)),
         )
         assert [(interval.start_ns, interval.end_ns) for interval in intervals] == expected_spans
         assert all(interval.label == "no_hand_detected:/cam" for interval in intervals)
-
-    def test_a_skipped_sampling_tick_splits_absence_runs(self) -> None:
-        log_times_ns = [0, 2 * _SECOND_NS, 3 * _SECOND_NS]
-        intervals = _no_detection_intervals(
-            log_times_ns,
-            [_frame(0), _frame(0), _frame(1)],
-            "no_hand_detected:/cam",
-            sample_indices=[0, 2, 3],
-        )
-
-        assert [(interval.start_ns, interval.end_ns) for interval in intervals] == [
-            (2 * _SECOND_NS, 3 * _SECOND_NS)
-        ]
 
 
 class TestModelAcquisition:
@@ -151,8 +121,6 @@ class TestModelAcquisition:
         own_model.write_bytes(b"not really a model")
         monkeypatch.setenv(HAND_LANDMARKER_MODEL_ENV_VAR, str(own_model))
         assert hand_landmarker_model_path() == own_model
-        # The recorded digest describes what ran, not what was pinned.
-        assert _resolved_hand_model_digest() == hashlib.sha256(b"not really a model").hexdigest()
 
     def test_an_override_to_a_missing_file_names_the_variable(
         self, monkeypatch: pytest.MonkeyPatch, cleared_model_caches: None
@@ -238,7 +206,7 @@ class TestRegistrationWithoutTheModel:
 
 class TestMissingSampleTiming:
     def test_missing_sampling_tick_keeps_detector_and_absence_times(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleared_model_caches: None
     ) -> None:
         """A skipped sample keeps detector times and splits absence intervals."""
         spec = SyntheticEpisodeSpec(duration_s=4.0, image_hz=5.0, cameras=("wrist_cam",))
@@ -290,17 +258,20 @@ class TestMissingSampleTiming:
             yield sampled_frames
 
         monkeypatch.setattr("hflow.mediapipe_hands._import_mediapipe", lambda: fake_mediapipe)
-        monkeypatch.setattr("hflow.mediapipe_hands.hand_landmarker_model_path", lambda: tmp_path)
-        monkeypatch.setattr(
-            "hflow.mediapipe_hands._resolved_hand_model_digest", lambda: "test-digest"
-        )
+        model_path = tmp_path / "model.task"
+        model_path.write_bytes(b"test model")
+        monkeypatch.setenv(HAND_LANDMARKER_MODEL_ENV_VAR, str(model_path))
         monkeypatch.setattr("hflow.mediapipe_hands.rgb_frames", fake_rgb_frames)
-        monkeypatch.setattr("hflow.mediapipe_hands.resolved_video_measurement_toolchain", object)
 
         with Episode(canonical) as episode:
-            result = _measure_mediapipe_hands(episode, sample_fps=1.0)
+            result = asyncio.run(mediapipe_hand_detection(episode, sample_fps=1.0))
 
         assert detector_timestamps_ms == [0, 2000, 3000]
+        assert result.measurements["/wrist_cam/compressed/hand_detected_frame_share"] == 1 / 3
+        assert (
+            result.measurements["/wrist_cam/compressed/hand_model_digest"]
+            == hashlib.sha256(b"test model").hexdigest()
+        )
         (interval,) = result.intervals
         assert (interval.start_ns, interval.end_ns) == (
             spec.start_time_ns + 2_000_000_000,

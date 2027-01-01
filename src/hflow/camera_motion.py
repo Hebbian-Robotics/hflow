@@ -85,6 +85,13 @@ def stream_camera_motion(
             observations.close()
 
 
+def _camera_shake_bin_width(integer_rate: int) -> int:
+    if integer_rate < 4096:
+        return 1
+    octave = integer_rate.bit_length() - 1
+    return 1 << (octave - 6)
+
+
 @dataclass(frozen=True, slots=True)
 class CameraShakeRateBin:
     """Assessed duration in one bounded-width residual-rate interval."""
@@ -98,31 +105,18 @@ class CameraShakeRateBin:
             or self.rate_floor_degrees_per_second < 0
         ):
             raise ValueError("rate floor must be a nonnegative integer")
-        if self.rate_floor_degrees_per_second >= 4096:
-            octave = self.rate_floor_degrees_per_second.bit_length() - 1
-            bin_width = 1 << (octave - 6)
-            if self.rate_floor_degrees_per_second % bin_width:
-                raise ValueError("rate floor does not align with a logarithmic bin")
+        if self.rate_floor_degrees_per_second % _camera_shake_bin_width(
+            self.rate_floor_degrees_per_second
+        ):
+            raise ValueError("rate floor does not align with a logarithmic bin")
         if not math.isfinite(self.assessed_seconds) or self.assessed_seconds <= 0:
             raise ValueError("assessed duration must be positive and finite")
 
 
 def _camera_shake_rate_floor(rate_degrees_per_second: float) -> int:
     integer_rate = math.floor(rate_degrees_per_second)
-    if integer_rate < 4096:
-        return integer_rate
-    octave = integer_rate.bit_length() - 1
-    bin_width = 1 << (octave - 6)
+    bin_width = _camera_shake_bin_width(integer_rate)
     return integer_rate // bin_width * bin_width
-
-
-def _camera_shake_rate_bin_upper_bound(rate_floor_degrees_per_second: int) -> float:
-    bin_width = (
-        1
-        if rate_floor_degrees_per_second < 4096
-        else 1 << (rate_floor_degrees_per_second.bit_length() - 7)
-    )
-    return float(rate_floor_degrees_per_second + bin_width)
 
 
 def camera_shake_rate_percentile(
@@ -155,11 +149,9 @@ def camera_shake_rate_percentile(
             upper_index = middle_index
         else:
             lower_index = middle_index + 1
-    selected_bin = ordered_bins[lower_index]
+    rate_floor = ordered_bins[lower_index].rate_floor_degrees_per_second
     try:
-        bin_upper_bound = _camera_shake_rate_bin_upper_bound(
-            selected_bin.rate_floor_degrees_per_second
-        )
+        bin_upper_bound = float(rate_floor + _camera_shake_bin_width(rate_floor))
     except OverflowError:
         return maximum_shake_degrees_per_second
     return min(bin_upper_bound, maximum_shake_degrees_per_second)

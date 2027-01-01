@@ -71,17 +71,11 @@ def test_order_by_a_column_whose_name_contains_a_question_mark(
     )
     assert ordered.status_code == 200, ordered.text
     values = [row["gripper_ok?"] for row in ordered.json()["rows"]]
-    assert values == sorted(values)
+    assert values == [0.0, 1.0]
     # The rendered display SQL still round-trips (its '?' is inside a quoted
     # identifier, never miscounted as a bind placeholder).
     assert 'ORDER BY "gripper_ok?"' in ordered.json()["sql"]
 
-
-def test_order_by_a_question_mark_column_with_a_filter(
-    question_mark_column_api: TestClient,
-) -> None:
-    # A filter adds real bind placeholders; the '?' in the order_by identifier
-    # must still not be counted among them.
     filtered = question_mark_column_api.get(
         "/api/v1/episodes", params={"order_by": "gripper_ok?", "task": "fold"}
     )

@@ -1061,7 +1061,7 @@ def test_run_metadata_document_persists_the_existing_schema(tmp_path: Path) -> N
     assert document["schema_version"] == 1
 
 
-def test_summarize_evaluation_results_persists_the_existing_schema() -> None:
+def test_summarize_evaluation_results_returns_the_core_summary_schema() -> None:
     run_metadata = RunMetadata(
         label="run-label",
         fingerprint="0" * 64,
@@ -1220,7 +1220,6 @@ def test_natural_sampling_selects_reproducible_episodes_and_frames() -> None:
         sample_seed=7,
     )
     selected_frame_indices = _selected_frame_indices(
-        first_episode_selection[0],
         300,
         source_uri=str(first_episode_selection[0]),
         frame_stride=30,
@@ -1256,7 +1255,6 @@ def test_episode_sampling_ranks_same_named_sources_by_source_uri() -> None:
 
 def test_frame_sampling_ranks_same_named_sources_by_source_uri() -> None:
     first_selection = _selected_frame_indices(
-        Path("run-a/episode.mcap"),
         300,
         source_uri="run-a/episode.mcap",
         frame_stride=30,
@@ -1265,7 +1263,6 @@ def test_frame_sampling_ranks_same_named_sources_by_source_uri() -> None:
         sample_seed=7,
     )
     second_selection = _selected_frame_indices(
-        Path("run-b/episode.mcap"),
         300,
         source_uri="run-b/episode.mcap",
         frame_stride=30,

@@ -1,18 +1,4 @@
-"""The App: check registration and the in-process dev loop.
-
-``app.test(episode)`` is the dev loop: transform one input file into a
-canonical episode, run every registered check and enrichment in-process --
-no Docker, no scheduler -- and report measurements. ``app.run()`` provisions
-the Docker Compose Airflow runtime (``hflow.runtime``) for durable,
-observable batch ingestion of the same pipeline.
-
-Ordering and gates follow docs/ARCHITECTURE.md: steps declaring resources
-(``requires``/``uses``) run after plain ones (cheap-first), and a failed
-verdict on a ``critical`` check quarantines the episode -- a tag, never a
-deletion -- and skips its downstream steps. A check *crashing* is
-infrastructure, not data: it is reported as an error, never recorded as a
-quality outcome.
-"""
+"""Register pipeline steps and process episodes in the caller's event loop."""
 
 import asyncio
 import hashlib
@@ -104,9 +90,9 @@ from hflow.reader import open_reader, verify_canonical_integrity
 from hflow.resample import DerivedSeries
 from hflow.step_selection import (
     ALL_REGISTERED_STEPS,
+    ProcessSelection,
     RegisteredStepSelection,
     SelectedRegisteredSteps,
-    registered_step_is_selected,
 )
 from hflow.steps import (
     RUN_PROFILES,
@@ -145,8 +131,6 @@ from hflow.workspace import RUNTIME_BUNDLE_DIRECTORY_NAME, Workspace
 
 logger = logging.getLogger(__name__)
 
-# The contract a @app.transform override implements: (source, output, config)
-# -> the stamps it wrote. See :meth:`App.transform`.
 TransformFunction = Callable[[Path, Path, TransformConfig], EpisodeStamps]
 
 
@@ -200,7 +184,7 @@ def _resolve_local_source_reference(source_reference: Path | str, root_path: Pat
         )
     root_candidate_exists = root_candidate.is_file()
 
-    if cwd_candidate_exists and root_candidate_exists and cwd_candidate != root_candidate:
+    if cwd_candidate_exists and root_candidate_exists:
         raise ValueError(
             f"relative source reference {str(source_reference)!r} is ambiguous: "
             f"it names both the working-directory file {cwd_candidate} and the "
@@ -220,40 +204,15 @@ def _local_source_identity(resolved_source_path: Path, root_path: Path) -> str:
         return str(resolved_source_path)
 
 
-# The environment override for an App constructed without an explicit data
-# root: the runtime (or a control plane provisioning a hosted workspace)
-# exports it, and the same pipeline file runs unedited at every vantage --
-# dev laptop, container mount, or per-workspace bucket prefix.
 DATA_ROOT_ENVIRONMENT_VARIABLE = "HFLOW_DATA_ROOT"
 DEFAULT_DATA_ROOT = "./data"
 
 
 def default_data_root() -> "Path | str | StorageRoot":
-    """The workspace hflow acts on when no argument and no flag names one.
-
-    The one owner of that answer, because more than one entry point asks it and
-    they must not disagree. The CLI resolves it for ``--catalog`` and
-    ``--output`` defaults; :class:`App` resolves it for a pipeline written as
-    ``hflow.App("name")``, which is the shape the docs and examples now teach.
-    Two implementations of this order is how ``hflow ingest`` ends up writing
-    one workspace while ``hflow curate`` reads another.
-
-    1. ``HFLOW_DATA_ROOT`` -- how a runtime or a control plane injects the
-       workspace's root, and above the file on purpose: the file is committed
-       beside the pipeline, and a shell pointed at another workspace must not
-       need the repository edited.
-    2. the nearest ancestor ``hflow.toml`` (:mod:`hflow.project`)
-    3. ``./data``, the historical local default
-
-    An explicit ``data_root=`` argument or ``--data-root`` flag outranks all
-    three and never reaches here.
-    """
+    """Resolve the CLI and App default. Environment overrides the committed project file."""
     environment_data_root = os.environ.get(DATA_ROOT_ENVIRONMENT_VARIABLE)
     if environment_data_root:
         return environment_data_root
-    # Imported here rather than at module scope: hflow.project is a small leaf
-    # module, but App construction is on the import path of every pipeline and
-    # the ancestor walk only matters when nothing else answered.
     from hflow.project import ProjectConfig, find_project_config
 
     match find_project_config():
@@ -274,17 +233,8 @@ def _resolve_data_root(data_root: "Path | str | StorageRoot | None") -> "Path | 
     return default_data_root()
 
 
-# The ingest stage graph's "Media" sub-DAG collapsed to its v1 built-in: one
-# contact sheet per camera topic, recorded exactly like an enrichment so its
-# catalog rows flow through CheckRunRow like everything else.
 MEDIA_CONTACT_SHEET_STEP_NAME = "media/contact_sheet"
-# "2": sheet file names gained the collision-resistant topic digest (#535),
-# so the published artifact URIs this step records change.
 MEDIA_CONTACT_SHEET_STEP_VERSION = parse_step_version("2")
-# The framework-owned step that records a check-lane refusal: one row naming
-# why the lane stood down, queryable by its error value. Not registered on
-# the App; it exists only on the refusal record (see
-# :func:`_canonical_integrity_refusal_run`).
 CANONICAL_INTEGRITY_STEP_NAME = "integrity/canonical"
 CANONICAL_INTEGRITY_STEP_VERSION = parse_step_version("1")
 _MEDIA_CONTACT_SHEET_FPS = 0.5
@@ -300,42 +250,29 @@ class _TransformKind(StrEnum):
 
 @dataclass(frozen=True)
 class _SyncReuseWitness:
-    """Enough to decide that re-running sync would rewrite byte-identical output.
+    """A partial witness cannot prove that a canonical episode is reusable."""
 
-    Complete or absent: a partial witness cannot prove that re-running sync
-    would reproduce the existing canonical, so the parser drops the whole
-    group rather than letting the surviving fields answer for the missing one.
-    """
-
-    # Which source BYTES produced the canonical. Content, never size+mtime:
-    # this repo identifies by content everywhere, and a same-length rewrite
-    # or a preserved mtime would defeat the weaker test silently.
     source_digest: str
-    # The transform is stamped with an ffmpeg version that does NOT reach
-    # pipeline_version, and different builds genuinely encode differently.
+    # Different encoders can produce different bytes under one pipeline version.
     ffmpeg_version: str
-    # An @app.transform override is contractually required to end in
-    # write_canonical_episode, so it stamps the SAME pipeline_version the
-    # default transform would: without this, REMOVING an override would reuse
-    # a canonical the current pipeline cannot produce.
+    # An override can stamp the same pipeline version as the default transform.
     transform_kind: _TransformKind
 
 
 @dataclass(frozen=True)
 class _SyncCompletion:
-    """Proof that sync completed for one source path and canonical version.
-
-    ``reuse_witness`` is optional because markers written before it existed
-    are still valid proof for the non-sync stages, which is all those stages
-    ever asked of them. A witness-less marker simply never satisfies the reuse
-    gate: one re-transcode rewrites it in the current shape, and that is the
-    whole migration.
-    """
+    """Legacy markers without a witness still authorize non-sync stages."""
 
     source_path: str
     schema_version: str
     pipeline_version: str
     reuse_witness: _SyncReuseWitness | None = None
+
+    def matches_provenance(self, stamps: EpisodeStamps) -> bool:
+        return (
+            self.schema_version == stamps.schema_version
+            and self.pipeline_version == stamps.pipeline_version
+        )
 
 
 def _source_identity(source_reference: Path | str, storage_root: StorageRoot) -> str:
@@ -442,37 +379,28 @@ def _read_sync_completion_marker(marker_path: Path) -> _SyncCompletion:
                 f"{field_name!r} must be a non-empty string"
             )
         required_values[field_name] = field_value
-    # Parsed leniently, on purpose: a missing, partial, malformed, or future
-    # witness means "cannot prove reuse is safe", which the gate treats as a
-    # miss. Keeping the basic marker readable preserves legacy non-sync stages.
-    source_digest = marker_payload.get("source_digest")
-    ffmpeg_version = marker_payload.get("ffmpeg_version")
-    raw_transform_kind = marker_payload.get("transform_kind")
-    reuse_witness: _SyncReuseWitness | None = None
-    if (
-        isinstance(source_digest, str)
-        and source_digest
-        and isinstance(ffmpeg_version, str)
-        and ffmpeg_version
-        and isinstance(raw_transform_kind, str)
-        and raw_transform_kind
-    ):
-        try:
-            transform_kind = _TransformKind(raw_transform_kind)
-        except ValueError:
-            transform_kind = None
-        if transform_kind is not None:
-            reuse_witness = _SyncReuseWitness(
-                source_digest=source_digest,
-                ffmpeg_version=ffmpeg_version,
-                transform_kind=transform_kind,
-            )
     return _SyncCompletion(
         source_path=required_values["source_path"],
         schema_version=required_values["schema_version"],
         pipeline_version=required_values["pipeline_version"],
-        reuse_witness=reuse_witness,
+        reuse_witness=_parse_sync_reuse_witness(marker_payload),
     )
+
+
+def _parse_sync_reuse_witness(marker: dict[str, object]) -> _SyncReuseWitness | None:
+    match marker:
+        case {
+            "source_digest": str(source_digest),
+            "ffmpeg_version": str(ffmpeg_version),
+            "transform_kind": str(kind),
+        } if source_digest and ffmpeg_version:
+            try:
+                transform_kind = _TransformKind(kind)
+            except ValueError:
+                return None
+            return _SyncReuseWitness(source_digest, ffmpeg_version, transform_kind)
+        case _:
+            return None
 
 
 def _render_contact_sheets(canonical_episode: Episode, media_directory: Path) -> EnrichmentResult:
@@ -489,7 +417,6 @@ def _render_contact_sheets(canonical_episode: Episode, media_directory: Path) ->
             for info in canonical_episode.channels.values()
             if info.topic == camera_topic
         ):
-            # A declared camera with no messages has no frames to sheet (#528).
             continue
         frames = canonical_episode.frames(camera_topic, fps=_MEDIA_CONTACT_SHEET_FPS)
         sheet_path = media_directory / f"{_sanitize_topic(camera_topic)}.jpg"
@@ -499,15 +426,6 @@ def _render_contact_sheets(canonical_episode: Episode, media_directory: Path) ->
 
 
 def media_contact_sheet_step_version() -> StepVersion:
-    """The explicit version of the engine's contact-sheet step.
-
-    One owner, because two things now need it: :meth:`App.process` stamps the
-    step's catalog rows with it, and :mod:`hflow.stage_planning` asks whether a
-    row at this version already exists before spending a decode pass. A planner
-    that recomputed it its own way would schedule the media stage forever the
-    first time the two spellings drifted.
-
-    """
     return MEDIA_CONTACT_SHEET_STEP_VERSION
 
 
@@ -588,14 +506,6 @@ async def _run_with_bounded_concurrency[ConcurrentInputT, ConcurrentResultT](
     return [results_by_input_index[index] for index in range(len(inputs))]
 
 
-@dataclass(frozen=True)
-class _PreparedProcessConfiguration:
-    """Run selections whose endpoint preflight has already succeeded."""
-
-    enabled_stages: frozenset[Stage]
-    registered_step_selection: RegisteredStepSelection
-
-
 def _canonical_file_state(path: Path) -> tuple[int, int, int, int, int]:
     status = path.stat()
     return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
@@ -618,8 +528,7 @@ class _PreparedCanonicalEpisode:
 
     def unchanged_episode_id(self) -> str | None:
         """Reuse the scratch ID only while the same file remains unchanged."""
-        # POSIX ctime catches in-place rewrites that restore mtime. On Windows
-        # it can be the creation time, so keep hashing at append there.
+        # POSIX ctime catches rewrites that restore mtime. Windows ctime can be creation time.
         if os.name == "posix" and _canonical_file_state(self.canonical_path) == self.file_state:
             return self.episode_id
         return None
@@ -628,28 +537,7 @@ class _PreparedCanonicalEpisode:
 def _unsatisfiable_check_parameters(
     function: Callable[..., object],
 ) -> tuple[list[str], bool]:
-    """Required parameters a registered check could never receive.
-
-    At run time a check is called with exactly one argument: the canonical
-    episode (``registered.function(canonical_episode)``). A check is only
-    satisfiable if it can accept that episode positionally and every other
-    parameter is optional (has a default) or is a ``*args``/``**kwargs``
-    sink. Parameters the runtime call cannot supply (required
-    positional-or-keyword beyond the episode, required keyword-only) would
-    make every episode fail with a ``TypeError`` that the App records as an
-    infrastructure error at ingest time.
-
-    Returns ``(surplus, accepts_episode)``: the names of required parameters
-    beyond the episode, and whether the signature has any slot that can
-    receive the episode positionally (a plain parameter, or ``*args``, which
-    absorbs it). ``**kwargs`` alone is not a slot: it cannot absorb a
-    positional argument.
-
-    A default on the first positional parameter does not stop it being the
-    episode's slot. ``def check(episode=None)`` is called as
-    ``check(canonical_episode)`` and the default is simply never used, so it
-    is satisfiable and must keep registering.
-    """
+    """Return required extras and whether a positional Episode can be supplied."""
     try:
         parameters = inspect.signature(function).parameters.values()
     except (TypeError, ValueError):
@@ -663,8 +551,6 @@ def _unsatisfiable_check_parameters(
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
         ):
             if not seen_episode:
-                # The first positional slot takes the episode whether or not
-                # it has a default, so claim it before testing for one.
                 seen_episode = True
                 continue
             if parameter.default is not inspect.Parameter.empty:
@@ -692,12 +578,7 @@ class _RegistrationStepKind(StrEnum):
     DERIVED_CHANNEL = "derived channel"
 
 
-# Every step below is invoked with exactly one positional argument, an Episode:
-# checks and enrichments with the canonical episode, derived-signal functions
-# with the source episode. So all three share one satisfiability rule, and the
-# only thing that differs is what the example in the message should say.
 _STEP_EXAMPLE_BY_KIND: dict[_RegistrationStepKind, tuple[str, str]] = {
-    # step kind -> (return annotation, wrapper-name suffix)
     _RegistrationStepKind.CHECK: ("hflow.CheckResult", "check"),
     _RegistrationStepKind.ENRICHMENT: ("hflow.EnrichmentResult", "enrichment"),
     _RegistrationStepKind.DERIVED_CHANNEL: ("hflow.DerivedSeries", "series"),
@@ -709,26 +590,23 @@ def _raise_if_step_cannot_take_only_an_episode(
     *,
     step_kind: _RegistrationStepKind,
     step_name: str,
-    decorator: str,
 ) -> None:
-    """Refuse at registration a step the runtime could never call.
-
-    Registration is the only place this is knowable and the only place it is
-    cheap: left alone, an unsatisfiable signature raises ``TypeError`` once
-    per episode, which the App records as an infrastructure error while the
-    measurement column goes quietly missing.
-    """
     unsatisfiable, accepts_episode = _unsatisfiable_check_parameters(function)
+    if accepts_episode and not unsatisfiable:
+        return
+    match step_kind:
+        case _RegistrationStepKind.CHECK:
+            decorator = '@app.check(version="1")'
+        case _RegistrationStepKind.ENRICHMENT:
+            decorator = '@app.enrich(version="1")'
+        case _RegistrationStepKind.DERIVED_CHANNEL:
+            decorator = f'@app.derive("{step_name}", version="1")'
     return_type, wrapper_suffix = _STEP_EXAMPLE_BY_KIND[step_kind]
-    # A derived channel is named by its topic ("/joint_states"), which is not a
-    # valid identifier, so the pasteable example needs a sanitized wrapper name.
     identifier_stem = re.sub(r"\W+", "_", step_name).strip("_")
     wrapper_name = f"{identifier_stem}_{wrapper_suffix}"
     definition_prefix = "async " if step_kind is _RegistrationStepKind.CHECK else ""
     await_prefix = "await " if step_kind is _RegistrationStepKind.CHECK else ""
     if unsatisfiable:
-        # Bind every unsatisfiable parameter, not just the first: the example is
-        # meant to be pasted, and a snippet binding one of two still fails.
         sorted_names = sorted(unsatisfiable)
         bindings = ", ".join(f"{parameter_name}=..." for parameter_name in sorted_names)
         raise ValueError(
@@ -955,8 +833,7 @@ def _raise_if_measurement_keys_collide(check_rows: Sequence[CheckRunRow]) -> Non
         f"{key!r} from {', '.join(repr(name) for name in names)}"
         for key, names in sorted(collisions.items())
     )
-    # Name a step the caller can actually edit: the built-in media step is not
-    # theirs to rename, so prefer any other producer for the pasteable fix.
+    # The caller cannot rename the built-in media step.
     producers = collisions[sorted(collisions)[0]]
     example_step = next(
         (name for name in reversed(producers) if name != MEDIA_CONTACT_SHEET_STEP_NAME),
@@ -983,7 +860,6 @@ def _raise_if_measurement_keys_collide(check_rows: Sequence[CheckRunRow]) -> Non
     )
 
 
-# Development helpers return the same reports as production workers.
 TestReport = ProcessReport
 TestManyProgress = ProcessManyProgress
 TestManyReport = ProcessManyReport
@@ -1004,8 +880,7 @@ def _advance_processing(
     processing: Generator[_PendingCheck, CheckResult | None, ProcessReport],
     outcome: CheckResult | Exception | None,
 ) -> _PendingCheck | _CompletedProcessing:
-    # Keeping the blocking phases in one generator preserves the episode context
-    # across awaits without duplicating gates, publication, or catalog behavior.
+    # Keep the episode context open across checks on the caller's event loop.
     try:
         return (
             processing.throw(outcome)
@@ -1056,36 +931,12 @@ class App:
         self.enrichments: list[RegisteredEnrichment] = []
         self.derived: list[DerivedChannel] = []
         self.transform_override: TransformFunction | None = None
-        # Keep just the most recent verified content ID for each canonical path.
         self._canonical_integrity_cache: dict[Path, tuple[str, tuple[bool, str | None]]] = {}
-        # Which registrations came from ``default_checks`` rather than from
-        # the pipeline: registering one of these yourself replaces it (that
-        # is how a default gets a gate or a bound parameter), while two USER
-        # steps sharing a name stays a refusal.
         self._default_check_names: set[str] = set()
         self._register_default_checks(default_checks)
 
     def _yield_defaults_superseded_by_the_pipeline(self, report: "ProcessReport") -> None:
-        """A pipeline's own step outranks a default measuring the same thing.
-
-        The documented way to configure a built-in is to wrap it under a name
-        of your own (``camera_health`` calling ``camera_frame_stats``), which
-        emits the built-in's keys under a different check name. Against an
-        automatic baseline that is a duplicate-key collision, and refusing the
-        run over it would mean every pipeline that binds a parameter to a
-        built-in had to also opt out of the default -- an opinion that fights
-        the user is not worth holding.
-
-        A default that has already run keeps its other measurements. The
-        overlapping keys are removed and recorded as ``superseded:<key>``
-        tags, so the catalog retains the remaining evidence without duplicate
-        measurements. Defaults skipped before execution keep their separate
-        ``superseded`` status.
-
-        Only a DEFAULT ever yields. Two of the pipeline's own steps sharing a
-        key is still refused, because there the engine has no basis to pick a
-        winner and one row would vanish from ``measurements_latest``.
-        """
+        """Filter overlapping measurements from completed defaults, retaining other evidence."""
         if not self._default_check_names:
             return
         pipeline_measurement_keys: set[str] = set()
@@ -1100,20 +951,15 @@ class App:
         for run in report.checks:
             if run.check.name not in self._default_check_names or run.result is None:
                 continue
-            superseded_keys = sorted(set(run.result.measurements) & pipeline_measurement_keys)
+            superseded_keys = run.result.measurements.keys() & pipeline_measurement_keys
             if not superseded_keys:
                 continue
-            # The default already ran and computed its measurements. Dropping
-            # the superseded keys avoids a duplicate-key collision with the
-            # pipeline step that already measured them, while keeping the
-            # check recorded as MEASURED so its remaining evidence survives.
-            superseded_set = set(superseded_keys)
             run.result.measurements = {
                 key: value
                 for key, value in run.result.measurements.items()
-                if key not in superseded_set
+                if key not in superseded_keys
             }
-            run.result.tags.extend(f"superseded:{key}" for key in superseded_keys)
+            run.result.tags.extend(f"superseded:{key}" for key in sorted(superseded_keys))
 
     def _canonical_integrity_verdict(
         self, canonical: _PreparedCanonicalEpisode
@@ -1135,30 +981,13 @@ class App:
         source_identifier: str,
         source_digest: str,
     ) -> "tuple[_SyncCompletion, Path] | None":
-        """The existing canonical episode, when re-running sync would rewrite
-        it byte for byte. ``None`` on any doubt whatsoever.
+        """Fetch from the store because a worker mirror can outlive failed publication.
 
-        Transcoding is by far the most expensive thing HFlow does, and a
-        re-ingest of an unchanged recording did all of it again for output it
-        already had. Skipping is safe exactly when the inputs to the transform
-        are provably the same: the same source bytes, the same configuration,
-        and the same instrument.
-
-        Everything is read through the storage root rather than off the run
-        directory. On a bucket workspace that directory is a local mirror, so
-        a file being there proves nothing about the store: it can survive a
-        failed publish, a lifecycle deletion, or a stale worker. Fetching is
-        what checks. This is the same reasoning behind clearing the marker
-        before a rewrite, which is why reuse never reaches that path.
-
-        Returns ``None`` rather than raising, always. A canonical whose
-        provenance disagrees with its marker is a hard error for a relabel
-        run, which reads what sync left behind; for a sync run the answer is
-        simply to transcode it again.
+        Sync can regenerate a canonical when its marker or provenance is invalid.
+        Stages that omit sync must reject the same mismatch.
         """
         if self.transform_override is not None:
-            # Transform overrides have no explicit version, so nothing here
-            # can tell an edited override from an unchanged one.
+            # Overrides have no version that can prove they are unchanged.
             return None
         try:
             marker_path = run_storage_root.fetch(_SYNC_COMPLETION_MARKER_NAME)
@@ -1169,7 +998,6 @@ class App:
         if witness is None or witness.transform_kind is not _TransformKind.DEFAULT:
             return None
         if completion.source_path != source_identifier:
-            # Two sources can share a run directory when output_dir= names one.
             return None
         if witness.source_digest != source_digest:
             return None
@@ -1184,9 +1012,6 @@ class App:
         canonical_reader = None
         try:
             canonical_reader = open_reader(canonical_path)
-            # The provenance record alone: stamps_from_provenance wants the
-            # flat mapping, and reading only this record avoids opening a full
-            # Episode (and its scratch workdir) just to read four strings.
             canonical_stamps = stamps_from_provenance(
                 dict(canonical_reader.metadata().get(METADATA_RECORD_PROVENANCE, {}))
             )
@@ -1195,17 +1020,12 @@ class App:
         finally:
             if canonical_reader is not None:
                 canonical_reader.close()
-        if (
-            canonical_stamps.schema_version != completion.schema_version
-            or canonical_stamps.pipeline_version != completion.pipeline_version
-        ):
+        if not completion.matches_provenance(canonical_stamps):
             return None
         if canonical_stamps.ffmpeg_version != witness.ffmpeg_version:
             return None
         if canonical_stamps.ffmpeg_version != FFMPEG_VERSION_NOT_USED:
-            # Only now, when the recording demonstrably has video, is it worth
-            # resolving ffmpeg: doing it unconditionally would force the
-            # pinned-build download on camera-less episodes that never need it.
+            # Avoid downloading FFmpeg for sources that never used it.
             from hflow.ffmpeg import ffmpeg_version
 
             try:
@@ -1216,39 +1036,41 @@ class App:
         return completion, canonical_path
 
     def _register_default_checks(self, default_checks: "Iterable[CheckFunction] | None") -> None:
-        """Register the baseline every episode gets without anyone opting in.
-
-        ``None`` means :data:`hflow.checks.DEFAULT_CHECKS`; any iterable
-        replaces the set outright, and an empty one turns the baseline off.
-        A collection rather than a boolean because the real need is "all of
-        them except the one I configured with a wrapper", which an on/off
-        switch cannot say -- it would force opting out of every default to
-        change one.
-        """
         from hflow.checks import DEFAULT_CHECKS, _default_check_version_for_automatic_registration
 
         for check_function in DEFAULT_CHECKS if default_checks is None else default_checks:
-            self.check(version=_default_check_version_for_automatic_registration(check_function))(
-                check_function
-            )
-            self._default_check_names.add(getattr(check_function, "__name__", ""))
+            version = _default_check_version_for_automatic_registration(check_function)
+            check_name = getattr(check_function, "__name__", "")
+            self.check(name=check_name, version=version)(check_function)
+            self._default_check_names.add(check_name)
 
-    def _remove_registered_check(self, check_name: str) -> None:
-        """Drop one registration by name, so a user's can take its place."""
-        self.checks = [registered for registered in self.checks if registered.name != check_name]
-        self._default_check_names.discard(check_name)
+    def _register_step(self, step: RegisteredCheck | RegisteredEnrichment) -> None:
+        if not step.name:
+            raise ValueError("pass name=... when registering a callable without __name__")
+        is_check = isinstance(step, RegisteredCheck)
+        replaces_default = is_check and step.name in self._default_check_names
+        if not replaces_default and step.name in self._registered_step_stages():
+            raise ValueError(f"a step named {step.name!r} is already registered")
+        _raise_if_step_cannot_take_only_an_episode(
+            step.function,
+            step_kind=_RegistrationStepKind.CHECK if is_check else _RegistrationStepKind.ENRICHMENT,
+            step_name=step.name,
+        )
+        if isinstance(step, RegisteredEnrichment):
+            self.enrichments.append(step)
+            return
+        if replaces_default:
+            self.checks = [check for check in self.checks if check.name != step.name]
+            self._default_check_names.remove(step.name)
+        self.checks.append(step)
 
     def _registered_step_stages(self) -> dict[str, Stage]:
-        # Checks, enrichments, and the built-in media step share the catalog's
-        # check_name column, so names are unique across all three.
+        # All three share the catalog's check_name column.
         return {
             MEDIA_CONTACT_SHEET_STEP_NAME: Stage.MEDIA,
             **{registered.name: Stage.META for registered in self.checks},
             **{registered.name: Stage.LABELS for registered in self.enrichments},
         }
-
-    def _registered_step_names(self) -> set[str]:
-        return set(self._registered_step_stages())
 
     def _resolve_registered_step_selection(
         self,
@@ -1364,10 +1186,7 @@ class App:
         persisted_identity = self._persisted_local_source_identity(
             episode, candidate_identities, output_dir
         )
-        # With no file and no prior run, a relative reference has no evidence
-        # for the historical cwd interpretation. Treat it as the same
-        # data-root key ingest accepts; a sync attempt will then report that
-        # exact root-relative source as missing.
+        # A missing relative source with no prior sync is an ingest key under the data root.
         return persisted_identity or root_identity
 
     def source_identity(self, episode: "Path | str") -> str:
@@ -1461,22 +1280,6 @@ class App:
 
         def register(function: _CheckFunctionT) -> _CheckFunctionT:
             check_name = name if name is not None else getattr(function, "__name__", "")
-            if not check_name:
-                raise ValueError("pass name=... when registering a callable without __name__")
-            if check_name in self._default_check_names:
-                # Registering a default yourself is how you configure it --
-                # add a gate, mark it critical, bind a parameter -- so it
-                # replaces the automatic copy instead of colliding with it.
-                # Two USER steps sharing a name still refuse below.
-                self._remove_registered_check(check_name)
-            if check_name in self._registered_step_names():
-                raise ValueError(f"a step named {check_name!r} is already registered")
-            _raise_if_step_cannot_take_only_an_episode(
-                function,
-                step_kind=_RegistrationStepKind.CHECK,
-                step_name=check_name,
-                decorator='@app.check(version="1")',
-            )
             if gate is not None and not isinstance(gate, Gate):
                 raise ValueError(
                     f"check {check_name!r} was registered with gate="
@@ -1487,13 +1290,12 @@ class App:
                     f"    async def {check_name}(ep: hflow.Episode) -> hflow.CheckResult:\n"
                     "        return await hflow.checks.camera_frame_stats(ep)\n"
                 )
-            requires_set = frozenset(requires) if requires is not None else frozenset()
-            self.checks.append(
+            self._register_step(
                 RegisteredCheck(
                     name=check_name,
                     function=function,
                     critical=critical,
-                    requires=requires_set,
+                    requires=frozenset(requires) if requires is not None else frozenset(),
                     version=step_version,
                     gate=gate,
                 )
@@ -1518,23 +1320,11 @@ class App:
         step_version = parse_step_version(version)
 
         def register(function: EnrichmentFunction) -> EnrichmentFunction:
-            enrichment_name = name if name is not None else getattr(function, "__name__", "")
-            if not enrichment_name:
-                raise ValueError("pass name=... when registering a callable without __name__")
-            if enrichment_name in self._registered_step_names():
-                raise ValueError(f"a step named {enrichment_name!r} is already registered")
-            _raise_if_step_cannot_take_only_an_episode(
-                function,
-                step_kind=_RegistrationStepKind.ENRICHMENT,
-                step_name=enrichment_name,
-                decorator='@app.enrich(version="1")',
-            )
-            requires_set = frozenset(requires) if requires is not None else frozenset()
-            self.enrichments.append(
+            self._register_step(
                 RegisteredEnrichment(
-                    name=enrichment_name,
+                    name=name if name is not None else getattr(function, "__name__", ""),
                     function=function,
-                    requires=requires_set,
+                    requires=frozenset(requires) if requires is not None else frozenset(),
                     version=step_version,
                 )
             )
@@ -1564,7 +1354,6 @@ class App:
                 function,
                 step_kind=_RegistrationStepKind.DERIVED_CHANNEL,
                 step_name=topic,
-                decorator=f'@app.derive("{topic}", version="1")',
             )
             self.derived.append(
                 DerivedChannel(
@@ -1621,46 +1410,24 @@ class App:
                 if episode_path.is_file():
                     return episode_path
                 if not episode_path.is_absolute():
-                    # Raises FileNotFoundError naming the full remote location.
                     return bucket_root.fetch(episode_path.as_posix())
         raise SourceNotFound(
             f"episode {str(episode)!r} not found: not an existing local file, and not "
             f"a key under the data root {self.storage_root}"
         )
 
-    def _prepare_process_configuration(
+    def _resolve_process_selection(
         self,
-        *,
         stages: Iterable[Stage] | str | None,
         step_names: Iterable[str] | None,
-        registered_step_selection: RegisteredStepSelection | None = None,
-    ) -> _PreparedProcessConfiguration:
-        """Parse one run request before episode I/O."""
-
+    ) -> ProcessSelection:
         enabled_stages = _resolve_stages(stages)
-        if registered_step_selection is not None:
-            if step_names is not None:
-                raise TypeError("step_names and registered_step_selection cannot both be provided")
-            resolved_step_selection = registered_step_selection
-        else:
-            resolved_step_selection = self._resolve_registered_step_selection(
-                step_names,
-                enabled_stages,
-            )
-        return _PreparedProcessConfiguration(
-            enabled_stages=enabled_stages,
-            registered_step_selection=resolved_step_selection,
+        return ProcessSelection(
+            enabled_stages, self._resolve_registered_step_selection(step_names, enabled_stages)
         )
 
     def _ordered_checks(self) -> list[RegisteredCheck]:
-        # Cheap-first: steps that need no special resources run before steps
-        # declaring requirements. Within each class, the pipeline's own
-        # steps run before the automatic defaults -- so a wrapper registered
-        # under its own name with non-default parameters has a chance to
-        # emit its measurement keys before the default would run, and the
-        # pre-execution short-circuit at the top of the check loop can
-        # supersede the default without paying its ffmpeg decode.
-        # Stable within each class.
+        # Run user checks before equally costly defaults so they can supersede duplicate work.
         return sorted(
             self.checks,
             key=lambda registered: (
@@ -1800,12 +1567,7 @@ class App:
         if not episode_references:
             return ProcessManyReport(reports=())
 
-        stable_stages = stages if stages is None or isinstance(stages, str) else tuple(stages)
-        stable_step_names = None if step_names is None else tuple(step_names)
-        prepared_process_configuration = self._prepare_process_configuration(
-            stages=stable_stages,
-            step_names=stable_step_names,
-        )
+        selection = self._resolve_process_selection(stages, step_names)
 
         def validate_source_identities() -> None:
             source_reference_by_identity: dict[str, Path | str] = {}
@@ -1824,8 +1586,9 @@ class App:
         batch_storage_root = parse_storage_root(output_dir) if output_dir is not None else None
 
         async def process_episode(episode_reference: Path | str) -> ProcessReport:
-            return await self.process(
+            return await self._process_selected(
                 episode_reference,
+                selection,
                 output_dir=(
                     batch_storage_root.child(
                         await run_blocking(
@@ -1838,7 +1601,6 @@ class App:
                 verbose=verbose,
                 record=record,
                 orchestrator_run_id=orchestrator_run_id,
-                _prepared_process_configuration=prepared_process_configuration,
             )
 
         def report_completion(
@@ -1915,8 +1677,6 @@ class App:
                     "and pass app.run(pipeline_file='path/to/pipeline.py')."
                 )
             pipeline_file = Path(main_file)
-            # The runtime resolves the App by variable name inside the file;
-            # find what this instance is actually called in the script.
             for module_variable, value in vars(main_module).items():
                 if value is self:
                     app_variable = module_variable
@@ -1934,16 +1694,12 @@ class App:
             requirements_file=Path(requirements_file) if requirements_file is not None else None,
             hflow_source=resolved_source,
         )
-        # A bucket data root has no local directory to host the bundle, so it
-        # defaults to ./runtime in the working directory instead.
         default_bundle_dir = (
             self.storage_root.path / RUNTIME_BUNDLE_DIRECTORY_NAME
             if isinstance(self.storage_root, LocalStorageRoot)
             else Path(RUNTIME_BUNDLE_DIRECTORY_NAME)
         )
         resolved_bundle_dir = Path(bundle_dir) if bundle_dir is not None else default_bundle_dir
-        # Narrate the long provisioning stages to stderr (stdout stays the
-        # final summary), matching the CLI's `hflow up` behavior.
         paths, _ = start_runtime(
             config,
             resolved_bundle_dir,
@@ -1965,8 +1721,6 @@ class App:
         quarantine_history: QuarantineHistory | None = None,
         orchestrator_run_id: str | None = None,
         execution_id: str | None = None,
-        _registered_step_selection: RegisteredStepSelection | None = None,
-        _prepared_process_configuration: _PreparedProcessConfiguration | None = None,
     ) -> ProcessReport:
         """Process one episode through the enabled stages of the stage
         graph: transform to canonical (``sync``), run checks with gate
@@ -2030,18 +1784,38 @@ class App:
         checks and drains started blocking work before closing the episode;
         completed files and catalog appends are not rolled back.
         """
-        processing = self._process_steps(
+        return await self._process_selected(
             episode,
+            self._resolve_process_selection(stages, step_names),
             output_dir=output_dir,
             verbose=verbose,
             record=record,
-            stages=stages,
-            step_names=step_names,
             quarantine_history=quarantine_history,
             orchestrator_run_id=orchestrator_run_id,
             execution_id=execution_id,
-            _registered_step_selection=_registered_step_selection,
-            _prepared_process_configuration=_prepared_process_configuration,
+        )
+
+    async def _process_selected(
+        self,
+        episode: Path | str,
+        selection: ProcessSelection,
+        *,
+        output_dir: Path | str | StorageRoot | None = None,
+        verbose: bool = False,
+        record: bool = True,
+        quarantine_history: QuarantineHistory | None = None,
+        orchestrator_run_id: str | None = None,
+        execution_id: str | None = None,
+    ) -> ProcessReport:
+        processing = self._process_steps(
+            episode,
+            selection,
+            output_dir=output_dir,
+            verbose=verbose,
+            record=record,
+            quarantine_history=quarantine_history,
+            orchestrator_run_id=orchestrator_run_id,
+            execution_id=execution_id,
         )
         check_outcome: CheckResult | Exception | None = None
         try:
@@ -2069,11 +1843,7 @@ class App:
         if Stage.SYNC in enabled_stages:
             source_path = self._fetch_source(episode)  # the transform reads it
         else:
-            # Non-sync stages read only the canonical episode: the raw source
-            # is identity, not input. Never fetch it -- a relabel on a fresh
-            # worker would otherwise download the full raw file just to
-            # compute a name (the sync-completion marker still proves the
-            # canonical belongs to this source).
+            # Relabeling on a fresh worker must work after the raw source has been removed.
             source_path = Path(str(episode).rstrip("/"))
 
         run_storage_root = (
@@ -2091,9 +1861,6 @@ class App:
         run_dir.mkdir(parents=True, exist_ok=True)
         canonical_file_name = f"{source_path.stem}.canonical.mcap"
         canonical_path = run_dir / canonical_file_name
-        # Remux/frame scratch must follow canonical bytes, not the source-keyed
-        # run directory. A sync-omitted fetch can replace those bytes in place
-        # while leaving run_dir (and a flat scratch/) untouched (#536).
         scratch_root = run_dir / "scratch"
         sync_completion_marker_path = run_dir / _SYNC_COMPLETION_MARKER_NAME
 
@@ -2102,8 +1869,6 @@ class App:
         source_digest: str | None = None
         reused_canonical = False
         if Stage.SYNC in enabled_stages:
-            # Hashed once, serving both the reuse decision and the marker the
-            # transcode path writes.
             source_digest = f"sha256:{sha256_hex_of_file(source_path)}"
             reusable = self._reusable_canonical_episode(
                 run_storage_root, canonical_file_name, source_identifier, source_digest
@@ -2112,15 +1877,9 @@ class App:
                 sync_completion, canonical_path = reusable
                 reused_canonical = True
         if Stage.SYNC in enabled_stages and not reused_canonical:
-            # File existence is not proof of a successful rewrite. Clear the
-            # durable proof before starting so a tolerated sync failure cannot
-            # let a later sub-DAG consume a previous canonical episode.
-            # Reuse is the one path that never gets here: it proved the marker
-            # good rather than assuming a file on disk was.
+            # A failed rewrite must leave no proof that the previous canonical belongs to this run.
             run_storage_root.delete(_SYNC_COMPLETION_MARKER_NAME)
             if self.transform_override is not None:
-                # Derived signals are the override's own responsibility (see
-                # :meth:`transform`): no auto-computation, no derived plumbing.
                 stamps = self.transform_override(source_path, canonical_path, self.transform_config)
                 if not isinstance(stamps, EpisodeStamps):
                     raise TypeError(
@@ -2128,8 +1887,6 @@ class App:
                         "hflow.EpisodeStamps -- return the stamps from write_canonical_episode"
                     )
             else:
-                # Derived signals are computed over the SOURCE episode: they
-                # resample raw state channels, which Episode reads pre-canonical.
                 derived_series: list[tuple[str, DerivedSeries, str]] = []
                 if self.derived:
                     with Episode(source_path) as source_episode:
@@ -2151,16 +1908,10 @@ class App:
                     source_uri=source_identifier,
                     derived=derived_series or None,
                 )
-            # The canonical file was just rewritten, so any mp4/frame artifacts
-            # a previous run cached under scratch/ are stale -- including ones
-            # keyed on older content hashes for this same source run dir.
             if scratch_root.exists():
                 shutil.rmtree(scratch_root)
-            # So is any cached integrity verdict: it describes bytes that no
-            # longer exist.
             self._canonical_integrity_cache.pop(canonical_path, None)
         elif not reused_canonical:
-            # Successful sync reuse already fetched and verified both objects.
             try:
                 canonical_path = run_storage_root.fetch(canonical_file_name)
             except FileNotFoundError as error:
@@ -2185,10 +1936,7 @@ class App:
                     "run the sync or full profile again"
                 )
 
-        # episode_id is the content hash of the canonical on disk now -- after
-        # sync rewrite, reuse, or sync-omitted fetch. Keying scratch here means
-        # Episode.video()'s output.exists() short-circuit can only hit a remux
-        # built from these exact bytes.
+        # A fresh bucket fetch can change canonical bytes within the same run directory.
         file_state = _canonical_file_state(canonical_path)
         episode_id = content_episode_id(canonical_path)
         scratch_dir = scratch_root / episode_id
@@ -2196,14 +1944,9 @@ class App:
         with Episode._for_canonical(canonical_path, workdir=scratch_dir) as canonical_episode:
             canonical_stamps = stamps_from_provenance(canonical_episode.metadata)
             if stamps is None:
-                # sync did not run this invocation: the canonical file's own
-                # provenance record is the one owner of its stamps.
                 stamps = canonical_stamps
                 assert sync_completion is not None
-                if (
-                    sync_completion.schema_version != stamps.schema_version
-                    or sync_completion.pipeline_version != stamps.pipeline_version
-                ):
+                if not sync_completion.matches_provenance(stamps):
                     raise ValueError(
                         f"sync completion marker {sync_completion_marker_path} does not "
                         "match the canonical episode's provenance; run the sync or full "
@@ -2215,11 +1958,7 @@ class App:
                     "provenance record"
                 )
 
-            # Keyed on whether sync actually TRANSCODED, not on whether it was
-            # enabled. Publishing is an unconditional overwrite on a bucket
-            # root, so republishing an untouched canonical would re-upload the
-            # whole file (hundreds of megabytes) to store the bytes already
-            # there -- and rewrite a marker that is still true.
+            # Publishing an unchanged canonical would re-upload the entire file.
             if Stage.SYNC in enabled_stages and not reused_canonical:
                 assert source_digest is not None
                 canonical_uri = run_storage_root.publish(canonical_path, canonical_file_name)
@@ -2263,38 +2002,17 @@ class App:
     def _process_steps(
         self,
         episode: Path | str,
+        selection: ProcessSelection,
         *,
-        output_dir: Path | str | StorageRoot | None = None,
-        verbose: bool = False,
-        record: bool = True,
-        stages: Iterable[Stage] | str | None = None,
-        step_names: Iterable[str] | None = None,
-        quarantine_history: QuarantineHistory | None = None,
-        orchestrator_run_id: str | None = None,
-        execution_id: str | None = None,
-        _registered_step_selection: RegisteredStepSelection | None = None,
-        _prepared_process_configuration: _PreparedProcessConfiguration | None = None,
+        output_dir: Path | str | StorageRoot | None,
+        verbose: bool,
+        record: bool,
+        quarantine_history: QuarantineHistory | None,
+        orchestrator_run_id: str | None,
+        execution_id: str | None,
     ) -> Generator[_PendingCheck, CheckResult | None, ProcessReport]:
         """Yield checks while retaining one blocking engine for all pipeline phases."""
-        if _prepared_process_configuration is not None:
-            if (
-                stages is not None
-                or step_names is not None
-                or _registered_step_selection is not None
-            ):
-                raise TypeError(
-                    "a prepared process configuration cannot be combined with stages, "
-                    "step_names, or _registered_step_selection"
-                )
-            prepared_process_configuration = _prepared_process_configuration
-        else:
-            prepared_process_configuration = self._prepare_process_configuration(
-                stages=stages,
-                step_names=step_names,
-                registered_step_selection=_registered_step_selection,
-            )
-        enabled_stages = prepared_process_configuration.enabled_stages
-        registered_step_selection = prepared_process_configuration.registered_step_selection
+        enabled_stages = selection.stages
         with self._prepare_canonical_episode(
             episode,
             output_dir=output_dir,
@@ -2318,58 +2036,28 @@ class App:
                 sync_reused=prepared_canonical.sync_reused,
             )
 
-            checks_to_run = (
-                [
-                    registered
-                    for registered in self._ordered_checks()
-                    if registered_step_is_selected(registered_step_selection, registered.name)
-                ]
-                if Stage.META in enabled_stages
-                else []
-            )
-            enrichments_to_run = (
-                [
-                    registered
-                    for registered in self._ordered_enrichments()
-                    if registered_step_is_selected(registered_step_selection, registered.name)
-                ]
-                if Stage.LABELS in enabled_stages
-                else []
-            )
-            # The media stage is silently absent on a camera-less episode:
-            # there is nothing to render, so no row claims otherwise.
-            media_will_run = (
-                Stage.MEDIA in enabled_stages
-                and bool(canonical_episode.cameras)
-                and registered_step_is_selected(
-                    registered_step_selection, MEDIA_CONTACT_SHEET_STEP_NAME
-                )
-            )
+            checks_to_run = [
+                check
+                for check in self._ordered_checks()
+                if selection.includes(Stage.META, check.name)
+            ]
+            enrichments_to_run = [
+                enrichment
+                for enrichment in self._ordered_enrichments()
+                if selection.includes(Stage.LABELS, enrichment.name)
+            ]
+            media_will_run = selection.includes(
+                Stage.MEDIA, MEDIA_CONTACT_SHEET_STEP_NAME
+            ) and bool(canonical_episode.cameras)
             if checks_to_run or enrichments_to_run or media_will_run:
-                # The front door every consuming lane shares: whatever is about
-                # to spend step work over the canonical's bytes pays one strict
-                # read first, so a canonical that decayed on disk after sync is
-                # refused with a named reason instead of measured, labeled, or
-                # rendered over (#474). A run with no step work to do pays
-                # nothing.
+                # Verify once before the first consumer. A sync-only run needs no second read.
                 is_intact, refusal_reason = self._canonical_integrity_verdict(prepared_canonical)
                 if not is_intact:
-                    # Refuse the episode with ONE diagnosis: the named reason
-                    # lands on the report and on one catalog row (built with
-                    # the other check rows in _check_run_rows), and no step
-                    # runs. Exact replays of the refusal dedupe through the
-                    # run fingerprint, so retries stay one record.
                     assert refusal_reason is not None
                     report.refusal_reason = refusal_reason
                     checks_to_run = []
                     enrichments_to_run = []
                     media_will_run = False
-            # Keys already emitted by the pipeline's own steps in this run.
-            # A default that has any key in common with what is here can be
-            # superseded at the top of the loop, before paying its ffmpeg
-            # decode; the same default that ran with no pipeline cover
-            # (first episode, or no overlapping user step) falls through to
-            # the regular path and runs as before.
             pipeline_emitted_keys: set[str] = set()
             from hflow.checks import (
                 _DEFAULT_KEY_FACTS,
@@ -2377,30 +2065,14 @@ class App:
                 camera_frame_stats,
             )
 
-            partial_meta_run = Stage.META not in enabled_stages or isinstance(
-                registered_step_selection, SelectedRegisteredSteps
-            )
-            # Custom steps can call camera_signal_quality directly or through
-            # wrappers. Keep their shared, complete instrument available.
+            partial_meta_run = selection.partial_meta_run
+            # Custom steps can share the complete camera signal instrument.
             defaults_only = not enrichments_to_run and all(
                 check.name in self._default_check_names for check in checks_to_run
             )
 
             for registered in checks_to_run:
-                # Quarantine stops the user's own steps from piling more
-                # work onto an already-rejected episode, but the defaults
-                # are cheap diagnostic evidence and the episode you most
-                # need to diagnose is the one that just tripped a gate:
-                # ``content_digest`` and ``media_digest`` are exactly the
-                # rows that help tell whether the rejected recording is
-                # the same as a previous one. They are also what the
-                # quarantine tag itself was derived from, so skipping
-                # them on the same run that produced the tag blanks the
-                # catalog row you'd grep for. Defaults still respect the
-                # gate -- their result carries the ``failed:<name>`` or
-                # is recorded normally, and a failing critical default
-                # *adds* a quarantine tag rather than gating later
-                # ones. They just do not get blanket-skipped.
+                # Keep diagnostic measurements from defaults even on quarantined episodes.
                 if report.quarantined and registered.name not in self._default_check_names:
                     report.checks.append(
                         CheckRunReport(
@@ -2409,16 +2081,7 @@ class App:
                         )
                     )
                     continue
-                # A default with a registered key pattern: if any pipeline
-                # step has already emitted a key the default would emit,
-                # the default's measurement would be a duplicate and would
-                # be thrown away by ``_yield_defaults_superseded_by_the_...``
-                # anyway. Skip the ffmpeg work entirely and record the same
-                # superseded reason, with the same key list, as the
-                # post-execution path. Same-parameter wrappers and steps
-                # that emit no pipeline keys are unaffected: the pattern
-                # only fires when both the wrapper has run and the key sets
-                # actually overlap.
+                # Skip predictable duplicate work before paying for video decoding.
                 if registered.name in self._default_check_names and pipeline_emitted_keys:
                     pattern = _DEFAULT_KEY_FACTS.get(registered.function)
                     if pattern is not None:
@@ -2439,9 +2102,7 @@ class App:
                 try:
                     function = registered.function
                     if defaults_only and function is camera_frame_stats:
-                        # Partial runs can inherit quarantine from the catalog.
-                        # Only a complete run of noncritical defaults can know
-                        # ahead of time that media will be allowed.
+                        # Partial runs can inherit quarantine, so eager rendering would be unsafe.
                         prepare_media = (
                             media_will_run
                             and not partial_meta_run
@@ -2452,10 +2113,8 @@ class App:
                             sample_fps=_MEDIA_CONTACT_SHEET_FPS if prepare_media else None,
                         )
                     returned = yield _PendingCheck(function, canonical_episode)
-                    # Parse the boundary: user code may return anything.
                     if isinstance(returned, CheckResult):
-                        # Gates and supersession attach run-specific policy
-                        # to the result, not to the evidence the check owns.
+                        # Gates and tags belong to this invocation even if the check reuses its result.
                         outcome = Measured(replace(returned, tags=list(returned.tags)))
                     else:
                         outcome = Errored(
@@ -2470,7 +2129,6 @@ class App:
                             outcome.error,
                         )
                 except Exception as error:
-                    # Infrastructure, not data: never recorded as a quality outcome.
                     outcome = Errored(traceback.format_exc(limit=8))
                     logger.error(
                         "Check %s errored on episode %s: %s: %s",
@@ -2486,17 +2144,8 @@ class App:
                 if quarantine_tag is not None:
                     report.quarantine_tags.append(quarantine_tag)
                 if run.result is not None and registered.name not in self._default_check_names:
-                    # User steps feed the supersede-overlap test for any
-                    # default that comes later in the order. Defaults do
-                    # not feed back: a superseded default never ran, so its
-                    # keys were not emitted, and a default that did run is
-                    # itself a target of supersession, not a source.
                     pipeline_emitted_keys.update(run.result.measurements)
 
-            # Quarantine gate for labels/media: meta's in-memory result when
-            # it ran completely without critical errors; otherwise combine it
-            # with the episode's latest cataloged state. No catalog row means
-            # no known quarantine.
             if needs_prior_quarantine_tags(report.checks, partial_meta_run=partial_meta_run):
                 if quarantine_history is not None:
                     carried_tags = quarantine_history.quarantine_tags(episode_id)
@@ -2513,13 +2162,10 @@ class App:
                 SkippedByQuarantine(tuple(report.quarantine_tags)) if report.quarantined else None
             )
 
-            if Stage.LABELS in enabled_stages:
-                for registered_enrichment in enrichments_to_run:
-                    report.enrichments.append(
-                        _execute_enrichment(
-                            registered_enrichment, canonical_episode, quarantine_skip
-                        )
-                    )
+            for registered_enrichment in enrichments_to_run:
+                report.enrichments.append(
+                    _execute_enrichment(registered_enrichment, canonical_episode, quarantine_skip)
+                )
 
             if media_will_run:
                 media_directory = run_dir / "media"
@@ -2531,8 +2177,6 @@ class App:
                     name=MEDIA_CONTACT_SHEET_STEP_NAME,
                     function=render_contact_sheets,
                     requires=frozenset(),
-                    # HFlow owns this built-in, so a renderer behavior change
-                    # must bump the explicit constant above.
                     version=media_contact_sheet_step_version(),
                 )
                 report.enrichments.append(
@@ -2560,8 +2204,7 @@ class App:
                 canonical_path,
             )
 
-        # Assembled even when not recording, so the dev loop refuses a key
-        # collision on episode one instead of at the first curation query.
+        # Report collisions in the dev loop even when recording is disabled.
         self._yield_defaults_superseded_by_the_pipeline(report)
         check_rows = _check_run_rows(report)
         _raise_if_measurement_keys_collide(check_rows)

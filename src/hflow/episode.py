@@ -83,42 +83,18 @@ class DecodedMessageBatch:
 
 
 def _sanitize_topic(topic: str, *, recording: bytes = b"") -> str:
-    """A readable, collision-resistant cache name for one topic (#535).
-
-    Sanitizing is not identifying: ``/cam/front`` and ``/cam_front`` both
-    collapse to ``cam_front``, and the existence-keyed scratch caches would
-    then serve the first camera's remuxed pixels to the second camera's
-    checks, contact sheets, and published artifacts. The digest of the FULL
-    topic makes the name injective, the same shape as
-    ``App._source_artifact_directory_name``: readable stem, dash, and the
-    first twelve hex characters of the sha256.
-    """
+    """Distinguish recordings and topics that share a readable stem, such as /a/b and /a_b."""
     readable = re.sub(r"[^A-Za-z0-9_.-]+", "_", topic.strip("/")) or "root"
     digest = hashlib.sha256(recording + topic.encode()).hexdigest()[:12]
     return f"{readable}-{digest}"
 
 
-# The cache directory name is the cache key, so the layout tag retires every
-# directory written before the selection moved to timestamps (#727): those hold
-# the decoded-counter pictures, which are shifted after a lost keyframe. "v3"
-# also retires caches that hold a concealed picture after a lost keyframe.
+# Older caches may contain concealed pictures from damaged GOPs.
 _FRAMES_AT_INDICES_CACHE_LAYOUT = "v3-clean"
 
 
 def _frame_selection_expression(frame_indices: Sequence[int], *, fps: float) -> str:
-    """Build a compact ffmpeg select expression for sorted, unique indices.
-
-    Pictures are selected by time, not by ffmpeg's decoded-picture counter
-    ``n``: a decoder that loses a reference frame drops every picture that
-    depends on it, so decoded picture *n* stops being message *n* after a
-    missing keyframe and each later index returns a picture shifted by the
-    shortfall, labelled with the requested message's log time (#727). The MP4
-    is constant rate, so message *k* is the picture nearest ``k / fps``, and a
-    picture the decoder never produced matches nothing -- the caller's
-    extracted-count check then reports the request instead of returning a
-    shifted frame.
-    """
-
+    """Match timestamps because the decoder's frame counter shifts after a missing keyframe."""
     if fps <= 0:
         raise ValueError(f"fps must be positive, got {fps}")
 
@@ -156,6 +132,15 @@ def _frame_staging_directory(output_dir: Path) -> Generator[Path]:
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _publish_frame_directory(staging_directory: Path, output_directory: Path) -> None:
+    try:
+        staging_directory.rename(output_directory)
+    except OSError:
+        # A concurrent extraction can publish the same selection first.
+        if not output_directory.exists():
+            raise
 
 
 def _decoded_frame_indices(framecrc_path: Path, *, source_fps: float) -> set[int]:
@@ -247,15 +232,7 @@ def _is_empty_sequence(value: Any) -> bool:
 
 
 def _arrow_field_values(messages: Sequence[Any]) -> dict[str, list[Any]]:
-    """Field values in first-seen order, collected in one pass.
-
-    JSON objects can introduce keys at any point, so names must be collected
-    across every message. Values are gathered in the same walk so skipping a
-    nested-only or all-null field does not rescan the channel per key. Every
-    value list ends with one slot per message: a key introduced mid-stream is
-    backfilled with nulls for the earlier rows, and a message that omits a
-    known key appends null in its position.
-    """
+    """Preserve first-seen field order and pad missing keys with nulls, including earlier rows."""
     values_by_name: dict[str, list[Any]] = {}
     for row_count, message in enumerate(messages, start=1):
         items: Iterator[tuple[str, Any]]
@@ -517,9 +494,6 @@ class ChannelData:
             if projected is not None:
                 columns.update(projected)
                 return pyarrow.table(columns)
-        # JSON objects can carry a key on any message, and the first sample of
-        # a field may be null, empty, or nested. Typing the column from message
-        # 0 drops every later value (#656).
         for name, values in _arrow_field_values(self.messages).items():
             normalized_values = _arrow_column_values(self.topic, name, values)
             if normalized_values is None:
@@ -903,7 +877,8 @@ class Episode:
                 decoder_by_channel_id[batch.channel_id] = decoder
             yield batch, decoder
 
-    def _resolve_camera(self, camera: str | None) -> str:
+    def resolve_camera(self, camera: str | None = None) -> str:
+        """Select the only camera, an exact topic, or a unique substring match."""
         cameras = self.cameras
         if not cameras:
             raise ValueError(f"episode {self.path.name} has no camera topics")
@@ -918,13 +893,6 @@ class Episode:
             return substring_matches[0]
         raise ValueError(f"camera {camera!r} is ambiguous or unknown; camera topics: {cameras}")
 
-    def resolve_camera(self, camera: str | None = None) -> str:
-        """The camera topic ``camera`` names, the way :meth:`video` and
-        :meth:`frames` read it: ``None`` selects the only camera, a full
-        topic matches exactly, and a unique substring matches one topic.
-        Raises ``ValueError`` when the choice is ambiguous or unknown."""
-        return self._resolve_camera(camera)
-
     def video(self, camera: str | None = None) -> Path:
         """Losslessly remux a camera's in-band H.264 into an MP4 file.
 
@@ -933,7 +901,7 @@ class Episode:
         ``foxglove_msgs/msg/CompressedVideo``, use
         ``hflow.mcap_video.export_mcap_camera`` with the video extra.
         """
-        path, _ = self._video_with_fps(self._resolve_camera(camera))
+        path, _ = self._video_with_fps(self.resolve_camera(camera))
         return path
 
     def _video_with_fps(self, topic: str) -> tuple[Path, float]:
@@ -1070,12 +1038,7 @@ class Episode:
             raise RuntimeError(
                 f"ffmpeg frame extraction produced no decodable frames for {topic!r}"
             )
-        try:
-            staging_dir.rename(output_dir)
-        except OSError:
-            # Another worker may have won the race.
-            if not output_dir.exists():
-                raise
+        _publish_frame_directory(staging_dir, output_dir)
 
     @contextmanager
     def _stage_frame_samples(
@@ -1130,7 +1093,7 @@ class Episode:
         whose reference keyframe was lost: the decoder conceals those from an
         unrelated picture.
         """
-        topic = self._resolve_camera(camera)
+        topic = self.resolve_camera(camera)
         camera_log_times = self._recorded_log_times(topic)
         mp4 = self.video(topic)
         sampling = FrameSampling(fps, start_s, end_s)
@@ -1207,7 +1170,7 @@ class Episode:
         if selected_frame_indices and selected_frame_indices[0] < 0:
             raise ValueError("frame indices must be nonnegative")
 
-        topic = self._resolve_camera(camera)
+        topic = self.resolve_camera(camera)
         if not selected_frame_indices:
             return []
         camera_log_times = self._recorded_log_times(topic)
@@ -1230,13 +1193,7 @@ class Episode:
             for output_index in range(len(selected_frame_indices))
         ]
         if not output_directory.exists():
-            self.workdir.mkdir(parents=True, exist_ok=True)
-            staging_directory = Path(
-                tempfile.mkdtemp(
-                    dir=self.workdir, prefix=f"{output_directory.name}.", suffix=".tmp"
-                )
-            )
-            try:
+            with _frame_staging_directory(output_directory) as staging_directory:
                 filter_script_path = staging_directory / "select.filter"
                 selection_expression = _frame_selection_expression(
                     selected_frame_indices, fps=self._video_fps[topic]
@@ -1303,15 +1260,7 @@ class Episode:
                         f"(exit {completed_process.returncode}): {stderr_tail}"
                     )
                 filter_script_path.unlink()
-                try:
-                    staging_directory.rename(output_directory)
-                except OSError:
-                    # Another worker may have won the race.
-                    if not output_directory.exists():
-                        raise
-            finally:
-                if staging_directory.exists():
-                    shutil.rmtree(staging_directory, ignore_errors=True)
+                _publish_frame_directory(staging_directory, output_directory)
 
         if not all(path.is_file() for path in expected_frame_paths):
             raise RuntimeError(f"Incomplete frame cache at {output_directory}")

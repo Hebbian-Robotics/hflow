@@ -124,9 +124,9 @@ jobs:
       - name: Typecheck
         if: matrix.static-checks
         run: uv run ty check
-      - name: Check the Doctor reference
+      - name: Check the format reference
         if: matrix.static-checks
-        run: uv run --locked python scripts/update_doctor_reference.py --check
+        run: uv run --locked python scripts/update_format_reference.py --check
       - name: Tests
         if: steps.changes.outputs.affected == 'true'
         run: uv run pytest -q -n 4

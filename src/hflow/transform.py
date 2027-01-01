@@ -1,46 +1,7 @@
-"""The built-in transform: one or more MCAP recordings into a canonical episode.
+"""Write canonical MCAP episodes from one or more recordings.
 
-Run ``hflow doctor`` on a source file to inspect its video and container.
-
-- Camera image channels (``sensor_msgs/msg/CompressedImage`` /
-  ``foxglove.CompressedImage``, JPEG or PNG payloads) are transcoded to
-  in-band H.264 ``foxglove.CompressedVideo`` (protobuf), with
-  GOP length from the preset and the stream's measured frame rate.
-- H.264 channels carrying ``foxglove.CompressedVideo`` (protobuf) or
-  ``foxglove_msgs/msg/CompressedVideo`` (ROS 2 CDR) pass through after
-  every message is validated against the canonical video constraints
-  (``format="h264"``, one AUD-delimited access unit per message, SPS+PPS on
-  keyframes, each channel starts on a keyframe). A missing AUD is prepended
-  losslessly because the message already supplies the access-unit boundary;
-  conforming messages remain byte-for-byte identical. Other violations fail
-  loudly because the provenance stamp asserts conformance.
-  Raw ``sensor_msgs/msg/Image``/``foxglove.RawImage`` is not supported in v1
-  (explicit error).
-- Other channels retain their payloads, message encoding and schema.
-  A topic must identify one channel per source. Multiple sources may
-  contribute compatible signals at disjoint times. The transform drops
-  message sequence numbers and channel metadata maps.
-- Topic-group chunking: camera-schema topics to the ``cameras`` group, bulk
-  non-camera channels (mean payload over ``BULK_MESSAGE_BYTES`` -- point
-  clouds, occupancy grids) to ``bulk``, everything else to ``state``, with
-  per-topic overrides in the config that beat all of it (an override applies
-  to every channel of that topic). The resolved topic-to-group map is written
-  into ``provenance/v1``, because the assignment is partly data-derived and
-  group names appear nowhere in the MCAP itself.
-- Derived signals (``derived=``): each :class:`~hflow.resample.DerivedSeries`
-  becomes a new channel in the state group by default -- message encoding ``json``, one
-  message per grid point, schema ``derived/v1`` (jsonschema). Each derived
-  channel's version and the resample policy version are stamped into
-  ``provenance/v1``, and the derived topics+versions fold into
-  ``pipeline_version`` so a changed derivation changes the content hash.
-- ``ffmpeg_version`` is stamped only when video work actually happened (a
-  transcode ran); otherwise the literal ``not-used`` is
-  written, so camera-less episodes never trigger the pinned-ffmpeg download.
-- Source metadata common to all inputs is retained, except for
-  ``provenance/v1``, which the transform writes. Selected attachments
-  receive the same clock offsets as the messages.
-- Messages are written in global log-time order; the writer distributes them
-  to per-group chunk streams.
+See docs/FORMAT.md for the wire contract. Run ``hflow doctor`` to inspect
+the source container and video before transforming it.
 """
 
 import hashlib
@@ -99,63 +60,45 @@ from hflow.format import (
     PROVENANCE_KEY_RESAMPLE_POLICY_VERSION,
     PROVENANCE_KEY_SCHEMA_VERSION,
     PROVENANCE_KEY_TOPIC_GROUP_PREFIX,
+    RAW_IMAGE_SCHEMAS,
     READ_WINDOW_SECONDS,
     RESAMPLE_POLICY_VERSION,
+    TRANSCODABLE_IMAGE_SCHEMAS,
     GopPreset,
     derived_chunk_size_bytes,
 )
 from hflow.reader import EpisodeReader, MessageBatch, TopicInfo, open_reader
 from hflow.resample import DerivedSeries
 
-# Image-carrying schemas the v1 transform can transcode to in-band H.264.
-_TRANSCODABLE_IMAGE_SCHEMAS = frozenset(
-    {"sensor_msgs/msg/CompressedImage", "foxglove.CompressedImage"}
-)
-_RAW_IMAGE_SCHEMAS = frozenset({"sensor_msgs/msg/Image", "foxglove.RawImage"})
-
 
 class SourceNotConforming(ValueError):
-    """The recording refuses transcoding on its contents, not the machine.
+    """Signal unsupported source content to the ingest failure ledger.
 
-    Raised where the transform has looked at what a channel actually carries
-    and found it outside what v1 supports or bridges -- an unsupported image
-    format, a compressed-image channel mixing formats, a passthrough video
-    channel violating the canonical convention, an unsupported raw image
-    schema, a derived-topic collision. A subclass of ``ValueError`` so existing
-    callers matching on that type keep working.
-
-    This is the ONLY path into
-    :attr:`~hflow.ingest_ledger.IngestFailureKind.SOURCE_UNSUPPORTED`:
-    ``classify_ingest_failure`` tests ``isinstance(error, SourceNotConforming)``
-    and nothing else routes there, so a bug that raises a bare ``ValueError``
-    for a new refusal falls back to ``infrastructure`` (the safe default)
-    rather than silently landing here. Any new content refusal must raise
-    this type explicitly to be classified correctly.
+    A bare ValueError is classified as infrastructure failure.
     """
 
 
 @dataclass(frozen=True)
 class TransformConfig:
-    """Configuration for :func:`write_canonical_episode`. This is the
-    "step configuration" whose content hash becomes ``pipeline_version``."""
+    """Settings hashed into the pipeline version.
+
+    A fixed chunk size overrides adaptive sizing for every group.
+    Explicit topic assignments override schema and payload-size defaults.
+    """
 
     gop_preset: GopPreset = GopPreset.VLA
-    gop_seconds: float | None = None  # overrides the preset's default when set
+    gop_seconds: float | None = None
     crf: int = 23
-    # ``None`` (the default) derives a target PER GROUP from the rate that
-    # group is written at and the preset's read window; an int pins one target
-    # for every group. Deriving is the default because it is measured: on the
-    # reference recording it fetches 3.79 chunks per sample against 9.18 at
-    # the flat 800 KB it replaced, for 1.7x the bytes. It is NOT the optimum
-    # there -- a flat 5.41 MB beat it -- but 5.41 MB is that recording's
-    # camera rate and would mis-fit the next corpus, which is the mistake the
-    # flat default already made. Pin an int when you can measure your own
-    # workload; docs/BENCHMARKS.md has the full table.
     chunk_size_bytes: int | None = None
     compression: Literal["zstd", "none"] = "zstd"
-    # topic -> group name, beating the defaults; topics not listed go to
-    # ``cameras`` by schema, ``bulk`` by mean message size, else ``state``.
     topic_groups: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def effective_gop_seconds(self) -> float:
+        return self.gop_seconds if self.gop_seconds is not None else GOP_SECONDS[self.gop_preset]
+
+    def gop_frames(self, frames_per_second: float) -> int:
+        return max(1, round(self.effective_gop_seconds * frames_per_second))
 
     def __post_init__(self) -> None:
         """Reject invalid settings before they become a pipeline identity."""
@@ -228,11 +171,6 @@ def compute_pipeline_version(
             "compression": config.compression,
             "topic_groups": dict(sorted(config.topic_groups.items())),
             "derived": dict(sorted(derived_versions.items())) if derived_versions else {},
-            # Only when the episode HAS derived channels: the policy decides
-            # their samples, so a bump must make them stale -- but folding it
-            # unconditionally would re-version corpora that never resampled
-            # anything. The pipeline author owns each derived-channel version;
-            # this HFlow-owned policy therefore needs its own identity here.
             **({"resample_policy": RESAMPLE_POLICY_VERSION} if derived_versions else {}),
         },
         sort_keys=True,
@@ -474,8 +412,7 @@ def _transcode_camera(
     frames: list[_StagedMessage],
     *,
     offset_ns: int,
-    gop_seconds: float,
-    crf: int,
+    transform_config: TransformConfig,
     payload_store: _PayloadStore,
 ) -> Iterator[_StagedMessage]:
     """Decode after source validation and feed one camera at a time to FFmpeg."""
@@ -507,8 +444,8 @@ def _transcode_camera(
         access_units = video_module.encode_images_to_h264(
             video_module.ImageSequenceFile(images, len(frames)),
             fps=fps,
-            gop_frames=max(1, round(gop_seconds * fps)),
-            crf=crf,
+            gop_frames=transform_config.gop_frames(fps),
+            crf=transform_config.crf,
             input_codec=input_codec,
         )
 
@@ -736,7 +673,7 @@ def _combine_inputs(
             name = f"{topic}/sources/{index:04d}" if split else topic
             channels[identifier] = replace(info, channel_id=identifier, topic=name)
             destinations[index, info.channel_id] = identifier
-            if info.schema_name in _TRANSCODABLE_IMAGE_SCHEMAS:
+            if info.schema_name in TRANSCODABLE_IMAGE_SCHEMAS:
                 image_channel_offsets[identifier] = inputs[index].source.offset_ns
 
     # Segment suffixes can collide with a literal source topic.
@@ -799,7 +736,6 @@ def _open_recording(
     stack: ExitStack,
     source: McapSource,
     transform_config: TransformConfig,
-    gop_seconds: float,
 ) -> _Recording:
     reader = open_reader(source.path, validate_crcs=True)
     stack.callback(reader.close)
@@ -820,7 +756,7 @@ def _open_recording(
         try:
             settings_match = (
                 int(import_settings["crf"]) == transform_config.crf
-                and float(import_settings["gop_seconds"]) == gop_seconds
+                and float(import_settings["gop_seconds"]) == transform_config.effective_gop_seconds
             )
         except (KeyError, ValueError):
             settings_match = False
@@ -931,23 +867,14 @@ def write_canonical_episodes(
         destinations.add(destination)
 
     transform_config = config if config is not None else TransformConfig()
-    gop_seconds = (
-        transform_config.gop_seconds
-        if transform_config.gop_seconds is not None
-        else GOP_SECONDS[transform_config.gop_preset]
-    )
     with ExitStack() as stack:
-        recordings = [
-            _open_recording(stack, source, transform_config, gop_seconds) for source in sources
-        ]
+        recordings = [_open_recording(stack, source, transform_config) for source in sources]
         stamps: list[EpisodeStamps] = []
         for selection in selections:
             with ExitStack() as selection_stack:
                 payloads = _PayloadStore(Path(selection.output).parent, selection_stack)
                 stamps.append(
-                    _write_selection(
-                        recordings, selection, transform_config, gop_seconds, source_uri, payloads
-                    )
+                    _write_selection(recordings, selection, transform_config, source_uri, payloads)
                 )
         return stamps
 
@@ -956,7 +883,6 @@ def _write_selection(
     recordings: list[_Recording],
     selection: EpisodeSelection,
     transform_config: TransformConfig,
-    gop_seconds: float,
     source_uri: str | None,
     payload_store: _PayloadStore,
 ) -> EpisodeStamps:
@@ -973,7 +899,7 @@ def _write_selection(
     )
     infos, batches, image_channel_offsets = _combine_inputs(inputs)
     for info in infos.values():
-        if info.schema_name in _RAW_IMAGE_SCHEMAS:
+        if info.schema_name in RAW_IMAGE_SCHEMAS:
             raise SourceNotConforming(
                 f"raw image channel {info.topic!r} ({info.schema_name}) is not supported "
                 "in v1; record compressed images upstream"
@@ -981,8 +907,6 @@ def _write_selection(
     source_topic_names = {info.topic for info in infos.values()}
     for derived_topic in derived_topics:
         if derived_topic in source_topic_names:
-            # A second channel on the topic would be MCAP-legal but make
-            # topic-keyed reads ambiguous forever; refuse loudly instead.
             raise SourceNotConforming(
                 f"derived channel topic {derived_topic!r} collides with a source "
                 "channel topic; pick a topic not present in the source"
@@ -1046,8 +970,7 @@ def _write_selection(
                 infos[channel_id],
                 camera_frames.pop(channel_id),
                 offset_ns=image_channel_offsets[channel_id],
-                gop_seconds=gop_seconds,
-                crf=transform_config.crf,
+                transform_config=transform_config,
                 payload_store=payload_store,
             )
         )
@@ -1113,6 +1036,7 @@ def _write_selection(
             resolved_topic_groups,
             READ_WINDOW_SECONDS[transform_config.gop_preset],
         )
+    encoder_gop_seconds = transform_config.effective_gop_seconds
     with GroupedMcapWriter(
         output_path,
         chunk_size=(
@@ -1202,7 +1126,7 @@ def _write_selection(
             PROVENANCE_KEY_PIPELINE_VERSION: stamps.pipeline_version,
             "ffmpeg_version": stamps.ffmpeg_version,
             "gop_preset": str(transform_config.gop_preset),
-            "gop_seconds": f"{gop_seconds:g}",
+            "gop_seconds": f"{encoder_gop_seconds:g}",
         }
         if start_ns is not None:
             provenance["source_start_ns"] = str(start_ns)
@@ -1221,23 +1145,10 @@ def _write_selection(
             )
         if source_uri is not None:
             provenance["source_uri"] = source_uri
-        # The resolved layout, per topic. Group names live nowhere in the
-        # MCAP itself, and the assignment is now partly data-derived, so
-        # without this a published episode's layout could only be inferred
-        # from chunk membership.
         for topic, group_name in sorted(resolved_topic_groups.items()):
             provenance[f"{PROVENANCE_KEY_TOPIC_GROUP_PREFIX}{topic}"] = group_name
-        # Only when the policy actually chose them. A derived target is a
-        # fact about this episode's own byte rates, so unlike the
-        # configured value it cannot be read back off the config.
         for group_name, chunk_target in sorted(resolved_chunk_sizes.items()):
             provenance[f"{PROVENANCE_KEY_CHUNK_TARGET_PREFIX}{group_name}"] = str(chunk_target)
-        # Measured off the copied bytes, per pass-through video channel.
-        # ``gop_seconds`` above describes the encoder, which never ran for
-        # these, so without this the record would state a cadence nothing
-        # applied (#376). Absent for a channel with fewer than two
-        # keyframes: no interval was observed, and a default would be the
-        # same invention in a new place.
         for channel_id, keyframe_log_times in sorted(passthrough_keyframe_log_times.items()):
             observed_interval_seconds = _observed_keyframe_interval_seconds(keyframe_log_times)
             if observed_interval_seconds is None:
@@ -1247,8 +1158,6 @@ def _write_selection(
                 f"{observed_interval_seconds:g}"
             )
         if derived_channels:
-            # The alignment policy is part of every derived channel's
-            # identity: this is where format converters silently diverge.
             provenance[PROVENANCE_KEY_RESAMPLE_POLICY_VERSION] = RESAMPLE_POLICY_VERSION
             for derived_topic, _series, version in derived_channels:
                 provenance[f"{PROVENANCE_KEY_DERIVED_PREFIX}{derived_topic}"] = version

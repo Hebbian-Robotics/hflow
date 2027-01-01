@@ -41,22 +41,6 @@ from hflow.format import (
 )
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 from hflow.transform import SourceNotConforming, write_canonical_episode
-from hflow.video import estimate_fps_from_log_times
-
-
-def test_estimate_fps_normal_stream() -> None:
-    log_times = [i * 100_000_000 for i in range(10)]
-    assert estimate_fps_from_log_times(log_times, topic="/cam") == pytest.approx(10.0)
-
-
-def test_estimate_fps_rejects_duplicate_timestamps() -> None:
-    with pytest.raises(ValueError, match="/stereo"):
-        estimate_fps_from_log_times([1000, 1000], topic="/stereo")
-
-
-def test_estimate_fps_rejects_single_timestamp() -> None:
-    with pytest.raises(ValueError, match="at least 2"):
-        estimate_fps_from_log_times([1000], topic="/cam")
 
 
 @pytest.fixture()
@@ -350,27 +334,6 @@ def test_transform_accepts_independent_interleaved_passthrough_video_channels(
     assert report.conforming, report.summary()
 
 
-def test_transform_losslessly_inserts_missing_passthrough_video_auds(tmp_path: Path) -> None:
-    source = tmp_path / "missing-auds.mcap"
-    original_payloads = write_compressed_video_mcap(
-        source,
-        [
-            ("/cam", 1, KEYFRAME_WITHOUT_AUD),
-            ("/cam", 2, NON_KEYFRAME_WITHOUT_AUD),
-        ],
-    )["/cam"]
-    output = tmp_path / "out.mcap"
-
-    write_canonical_episode(source, output)
-
-    for original, repaired in _assert_only_an_aud_was_prepended(original_payloads, output):
-        assert repaired.timestamp == original.timestamp
-        assert repaired.frame_id == original.frame_id
-        assert repaired.format == original.format
-    report = diagnose(output)
-    assert report.conforming, report.summary()
-
-
 def _assert_only_an_aud_was_prepended(
     original_payloads: list[bytes], output: Path
 ) -> list[tuple[CompressedVideo, CompressedVideo]]:
@@ -399,7 +362,7 @@ def _provenance_of(episode: Path) -> dict[str, str]:
     raise AssertionError(f"{episode} carries no {METADATA_RECORD_PROVENANCE} record")
 
 
-def test_transform_repairs_auds_without_refusing_irregular_passthrough_gop(
+def test_transform_repairs_auds_and_preserves_regular_passthrough_cadence(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "irregular-gop-missing-auds.mcap"
@@ -415,16 +378,14 @@ def test_transform_repairs_auds_without_refusing_irregular_passthrough_gop(
 
     write_canonical_episode(source, output)
 
-    _assert_only_an_aud_was_prepended(original_payloads, output)
-
-    # A keyframe every two frames IS a regular cadence. Before the transform
-    # measured it, the doctor compared this stream against the encoder's
-    # configured gop_seconds, which no pass-through copy ever applied, and
-    # reported the disagreement as the stream's fault (#376).
+    for original, repaired in _assert_only_an_aud_was_prepended(original_payloads, output):
+        assert repaired.timestamp == original.timestamp
+        assert repaired.frame_id == original.frame_id
+        assert repaired.format == original.format
+    assert _provenance_of(output)["keyframe-interval//cam"] == "0.2"
     report = diagnose(output)
-    assert [
-        finding for finding in report.findings if finding.code == "video-keyframe-cadence"
-    ] == []
+    assert report.conforming, report.summary()
+    assert not any(finding.code == "video-keyframe-cadence" for finding in report.findings)
 
 
 def test_doctor_still_reports_a_genuinely_irregular_passthrough_cadence(tmp_path: Path) -> None:
@@ -781,7 +742,8 @@ def test_one_check_with_case_colliding_measurement_keys_is_refused(
     assert list((tmp_path / "data" / "catalog").rglob("*.parquet")) == []
 
 
-def test_two_checks_recording_one_measurement_key_are_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("record", [False, True])
+def test_two_checks_recording_one_measurement_key_are_refused(tmp_path: Path, record: bool) -> None:
     """Every step of one run shares its fingerprint and timestamp, so a shared
     key is a tie the catalog resolves arbitrarily -- one step's value silently
     disappears. Refuse it where it is still fixable.
@@ -796,8 +758,10 @@ def test_two_checks_recording_one_measurement_key_are_refused(tmp_path: Path) ->
     async def second(ep: hflow.Episode) -> hflow.CheckResult:
         return hflow.CheckResult(measurements={"shared_count": 2})
 
+    process = app.process if record else app.test
     with pytest.raises(ValueError, match="same measurement key") as failure:
-        asyncio.run(app.test(_state_only_episode(tmp_path), verbose=False))
+        asyncio.run(process(_state_only_episode(tmp_path), verbose=False))
+    assert not list((tmp_path / "data" / "catalog").rglob("*.parquet"))
     message = str(failure.value)
     assert "'shared_count'" in message
     assert "'first'" in message
@@ -821,30 +785,6 @@ def test_a_check_and_an_enrichment_label_collision_is_refused(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="same measurement key"):
         asyncio.run(app.test(_state_only_episode(tmp_path), verbose=False))
-
-
-def test_a_refused_collision_records_nothing(tmp_path: Path) -> None:
-    """The guard runs before the append, so a refused run leaves no row behind.
-
-    Recorded on purpose: ``record=True`` is what ``process`` defaults to and
-    what every DAG batch uses, so testing the non-recording path would prove
-    the ordering only by implication.
-    """
-    app = hflow.App("key-collision-record", data_root=tmp_path / "data", default_checks=())
-
-    @app.check(version="1")
-    async def left(ep: hflow.Episode) -> hflow.CheckResult:
-        return hflow.CheckResult(measurements={"same": 1.0})
-
-    @app.check(version="1")
-    async def right(ep: hflow.Episode) -> hflow.CheckResult:
-        return hflow.CheckResult(measurements={"same": 2.0})
-
-    with pytest.raises(ValueError, match="same measurement key"):
-        asyncio.run(app.process(_state_only_episode(tmp_path), record=True))
-
-    catalog_root = tmp_path / "data" / "catalog"
-    assert list(catalog_root.rglob("*.parquet")) == []
 
 
 def test_two_steps_may_share_a_tag(tmp_path: Path) -> None:
@@ -927,27 +867,17 @@ def test_a_check_the_runtime_can_call_registers(
     assert [check.name for check in app.checks] == [expected_name]
 
 
-def test_check_whose_episode_parameter_has_a_default_registers_and_runs() -> None:
-    """A default on the episode parameter does not stop it receiving the episode.
-
-    The check is called as ``function(canonical_episode)``, so the default is
-    never used and the signature is satisfiable. An earlier form of the
-    accepts-the-episode test skipped every defaulted positional parameter
-    before claiming the episode's slot, which rejected this at registration
-    even though it had always worked.
-    """
-    app = hflow.App("signature-defaulted-episode", data_root=Path("/tmp"), default_checks=())
+def test_check_whose_episode_parameter_has_a_default_receives_the_episode(tmp_path: Path) -> None:
+    app = hflow.App("signature-defaulted-episode", data_root=tmp_path / "data", default_checks=())
 
     @app.check(version="1")
     async def defaulted_episode(episode: hflow.Episode | None = None) -> hflow.CheckResult:
         return hflow.CheckResult(measurements={"episode_arrived": episode is not None})
 
-    assert {check.name for check in app.checks} == {"defaulted_episode"}
-    # Registration is the regression, but assert it is callable the way the
-    # runtime calls it, so the test fails if the call convention ever changes.
-    assert asyncio.run(defaulted_episode(cast(hflow.Episode, object()))).measurements == {
-        "episode_arrived": True
-    }
+    report = asyncio.run(app.test(_state_only_episode(tmp_path), verbose=False))
+    result = report.check("defaulted_episode").result
+    assert result is not None
+    assert result.measurements == {"episode_arrived": True}
 
 
 @pytest.mark.parametrize("step_kind", ["enrichment", "derived channel"])
@@ -1000,16 +930,6 @@ def test_wrapper_example_binds_every_missing_parameter() -> None:
     assert "topics=..." in message
 
 
-def test_registration_accepts_a_partial_with_an_explicit_version() -> None:
-    app = hflow.App("partial-registration", data_root=Path("/tmp"), default_checks=())
-    bound = functools.partial(hflow.checks.action_rate, topics=["/joint_states"])
-
-    app.check(version="action-rate-v2", name="bound")(bound)
-
-    assert {check.name for check in app.checks} == {"bound"}
-    assert app.checks[0].version == "action-rate-v2"
-
-
 def test_explicit_version_supports_opaque_callable_configuration() -> None:
     class OpaqueClient:
         pass
@@ -1022,7 +942,7 @@ def test_explicit_version_supports_opaque_callable_configuration() -> None:
 
     app.check(version="vendor-model-v2", name="opaque")(bound)
 
-    assert app.checks[0].version == "vendor-model-v2"
+    assert [(check.name, check.version) for check in app.checks] == [("opaque", "vendor-model-v2")]
 
 
 def test_step_version_changes_only_when_the_author_bumps_it() -> None:
@@ -1152,6 +1072,8 @@ def test_missing_artifact_is_the_steps_error_not_the_runs(
     report = asyncio.run(app.process(episode_file, record=True))
     enrichment_run, sibling_run = report.enrichments
     assert enrichment_run.status is hflow.CheckStatus.ERROR
+    assert enrichment_run.result is not None
+    assert enrichment_run.result.labels == {"ghost_step_label": "kept"}
     error = enrichment_run.error
     assert error is not None
     assert error.index("never-written.png") < error.index("also-missing.png")

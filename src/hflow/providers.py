@@ -1,24 +1,6 @@
-"""Provider extension point for native-video VLM protocols.
+"""Native-video providers build request payloads. Applications own HTTP delivery.
 
-v1 core is deliberately frames-only: most models and the OpenAI-compatible
-protocol do not take video, so the honest unit is the frame, and there is no
-generic VLM client abstraction (docs/ARCHITECTURE.md, "Model-based checks"). Some model
-servers *do* speak a native-video protocol, and the knowledge worth packaging
-is exactly the protocol trivia: how that server wants video attached to a
-request. This module is the seam where contributors ship that trivia as
-separate packages, without touching core (the no-obfuscation tenet: core
-never grows a client wrapper, and plugins never need a core patch to exist).
-
-The contract is narrow on purpose:
-
-- A provider package implements :class:`NativeVideoProvider` and registers it
-  under the :data:`PROVIDER_ENTRY_POINT_GROUP` entry-point group.
-- :func:`discover_providers` finds every installed provider.
-- ``prepare_video_request()`` returns the request *payload*; the user posts it
-  with their own HTTP client. Shipping a client here would re-wrap what users
-  already know, so we never do -- same rule as the frames-only core.
-
-See docs/PROVIDERS.md for the contributor guide.
+See docs/PROVIDERS.md for plugin registration.
 """
 
 import logging
@@ -29,28 +11,12 @@ from typing import Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
-# The entry-point group third-party provider packages register under. A
-# fixed literal: it is written into OTHER packages' pyproject.toml, so
-# changing it is a documented breaking change for plugin authors, announced
-# in the release notes, not an accident.
 PROVIDER_ENTRY_POINT_GROUP = "hflow.video_providers"
 
 
 @runtime_checkable
 class NativeVideoProvider(Protocol):
-    """One server's knowledge of how video is attached to a VLM request.
-
-    Implementations live in third-party packages (never in core) and are
-    registered under :data:`PROVIDER_ENTRY_POINT_GROUP`. A provider builds
-    request payloads; it never sends them -- the user owns the HTTP client,
-    exactly as in the frames-only flow.
-
-    ``@runtime_checkable`` makes ``isinstance(obj, NativeVideoProvider)`` a
-    usable duck-check, with the standard Protocol caveat: it verifies that the
-    three members *exist*, not their signatures or return types. Discovery
-    uses it to reject obviously-wrong entry points; static checking of a
-    provider package is the plugin author's job.
-    """
+    """Runtime discovery checks member presence. Plugin authors own signature checks."""
 
     @property
     def name(self) -> str:
@@ -90,9 +56,6 @@ def discover_providers() -> dict[str, NativeVideoProvider]:
         if provider is None:
             continue
         if provider.name != entry_point.name:
-            # Not fatal: the provider owns its name (one owner per fact); the
-            # entry-point name is just packaging metadata. But drift misleads
-            # anyone reading the plugin's pyproject.toml, so surface it.
             logger.warning(
                 "video provider entry point %r resolves to provider named %r; "
                 "registering under %r (the provider's own name)",

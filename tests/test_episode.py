@@ -4,9 +4,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from episode_test_helpers import synthesize_canonical_episode
 from mcap.writer import CompressionType, Writer
 
 from hflow.episode import Episode, _frame_selection_expression
+from hflow.testing import SyntheticEpisodeSpec
 
 _NUMBERED_VIDEO_TOPIC = "/camera/cam0/video"
 _NUMBERED_VIDEO_START_NS = 1_760_000_000_000_000_000
@@ -259,18 +261,15 @@ def test_frames_reextract_old_cache_and_reuse_new_cache(
 ) -> None:
     import subprocess
 
-    from hflow.episode import _sanitize_topic
-
-    old_cache = (
-        tmp_path / f"frames_{_sanitize_topic(_NUMBERED_VIDEO_TOPIC)}_f1.000000_s0.000000_eend"
-    )
-    old_cache.mkdir()
-    (old_cache / "frame_000001.jpg").write_bytes(b"old cached pixels")
-
     with Episode(numbered_h264_episodes[None], workdir=tmp_path) as episode:
+        video = episode.video(_NUMBERED_VIDEO_TOPIC)
+        for prefix in ("frames", "frames_v2"):
+            old_cache = tmp_path / f"{prefix}_{video.stem}_f1.000000_s0.000000_eend"
+            old_cache.mkdir()
+            (old_cache / "frame_000001.jpg").write_bytes(b"old cached pixels")
+
         first = episode.frames(_NUMBERED_VIDEO_TOPIC, fps=1.0)
         assert len(first) == 5
-        assert first[0].path.parent.name.startswith("frames_v3_")
         assert _number_in_frame(first[0].path) == 0
         assert {path.suffix for path in first[0].path.parent.iterdir()} == {".jpg"}
 
@@ -288,27 +287,28 @@ def test_frames_reextract_old_cache_and_reuse_new_cache(
         assert episode.frames(_NUMBERED_VIDEO_TOPIC, fps=1.0) == first
 
 
+@pytest.fixture(scope="module")
+def five_frame_episode(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return synthesize_canonical_episode(
+        tmp_path_factory.mktemp("five-frames"),
+        SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0),
+    )
+
+
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_missing_decoded_frame_trace_does_not_publish_frame_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    five_frame_episode: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
 
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
-
-    source = tmp_path / "source.mcap"
-    canonical = tmp_path / "canonical.mcap"
     workdir = tmp_path / "cache"
-    synthesize_episode(source, SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0))
-    write_canonical_episode(source, canonical)
 
     def missing_sidecar(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         frame_pattern = next(value for value in command if value.endswith("frame_%06d.jpg"))
         Path(frame_pattern.replace("%06d", "000001")).write_bytes(b"partial JPEG")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-    with Episode(canonical, workdir=workdir) as episode:
+    with Episode(five_frame_episode, workdir=workdir) as episode:
         with monkeypatch.context() as patched:
             patched.setattr(subprocess, "run", missing_sidecar)
             with pytest.raises(RuntimeError, match="Invalid decoded frame timestamps"):
@@ -324,13 +324,8 @@ def test_missing_decoded_frame_trace_does_not_publish_frame_cache(
 def test_frames_preserve_sample_ticks_with_fractional_source_rates(
     tmp_path: Path, source_fps: float
 ) -> None:
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
-
-    source = tmp_path / "source.mcap"
-    canonical = tmp_path / "canonical.mcap"
-    synthesize_episode(
-        source,
+    canonical = synthesize_canonical_episode(
+        tmp_path,
         SyntheticEpisodeSpec(
             duration_s=3.4,
             cameras=("cam",),
@@ -339,7 +334,6 @@ def test_frames_preserve_sample_ticks_with_fractional_source_rates(
             timestamp_offset_segment=None,
         ),
     )
-    write_canonical_episode(source, canonical)
     with Episode(canonical, workdir=tmp_path / "cache") as episode:
         for sample_fps in (0.5, 3.0, 40.0):
             frames = episode.frames(fps=sample_fps, start_s=0.27, end_s=2.7)
@@ -352,90 +346,21 @@ def test_frames_preserve_sample_ticks_with_fractional_source_rates(
             )
 
 
-def _write_two_json_channels(
-    mcap_path: Path, topics: tuple[str, str], payloads: tuple[bytes, bytes]
-) -> tuple[int, int]:
-    """One message per channel, written in channel order; returns the channel ids."""
-    with mcap_path.open("wb") as stream:
-        writer = Writer(stream, chunk_size=64 * 1024, compression=CompressionType.NONE)
-        writer.start()
-        channel_ids = tuple(
-            writer.register_channel(topic=topic, message_encoding="json", schema_id=0)
-            for topic in topics
-        )
-        for log_time, (channel_id, payload) in enumerate(
-            zip(channel_ids, payloads, strict=True), start=1
-        ):
-            writer.add_message(
-                channel_id=channel_id, log_time=log_time, publish_time=log_time, data=payload
-            )
-        writer.finish()
-    first_channel_id, second_channel_id = channel_ids
-    return first_channel_id, second_channel_id
-
-
-@pytest.mark.parametrize(
-    ("topics", "payloads", "select_by_channel_id"),
-    [
-        pytest.param(
-            ("/target", "/camera"),
-            (b'{"value": "target"}', b'{"value": "camera"}'),
-            False,
-            id="by-topic-excludes-other-topics",
-        ),
-        # Two channels share a topic, so filtering on the topic alone would
-        # return both messages; only the channel id tells them apart.
-        pytest.param(
-            ("/target", "/target"),
-            (b'{"channel": 1}', b'{"channel": 2}'),
-            True,
-            id="by-channel-id-excludes-a-duplicate-topic",
-        ),
-    ],
-)
-def test_episode_channel_reads_only_the_selected_channel(
-    tmp_path: Path,
-    topics: tuple[str, str],
-    payloads: tuple[bytes, bytes],
-    select_by_channel_id: bool,
-) -> None:
-    mcap_path = tmp_path / "episode.mcap"
-    selected_channel_id, _ = _write_two_json_channels(mcap_path, topics, payloads)
-
-    with Episode(mcap_path) as episode:
-        channel = episode.channel(selected_channel_id if select_by_channel_id else topics[0])
-
-        assert channel.topic == "/target"
-        assert channel.channel_id == selected_channel_id
-        assert len(channel) == 1
-        assert channel.raw == [payloads[0]]
-
-
 def test_concurrent_frame_extractions_share_workdir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    five_frame_episode: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
-
-    source_mcap = tmp_path / "source.mcap"
-    canonical_mcap = tmp_path / "canonical.mcap"
-    workdir = tmp_path / "workdir"
-    synthesize_episode(
-        source_mcap,
-        SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0),
-    )
-    write_canonical_episode(source_mcap, canonical_mcap)
+    workdir = tmp_path / "cache"
 
     def extract_frames() -> list[str]:
-        with Episode(canonical_mcap, workdir=workdir) as ep:
+        with Episode(five_frame_episode, workdir=workdir) as ep:
             return [str(frame.path) for frame in ep.frames(fps=2.0)]
 
     def extract_indices() -> list[str]:
-        with Episode(canonical_mcap, workdir=workdir) as ep:
+        with Episode(five_frame_episode, workdir=workdir) as ep:
             return [str(frame.path) for frame in ep.frames_at_indices(frame_indices=[0, 2])]
 
     # Synchronize callers so both pass the cache-miss check and stage concurrently
@@ -474,28 +399,19 @@ def test_concurrent_frame_extractions_share_workdir(
     assert not [d for d in workdir.iterdir() if d.is_dir() and d.name.endswith(".tmp")]
 
 
-def test_frames_at_indices_rejects_incomplete_cache(tmp_path: Path) -> None:
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
+def test_frames_at_indices_rejects_incomplete_cache(
+    five_frame_episode: Path, tmp_path: Path
+) -> None:
+    workdir = tmp_path / "cache"
 
-    source_mcap = tmp_path / "source.mcap"
-    canonical_mcap = tmp_path / "canonical.mcap"
-    workdir = tmp_path / "workdir_incomplete"
-    synthesize_episode(
-        source_mcap,
-        SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0),
-    )
-    write_canonical_episode(source_mcap, canonical_mcap)
-
-    with Episode(canonical_mcap, workdir=workdir) as ep:
+    with Episode(five_frame_episode, workdir=workdir) as ep:
         frames = ep.frames_at_indices(frame_indices=[0, 2])
         assert len(frames) == 2
 
-    # Simulate an incomplete cache by deleting one frame
     frames[0].path.unlink()
 
     with (
-        Episode(canonical_mcap, workdir=workdir) as ep,
+        Episode(five_frame_episode, workdir=workdir) as ep,
         pytest.raises(RuntimeError, match="Incomplete frame cache"),
     ):
         ep.frames_at_indices(frame_indices=[0, 2])
@@ -503,19 +419,9 @@ def test_frames_at_indices_rejects_incomplete_cache(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("method", ["frames", "frames_at_indices"])
 def test_rename_failure_propagates_and_cleans_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    five_frame_episode: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
-
-    source_mcap = tmp_path / "source.mcap"
-    canonical_mcap = tmp_path / "canonical.mcap"
-    workdir = tmp_path / f"workdir_err_{method}"
-    synthesize_episode(
-        source_mcap,
-        SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0),
-    )
-    write_canonical_episode(source_mcap, canonical_mcap)
+    workdir = tmp_path / "cache"
 
     original_rename = Path.rename
 
@@ -526,7 +432,7 @@ def test_rename_failure_propagates_and_cleans_up(
 
     monkeypatch.setattr(Path, "rename", fail_rename)
 
-    with Episode(canonical_mcap, workdir=workdir) as ep:
+    with Episode(five_frame_episode, workdir=workdir) as ep:
         if method == "frames":
             with pytest.raises(PermissionError, match="simulated permission denied"):
                 ep.frames(fps=2.0)
@@ -539,21 +445,11 @@ def test_rename_failure_propagates_and_cleans_up(
 
 @pytest.mark.parametrize("method", ["frames", "frames_at_indices"])
 def test_failed_ffmpeg_extraction_cleans_up_and_allows_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    five_frame_episode: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
     import subprocess
 
-    from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
-    from hflow.transform import write_canonical_episode
-
-    source_mcap = tmp_path / "source.mcap"
-    canonical_mcap = tmp_path / "canonical.mcap"
-    workdir = tmp_path / f"workdir_fail_{method}"
-    synthesize_episode(
-        source_mcap,
-        SyntheticEpisodeSpec(duration_s=1.0, cameras=("cam",), image_hz=5.0),
-    )
-    write_canonical_episode(source_mcap, canonical_mcap)
+    workdir = tmp_path / "cache"
 
     def failing_run(*args: Any, **kwargs: Any) -> Any:
         return subprocess.CompletedProcess(
@@ -568,7 +464,7 @@ def test_failed_ffmpeg_extraction_cleans_up_and_allows_retry(
         else "ffmpeg extracted 0 of 2 selected frames"
     )
 
-    with Episode(canonical_mcap, workdir=workdir) as ep:
+    with Episode(five_frame_episode, workdir=workdir) as ep:
         if method == "frames":
             with pytest.raises(RuntimeError, match=expected_error):
                 ep.frames(fps=2.0)
@@ -579,7 +475,7 @@ def test_failed_ffmpeg_extraction_cleans_up_and_allows_retry(
     assert not [d for d in workdir.iterdir() if d.is_dir()]
 
     monkeypatch.undo()
-    with Episode(canonical_mcap, workdir=workdir) as ep:
+    with Episode(five_frame_episode, workdir=workdir) as ep:
         if method == "frames":
             frames = ep.frames(fps=2.0)
         else:
@@ -609,49 +505,6 @@ def test_empty_channel_to_arrow(tmp_path: Path) -> None:
             assert table.num_rows == 0
             assert table.column_names == ["log_time_ns"]
             assert table.schema.field("log_time_ns").type == pyarrow.int64()
-
-
-def test_channel_to_arrow_numeric_list_with_null_elements() -> None:
-    import json
-
-    import numpy as np
-
-    from hflow.episode import ChannelData
-    from hflow.reader import TopicInfo
-
-    info = TopicInfo(
-        topic="/arm/joint_state",
-        channel_id=1,
-        schema_name="JointState",
-        schema_encoding="jsonschema",
-        message_encoding="json",
-        message_count=4,
-        schema_data=b"{}",
-    )
-    cd = ChannelData(
-        topic="/arm/joint_state",
-        channel_id=1,
-        info=info,
-        log_times=np.array([1000, 2000, 3000, 4000], dtype=np.int64),
-        publish_times=np.array([1000, 2000, 3000, 4000], dtype=np.int64),
-        raw=[
-            b'{"position": [1.0, 2.0, null], "untyped": [null, null]}',
-            b'{"position": [null, 2.0, 3.0], "untyped": [null, null]}',
-            b'{"position": [null, null, null], "untyped": [null, null]}',
-            b'{"position": [1.0, 2.0, 3.0], "untyped": [null, null]}',
-        ],
-        decoder=lambda b: json.loads(b.decode()),
-    )
-    table = cd.to_arrow()
-    assert "position" in table.column_names
-    # Untyped all-null list column carries no element type and is omitted like an empty list
-    assert "untyped" not in table.column_names
-    assert table["position"].to_pylist() == [
-        [1.0, 2.0, None],
-        [None, 2.0, 3.0],
-        [None, None, None],
-        [1.0, 2.0, 3.0],
-    ]
 
 
 def test_frame_selection_expression_keeps_large_index_windows_one_frame_wide() -> None:

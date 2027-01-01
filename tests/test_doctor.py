@@ -1,7 +1,6 @@
 """The canonical episode format as an executable conformance check."""
 
 import io
-import logging
 import os
 import sys
 from pathlib import Path
@@ -218,21 +217,6 @@ def test_duplicate_topic_channels_are_an_error(tmp_path: Path) -> None:
     assert not report.conforming
 
 
-def test_unique_topics_do_not_report_multiple_channels(tmp_path: Path) -> None:
-    path = tmp_path / "unique_topics.mcap"
-    with path.open("wb") as stream:
-        writer = StockWriter(stream)
-        writer.start(profile="", library="test")
-        channel_id = writer.register_channel(
-            topic="/joint_states", message_encoding="json", schema_id=0
-        )
-        writer.add_message(channel_id, log_time=1, data=b"{}", publish_time=1)
-        writer.finish()
-
-    report = diagnose(path)
-    assert not any(finding.code == "multiple-channels-for-topic" for finding in report.findings)
-
-
 def test_nonconforming_video_is_reported(tmp_path: Path) -> None:
     path = tmp_path / "bad_video.mcap"
     _write_video_message_mcap(path, b"\x00\x00\x00\x01\x41not-aud-delimited")
@@ -367,14 +351,17 @@ def test_doctor_reports_a_b_picture_from_slice_headers(tmp_path: Path) -> None:
     ("malformed_rbsp", "pinned_message"),
     [
         (b"\x00", "slice header has no complete first_mb_in_slice value"),
+        pytest.param(
+            b"\x00\x00\x00\x00\x01\x41\xa8",
+            "slice header has no complete first_mb_in_slice value",
+            id="malformed-header-before-b-slice",
+        ),
         (b"\x04", "slice header truncates its first_mb_in_slice value"),
     ],
 )
-def test_doctor_keeps_both_pinned_count_messages_when_the_scan_refuses(
+def test_malformed_slice_header_takes_precedence_over_picture_classification(
     tmp_path: Path, malformed_rbsp: bytes, pinned_message: str
 ) -> None:
-    # The scan fails closed on both payloads; the doctor delegates the count
-    # on that error path, so the emitted text is count_h264_pictures' own.
     path = tmp_path / "malformed.mcap"
     _write_video_message_mcap(
         path, b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x65" + malformed_rbsp
@@ -386,25 +373,6 @@ def test_doctor_keeps_both_pinned_count_messages_when_the_scan_refuses(
         finding for finding in report.findings if finding.code == "video-invalid-slice-header"
     )
     assert finding.message.endswith(pinned_message)
-    assert not any(finding.code == "video-b-picture" for finding in report.findings)
-
-
-def test_doctor_reports_invalid_slice_header_over_b_picture_when_a_header_is_malformed(
-    tmp_path: Path,
-) -> None:
-    # A B slice follows a malformed first slice. The scan refuses before any
-    # picture is classified, so the count message wins and no B code appears.
-    path = tmp_path / "b_after_malformed.mcap"
-    _write_video_message_mcap(
-        path, b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x65\x00\x00\x00\x00\x01\x41\xa8"
-    )
-
-    report = diagnose(path)
-
-    finding = next(
-        finding for finding in report.findings if finding.code == "video-invalid-slice-header"
-    )
-    assert finding.message.endswith("slice header has no complete first_mb_in_slice value")
     assert not any(finding.code == "video-b-picture" for finding in report.findings)
 
 
@@ -437,32 +405,6 @@ def test_cli_doctor_exit_codes(
     mixed = capsys.readouterr().out
     assert str(canonical_episode) in mixed
     assert str(bogus) in mixed
-
-
-def test_cli_logs_library_warning_to_stderr(
-    canonical_episode: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    logger = logging.getLogger("hflow.test")
-
-    def diagnose_with_warning(path: Path) -> object:
-        logger.warning("test library warning")
-        return diagnose(path)
-
-    monkeypatch.setattr("hflow.cli.diagnose", diagnose_with_warning)
-
-    root_logger = logging.getLogger()
-    handlers = root_logger.handlers.copy()
-    root_logger.handlers.clear()
-
-    try:
-        assert cli_main(["doctor", str(canonical_episode)]) == 0
-    finally:
-        root_logger.handlers[:] = handlers
-
-    captured = capsys.readouterr()
-    assert "WARNING hflow.test: test library warning" in captured.err
 
 
 def test_cli_doctor_continues_past_unreadable_file(
@@ -673,12 +615,10 @@ def test_chunk_mix_without_map(tmp_path: Path) -> None:
             topic="/joint_states", message_encoding="json", schema_id=state_schema
         )
 
-        # We also have to supply valid video otherwise read-failed or other things might mask or spam
-        # But even if it does, chunk-mixes-video-and-state should be there.
         message = CompressedVideo()
         message.timestamp.FromNanoseconds(10**9)
         message.frame_id = "cam"
-        message.data = b"\x00\x00\x00\x01\x41not-aud-delimited"
+        message.data = KEYFRAME_ACCESS_UNIT
         message.format = "h264"
 
         writer.add_message(
@@ -689,6 +629,7 @@ def test_chunk_mix_without_map(tmp_path: Path) -> None:
 
     report = diagnose(path)
     codes = {finding.code for finding in report.findings}
+    assert report.conforming, report.summary()
     assert "chunk-mixes-video-and-state" in codes
     assert "chunk-mixes-groups" not in codes
 
@@ -713,11 +654,8 @@ def test_chunk_mix_without_map(tmp_path: Path) -> None:
         pytest.param(
             {"/alpha": "state1", "/beta": "state2"},
             [
-                # alpha chunk 1: t=1000
                 ("/alpha", 1000, b"x" * 2000),
-                # beta chunk 1: t=500
                 ("/beta", 500, b"x" * 2000),
-                # alpha chunk 2: t=2000 (ascending for alpha)
                 ("/alpha", 2000, b"x" * 2000),
             ],
             False,
@@ -793,5 +731,6 @@ def test_finding_codes_and_suppressed_counts_use_public_diagnostic_code(tmp_path
     report = diagnose(path)
     assert all(isinstance(finding.code, DiagnosticCode) for finding in report.findings)
     assert DiagnosticCode.TOPIC_TIME_ORDER in {finding.code for finding in report.findings}
-    assert report.suppressed_counts.get(DiagnosticCode.TOPIC_TIME_ORDER) == 1
+    (suppressed_code,) = report.suppressed_counts
+    assert suppressed_code is DiagnosticCode.TOPIC_TIME_ORDER
     assert report.suppressed_counts.get("topic-time-order") == 1

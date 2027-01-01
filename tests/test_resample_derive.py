@@ -446,7 +446,6 @@ def test_transform_override_invoked_and_stamps_propagate(
     cameraless_source: Path, tmp_path: Path
 ) -> None:
     app = App("override-test", data_root=tmp_path / "data")
-    override_calls: list[tuple[Path, Path]] = []
 
     @app.derive("/never_computed", version="1")
     def never_computed(ep: Episode) -> DerivedSeries:
@@ -454,12 +453,10 @@ def test_transform_override_invoked_and_stamps_propagate(
 
     @app.transform
     def custom_transform(source: Path, output: Path, config: TransformConfig) -> EpisodeStamps:
-        override_calls.append((source, output))
         # The override contract: still end by calling write_canonical_episode.
         return write_canonical_episode(source, output, config, source_uri="custom://override")
 
     report = asyncio.run(app.test(cameraless_source, verbose=False))
-    assert override_calls == [(cameraless_source, report.canonical_path)]
     with Episode(report.canonical_path) as canonical_episode:
         assert canonical_episode.metadata["source_uri"] == "custom://override"
         source_and_derived_topics = {info.topic for info in canonical_episode.channels.values()}
@@ -483,34 +480,8 @@ def test_second_transform_override_errors(tmp_path: Path) -> None:
 
 def test_interpolate_refuses_quaternion_shaped_fields() -> None:
     """Componentwise lerp corrupts rotations; the guard points to slerp."""
-    from typing import cast
-
-    import numpy as np
-
-    from hflow.episode import ChannelData
-    from hflow.reader import TopicInfo
-    from hflow.resample import to_grid
-
-    class _FakeQuaternionChannel:
-        topic = "/imu"
-        info = TopicInfo(
-            topic="/imu",
-            channel_id=1,
-            schema_name="sensor_msgs/msg/Imu",
-            schema_encoding="ros2msg",
-            message_encoding="cdr",
-            message_count=3,
-            schema_data=b"",
-        )
-        timestamps = np.array([0, 10**9, 2 * 10**9], dtype=np.int64)
-
-        def to_numpy(self, field: str | None = None) -> np.ndarray:
-            return np.array([[0.0, 0.0, 0.0, 1.0]] * 3)
-
-    # Duck-typed test double smuggled past the checker, like untyped user code.
-    channel = cast(ChannelData, _FakeQuaternionChannel())
+    channel = quaternion_channel([0, 10**9, 2 * 10**9], [[0.0, 0.0, 0.0, 1.0]] * 3)
     with pytest.raises(ValueError, match="policy='slerp'"):
         to_grid(channel, 10.0, policy="interpolate", field="orientation")
-    # nearest copies whole samples and stays quaternion-safe.
     series = to_grid(channel, 10.0, policy="nearest", field="orientation")
-    assert len(series.values) == 4
+    np.testing.assert_array_equal(quaternion_values(series), [[0.0, 0.0, 0.0, 1.0]] * 21)

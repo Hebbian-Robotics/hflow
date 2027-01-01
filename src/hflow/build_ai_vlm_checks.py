@@ -68,6 +68,7 @@ from hflow._video_measurements import FrameStatisticsSettings
 from hflow._vlm_boundary import (
     ACTIVE_MANIPULATION_HOSTED_RESPONSE,
     HAND_COUNT_HOSTED_RESPONSE,
+    MAX_RESPONSE_BYTES,
     ActiveManipulationAnswer,
     CompletionResponse,
     HandCountAnswer,
@@ -78,6 +79,7 @@ from hflow._vlm_boundary import (
 from hflow.asyncio_utils import run_blocking
 from hflow.episode import Episode
 from hflow.fingerprints import step_version_from_contract
+from hflow.format import NANOSECONDS_PER_SECOND
 from hflow.steps import (
     CheckFunction,
     CheckResult,
@@ -129,11 +131,7 @@ BUILD_AI_ACTIVE_MANIPULATION_CHECK_NAME = "build_ai_active_manipulation"
 _HFLOW_HOSTED_TRANSPORT_VERSION = 1
 _DEFAULT_HFLOW_HOSTED_CHECK_VERSION = 1
 _MAX_HFLOW_HOSTED_IMAGE_BYTES = 10 * 1024 * 1024
-_MAX_HFLOW_HOSTED_RESPONSE_BYTES = 64 * 1024
 _HFLOW_HOSTED_USER_AGENT = f"hflow/{__version__} (+https://hflow.dev)"
-# Statuses the hosted service answers for a request that may succeed if simply
-# repeated: its own admission control (429) and its upstream's transient
-# failures (502/503/504). Anything else describes the request itself.
 _RETRYABLE_HOSTED_STATUS_CODES = frozenset({429, 502, 503, 504})
 _MAX_HOSTED_RETRY_DELAY_SECONDS = 120.0
 
@@ -305,10 +303,6 @@ class HFlowHostedExecution:
     check_version: int = _DEFAULT_HFLOW_HOSTED_CHECK_VERSION
     request_timeout_seconds: float = 60.0
     total_timeout_seconds: float = 360.0
-    # Retries for transient failures only (429, 502, 503, 504, transport
-    # errors), each after the server's Retry-After or an exponential delay. A
-    # sampled check makes one request per frame, so one gateway timeout must
-    # not discard the whole run.
     max_retries: int = 5
 
     def __post_init__(self) -> None:
@@ -618,9 +612,6 @@ def model_output_check_result(
     )
 
 
-NANOSECONDS_PER_SECOND = 1_000_000_000
-
-
 def _absence_interval_kind(task: EvaluationTask) -> str:
     """The interval kind a run of negative answers to ``task`` records."""
     match task:
@@ -839,8 +830,10 @@ async def _read_bounded_hosted_response(response: httpx2.Response, *, deadline: 
     response_body = bytearray()
     async for response_chunk in response.aiter_raw():
         _remaining_hosted_seconds(deadline)
-        if len(response_body) + len(response_chunk) > _MAX_HFLOW_HOSTED_RESPONSE_BYTES:
-            raise RuntimeError("HFlow hosted check response exceeds the 64 KiB limit")
+        if len(response_body) + len(response_chunk) > MAX_RESPONSE_BYTES:
+            raise RuntimeError(
+                f"HFlow hosted check response exceeds the {MAX_RESPONSE_BYTES // 1024} KiB limit"
+            )
         response_body.extend(response_chunk)
     _remaining_hosted_seconds(deadline)
     return bytes(response_body)
@@ -880,7 +873,7 @@ async def _evaluate_image_with_hflow_hosted_service(
     execution: HFlowHostedExecution,
     task: EvaluationTask,
     image_bytes: bytes,
-    client: httpx2.AsyncClient | None = None,
+    client: httpx2.AsyncClient,
 ) -> VisionModelOutcome:
     if len(image_bytes) > _MAX_HFLOW_HOSTED_IMAGE_BYTES:
         raise ValueError("HFlow hosted check observation exceeds the 10 MiB image limit")
@@ -888,9 +881,7 @@ async def _evaluate_image_with_hflow_hosted_service(
     deadline = time.monotonic() + execution.total_timeout_seconds
     response_bytes: bytes | None = None
     try:
-        async with asyncio.timeout(execution.total_timeout_seconds), AsyncExitStack() as resources:
-            if client is None:
-                client = await resources.enter_async_context(httpx2.AsyncClient())
+        async with asyncio.timeout(execution.total_timeout_seconds):
             async for attempt in AsyncRetrying(
                 retry=retry_if_exception(_retryable_hosted_failure),
                 wait=_hosted_retry_wait,
@@ -960,15 +951,9 @@ def _check_version(configuration: _RegisteredBuildAICheckConfiguration) -> StepV
             "end_s": configuration.sampling.end_s,
             "skip_black_frames": configuration.sampling.skip_black_frames,
         }
+    # Retries and timeouts affect which frames yield answers and therefore version the check.
     match configuration.execution:
         case OpenAICompatibleExecution() as execution:
-            # The contract shape was kept stable during the migration to the
-            # explicit execution value so that migration alone did not
-            # invalidate otherwise identical results. That constraint applied
-            # to that migration only: the contract must include every knob
-            # that changes which items produce results, so max_retries is
-            # version-worthy even though it only affects request liveness
-            # (#404). Adding a field re-mints the version by design.
             version_contract.update(
                 {
                     "endpoint": execution.endpoint,
@@ -980,8 +965,6 @@ def _check_version(configuration: _RegisteredBuildAICheckConfiguration) -> StepV
                 }
             )
         case HFlowHostedExecution() as execution:
-            # Same rule, applied symmetrically: the timeout decides whether a
-            # slow-but-valid response is included in the corpus at all.
             version_contract.update(
                 {
                     "execution": "hflow-hosted",

@@ -1,27 +1,6 @@
-"""The visualization API: the ingest DAG's shape, and one run's live state.
+"""Render DAG dependencies and per-run task state.
 
-Two nested layers meet on these endpoints, and neither may be drawn as the
-other:
-
-- **Orchestration** -- a real DAG with real edges, served straight from
-  :func:`hflow.runtime.ingest_dag_topology` (the library's description of the
-  DAGs ``hflow up`` renders, pinned to the templates by the core suite). The
-  master resolves the run profile, then walks the stage chain gating and
-  triggering each sub-DAG; every sub-DAG plans batches, fans ``process_batch``
-  out over them, and closes on a budget gate.
-- **User steps** -- the registered checks and enrichments of a ``--pipeline``
-  App, which have NO dependency edges on each other. They all run INSIDE one
-  ``process_batch`` task of the stage that owns their kind, ordered only by
-  the engine's two-tier cheap-first policy (:meth:`hflow.App._ordered_checks`:
-  a step declaring ``requires`` runs in the second tier). Drawing
-  arrows between them would be a lie; the payload states the tiers instead.
-
-The one real cross-step edge is the quarantine gate, and it is served as its
-own object rather than as an edge in either graph.
-
-Both endpoints degrade instead of failing: the pipeline graph answers with
-``dag_ids_known``/``steps_known`` flags when no runtime or no pipeline is
-addressed, and the run graph refuses with the runs monitor's 409/502 idiom.
+User steps execute inside mapped batches. Their resource tiers are not DAG edges.
 """
 
 import re
@@ -62,7 +41,7 @@ from hflow_server._contract import (
     RuntimeSource,
     StageRunMatch,
 )
-from hflow_server._pipeline import PipelineLoaded, PipelineState, registered_steps_by_stage
+from hflow_server._pipeline import PipelineLoaded, PipelineState
 from hflow_server._runtime import (
     ResolvedRuntime,
     RuntimeResolver,
@@ -123,7 +102,7 @@ def _dag_topology_payload(topology: DagTopology) -> DagTopologyPayload:
     return DagTopologyPayload(
         dag_id=topology.dag_id,
         tasks=[_dag_task_node_payload(node) for node in topology.tasks],
-        edges=[(upstream, downstream) for upstream, downstream in topology.edges],
+        edges=list(topology.edges),
     )
 
 
@@ -141,19 +120,22 @@ def _display_master_dag_id(pipeline_name: str | None) -> str:
 
 
 def _user_steps(stage: Stage, manifest: PipelineManifest | None) -> list[PipelineUserStep]:
-    """The registered steps running inside this stage's ``process_batch``.
-
-    Which stage owns which steps, and the order they run in, both come from
-    :func:`hflow_server._pipeline.registered_steps_by_stage` -- the package's one
-    owner of that mapping -- so this lane and the pipeline page's lane are
-    the same steps in the same order, and only ``tier`` is served here.
-    """
     if manifest is None:
         return []
-    return [
-        PipelineUserStep.from_step_manifest_in_tier(step, tier)
-        for step, tier in registered_steps_by_stage(manifest)[stage]
-    ]
+    match stage:
+        case Stage.META:
+            steps = manifest.checks
+        case Stage.LABELS:
+            steps = manifest.enrichments
+        case Stage.SYNC | Stage.MEDIA:
+            return []
+    return sorted(
+        (
+            PipelineUserStep.from_step_manifest_in_tier(step, 2 if step.requires else 1)
+            for step in steps
+        ),
+        key=lambda step: step.tier,
+    )
 
 
 def _engine_steps(stage: Stage, manifest: PipelineManifest | None) -> list[PipelineEngineStep]:
@@ -197,9 +179,6 @@ def _engine_steps(stage: Stage, manifest: PipelineManifest | None) -> list[Pipel
     return []
 
 
-# What a failed critical check actually does in App.process: the episode is
-# tagged (never deleted), the meta stage skips its REMAINING checks, and every
-# enrichment in labels and media is recorded as skipped.
 _QUARANTINE_GATE_EXPLANATION = (
     "a False verdict from a critical check quarantines the episode: meta skips its "
     "remaining checks, and every enrichment in the labels and media stages is recorded "
@@ -310,14 +289,6 @@ def _sorted_task_instances(
 def _mapped_summary(
     tasks: list[RunTaskInstance], stage_topology: StageTopology
 ) -> MappedFanOutSummary | None:
-    """The fan-out's counts: how many mapped instances are in which state.
-
-    The mapped task id comes from the topology (the node flagged ``mapped``),
-    so this never restates a task name the library owns. Every instance of
-    that task lands in exactly one ``by_state`` bucket -- an unscheduled one
-    under ``no_status`` -- which is what makes the served summary complete
-    enough that a client never has to recount the raw instances.
-    """
     mapped_task_ids = [node.task_id for node in stage_topology.dag.tasks if node.mapped]
     if not mapped_task_ids:
         return None
@@ -377,31 +348,10 @@ def _master_run_window(master_run: AirflowDagRun) -> _MasterRunWindow | None:
 def _matched_stage_run(
     stage_runs: list[AirflowDagRun], window: _MasterRunWindow | None
 ) -> _MatchedStageRun | None:
-    """The EARLIEST run of one stage sub-DAG that started inside the master's window.
+    """Prefer the first candidate to avoid adopting a later ingest's stage.
 
-    The master triggers each stage with a deferring
-    ``TriggerDagRunOperator(wait_for_completion=True)`` and chains the stages
-    in order (``hflow.runtime`` renders them that way), so a stage run the
-    master caused always STARTS while the master run is still live. Bounding
-    the search by the master's own end is therefore not a guess, and it is
-    what stops an old master run from adopting an unrelated stage run that
-    happens to be newer -- the stage lanes only ever look back
-    ``_STAGE_RUN_SEARCH_LIMIT`` runs, so without the bound every candidate
-    qualified and the newest won.
-
-    Earliest-in-window, not newest: when two master runs overlap, this
-    master's own stage run is the first one after its start, while the newest
-    is biased toward the other master's. The cost is that a stage triggered
-    twice inside ONE master run (a retried trigger task) shows the first
-    attempt -- accepted, because preferring the newest is exactly what let an
-    unrelated run be adopted.
-
-    HONEST LIMITATION, restated in the payload as ``"match": "heuristic"``:
-    the master lets Airflow mint the sub-DAG's run id and forwards a conf that
-    carries no back-reference, so the API offers nothing that ties a stage run
-    to the master run that triggered it. Two master runs whose windows OVERLAP
-    can still be attributed the same stage run. A master run that has not
-    started yet (no ``start_date``) matches nothing rather than guessing.
+    Airflow provides no parent ID. Overlapping masters can still match the
+    same run, and a retried trigger shows the first attempt.
     """
     if window is None:
         return None

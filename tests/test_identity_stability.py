@@ -1,42 +1,32 @@
 """A release must not re-version a corpus that processed nothing differently."""
 
 from collections import Counter
-from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from episode_test_helpers import synthesize_canonical_episode
 from mcap.reader import make_reader
 
 import hflow
-from hflow.format import CANONICAL_LIBRARY_IDENTIFIER
+from hflow.format import GopPreset
 from hflow.testing import SyntheticEpisodeSpec
 from hflow.transform import (
     TransformConfig,
     compute_pipeline_version,
 )
 
-FAKE_RELEASE = "9.9.9"
 
-
-def _with_faked_release(compute: Callable[[], str]) -> tuple[str, str]:
-    """Return (value now, value under a faked hflow release)."""
-    before = compute()
-    original = hflow.__version__
-    hflow.__version__ = FAKE_RELEASE
-    try:
-        after = compute()
-    finally:
-        hflow.__version__ = original
-    return before, after
-
-
-def test_pipeline_version_survives_a_release() -> None:
-    before, after = _with_faked_release(lambda: compute_pipeline_version(TransformConfig()))
-    assert before == after, "a release must not mark every episode stale"
+def test_pipeline_version_survives_a_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = compute_pipeline_version(TransformConfig())
+    monkeypatch.setattr(hflow, "__version__", f"{hflow.__version__}-probe")
+    assert compute_pipeline_version(TransformConfig()) == baseline
 
 
 def test_pipeline_version_still_tracks_transform_configuration() -> None:
     baseline = compute_pipeline_version(TransformConfig())
+    assert len(baseline) == 12
+    assert compute_pipeline_version(TransformConfig()) == baseline
+    assert compute_pipeline_version(TransformConfig(gop_preset=GopPreset.WORLD_MODEL)) != baseline
     assert compute_pipeline_version(TransformConfig(crf=30)) != baseline
     assert compute_pipeline_version(TransformConfig(), {"/derived/speed": "abc"}) != baseline
 
@@ -87,20 +77,7 @@ def test_pipeline_version_tracks_the_resample_policy_only_when_derived_channels_
 def test_canonical_write_order_is_total_so_identity_cannot_ride_on_append_order(
     tmp_path: Path,
 ) -> None:
-    """Messages sharing a timestamp must be ordered by something in the DATA.
-
-    ``episode_id`` is a hash of the canonical bytes, and those bytes are
-    written in the order the transform sorted its messages into. Sorting on
-    ``log_time`` alone leaves ties -- the fixture below has hundreds -- which
-    a stable sort then settles by the order the transform happened to append
-    them: passthrough during the read, then transcoded video, then derived
-    channels. That is a property of the code, so any reordering of those
-    appends would silently mint new identities for an unchanged corpus.
-
-    Asserting the ORDER rather than a golden digest is deliberate: the
-    canonical embeds transcoded video, so a pinned hash would fail on a
-    different ffmpeg build for reasons that have nothing to do with ordering.
-    """
+    # A golden digest would also pin the local FFmpeg build.
     canonical = synthesize_canonical_episode(
         tmp_path,
         SyntheticEpisodeSpec(
@@ -134,5 +111,4 @@ def test_canonical_header_does_not_name_a_library_release(tmp_path: Path) -> Non
     )
     with canonical.open("rb") as stream:
         header = make_reader(stream).get_header()
-    assert header.library == CANONICAL_LIBRARY_IDENTIFIER
-    assert not any(character.isdigit() for character in header.library)
+    assert header.library == "hflow"

@@ -34,8 +34,11 @@ uv run hflow export snapshot \
   --media copy
 ```
 
-Omit `--manifest` to export every latest episode in the catalog. An existing
-output directory is refused by default. `--overwrite` replaces it only when
+Omit `--manifest` to export the latest episode for each source. If two sources
+share an `episode_id`, each has its own sample row and both share one set of
+measurements, observations, media and check results.
+
+An existing output directory is refused by default. `--overwrite` replaces it only when
 its `format.json` identifies a supported HFlow dataset snapshot, and only
 after the new export has been staged completely. Unmarked directories and
 snapshots with unknown format versions are never removed.

@@ -1,26 +1,4 @@
-"""Command-line entry point.
-
-Subcommands: ``curate``, ``catalog ui``, ``dataset create``, ``import lerobot``,
-``export snapshot``, ``verify snapshot``, ``verify lerobot-import``,
-``verify manifest-split``, ``stale``,
-``doctor``, ``manifest``, ``package``, the Compose runtime family
-``up``/``down``/``ingest``/``status``, ``deploy`` for bring-your-own Airflow,
-and ``serve`` for the workspace HTTP server (a separate ``hflow-server``
-package, imported only when invoked).
-Everything the CLI does is a thin call into the library: no behavior lives
-only here.
-
-Two of these start long-running processes and they are not the same thing:
-``up`` brings up the RUNTIME that processes episodes (an Airflow stack in
-Docker), while ``serve`` serves the WORKSPACE over HTTP -- one process that
-reads the data root and can trigger a run on a runtime, but executes nothing
-itself. Either is useful without the other.
-
-``ingest`` and ``status`` address either a LOCAL rendered bundle (the
-default: ``--bundle-dir`` or its auto-discovery) or a REMOTE runtime by URL
-(``--airflow-url`` / ``HFLOW_AIRFLOW_URL`` plus ``HFLOW_AIRFLOW_DAG_ID`` and
-environment credentials) -- the same commands drive a hosted workspace.
-"""
+"""Command-line entry point for HFlow."""
 
 import asyncio
 import enum
@@ -115,13 +93,6 @@ def _bucket_errors(location: str) -> tuple[type[Exception], ...]:
 
 
 def _environment_data_root() -> str:
-    """The data root these commands default to when no flag names one.
-
-    Literally :func:`hflow.app.default_data_root`, as a string for the URL and
-    path joins below. Shared rather than reimplemented: an App written as
-    ``hflow.App("name")`` resolves its root through the same function, so
-    ``hflow ingest`` writes the workspace ``hflow curate`` reads.
-    """
     return str(default_data_root())
 
 
@@ -131,18 +102,7 @@ def _default_catalog_location() -> str:
 
 
 def _configured_pipeline_spec() -> str | None:
-    """The pipeline this project points at, if it points at one.
-
-    ``hflow.toml``'s ``pipeline``, else ``pipeline.py`` beside it. ``None`` is
-    an ordinary answer, not a failure: ``hflow serve`` runs fine without a
-    pipeline and simply turns its pipeline page off.
-
-    The conventional fallback looks in the PROJECT's directory, not the
-    working one, whenever an ``hflow.toml`` located the project. Otherwise
-    running a command from ``notebooks/`` would resolve the data root from the
-    project and the pipeline from wherever the shell happened to be, which is
-    the one combination guaranteed to address two different things.
-    """
+    """Resolve the conventional pipeline beside the project file, even from a subdirectory."""
     project_config = find_project_config()
     if isinstance(project_config, ProjectConfig):
         if project_config.pipeline_file is not None:
@@ -347,9 +307,6 @@ def _command_up(
         )
         _check_workspace_directory(data_root)
     except ValueError as error:
-        # Its own block, not the start_runtime handler below: nothing has been
-        # rendered or started yet, so that handler's teardown advice would all
-        # be false.
         print(f"up: {error}", file=sys.stderr)
         return 2
     resolved_bundle_dir = (
@@ -357,24 +314,16 @@ def _command_up(
     )
     from hflow.runtime import ComposeError
 
-    # Narration goes to stderr so stdout stays exactly the final summary
-    # (scripts can capture it; humans see progress on a slow first start).
     def print_progress_to_stderr(message: str) -> None:
         print(f"up: {message}", file=sys.stderr)
 
     try:
         paths, _ = start_runtime(config, resolved_bundle_dir, on_progress=print_progress_to_stderr)
     except FileNotFoundError as error:
-        # Its own block, not the tuple below. This is raised while rendering the
-        # bundle, before any container exists, so the teardown advice attached to
-        # that handler would send the caller after containers that were never
-        # created. Same reason it exits 2 (bad input, nothing started) and not 1
-        # (started, then failed).
+        # Rendering failed before Compose started, so teardown advice would be misleading.
         print(f"up: {error}", file=sys.stderr)
         return 2
     except (ComposeError, TimeoutError) as error:
-        # Deliberately leave whatever started running: the state is the
-        # diagnosis. Tell the user how to look at it and how to tear it down.
         print(f"up: {error}", file=sys.stderr)
         print(
             "\n".join(
@@ -456,19 +405,7 @@ def _ingest_in_process(
     all_stages: bool,
     step_names: list[str] | None,
 ) -> int:
-    """Ingest with no runtime at all: import the pipeline and run the stages.
-
-    The third executor. A workspace with no rendered bundle and no
-    ``HFLOW_AIRFLOW_URL`` used to be a failure (``run `hflow up` first``);
-    it is now an ordinary case, because the scale that needs a scheduler and
-    the scale that needs one command are different scales.
-
-    ``--online`` and ``--bundle-dir`` have nothing to answer here: there is
-    one process, so there are no lanes to pick between and no bundle to
-    address. ``--profile`` still selects which stages run, and ``--all-stages``
-    turns off the per-episode planning that would otherwise skip the ones the
-    catalog already records as current.
-    """
+    """Run local stages when no runtime is configured."""
     from hflow.stage_execution import resolve_step_selection, run_stages_directly
     from hflow.stage_planning import StageSelection
     from hflow.steps import stages_for_profile
@@ -508,9 +445,6 @@ def _ingest_in_process(
         return 1
     for outcome in outcomes:
         counts = outcome.counts
-        # The skipped count is printed beside the processed one, never folded
-        # into it: "0 processed" on a corpus that is entirely up to date should
-        # read as nothing left to do, not as nothing having happened.
         already_current = (
             f", {outcome.skipped_as_current} already current" if outcome.skipped_as_current else ""
         )
@@ -521,24 +455,11 @@ def _ingest_in_process(
     if not any(outcome.counts["errors"] for outcome in outcomes):
         return 0
     _print_ingest_failure_hint()
-    # Exit 1, per the convention in docs/FORMAT.md: the command ran and found
-    # something to report. Under the mass-failure budget an episode that failed
-    # is not fatal to the RUN, but it is still a failure, and a `hflow ingest
-    # ... && next-step` script has to be able to see it. The budget decides
-    # whether to keep going, never whether to report.
+    # The failure budget decides whether processing can continue. Any failure sets exit 1.
     return 1
 
 
 def _print_ingest_failure_hint() -> None:
-    """Where the record of a failed episode lives -- both places it can be.
-
-    Worth spelling out on this path: unlike a scheduled run there is no task
-    log behind this executor to go and read, and the two kinds of failure are
-    recorded in two different tables. A recording that never canonicalized has
-    no catalog row to be, so it lands in the failure ledger; a CHECK that
-    crashed leaves an ordinary episode whose step recorded `error`, and
-    pointing only at the ledger would send that user looking in an empty table.
-    """
     print(
         "ingest: a recording that produced no episode is recorded in "
         "ingest_failures, and a step that crashed on one that did is recorded "
@@ -569,8 +490,6 @@ def _command_ingest(
         parse_data_root_relative_uri,
     )
 
-    # URIs resolve against the runtime's data root; absolute host paths and
-    # ../ escapes cannot work there, so fail before triggering.
     try:
         parsed_uris = [parse_data_root_relative_uri(uri) for uri in uris]
     except ValueError as error:
@@ -595,10 +514,6 @@ def _command_ingest(
     else:
         found_bundle_dir = _found_bundle_dir(bundle_dir)
         if found_bundle_dir is None:
-            # Nothing addressed: run it here rather than refusing. Starting
-            # Airflow is several GB of images and services, far too much to
-            # do on someone's behalf inside an ordinary ingest, and far more
-            # than a handful of episodes needs.
             return _ingest_in_process(
                 pipeline, [str(uri) for uri in parsed_uris], profile, all_stages, step_names
             )
@@ -612,21 +527,13 @@ def _command_ingest(
         watch_location = paths.api_base_url
     with client:
         try:
-            if step_names is None:
-                dag_run = client.ingest(
-                    resolved_dag_id,
-                    [str(uri) for uri in parsed_uris],
-                    profile=profile,
-                    online=online,
-                )
-            else:
-                dag_run = client.ingest(
-                    resolved_dag_id,
-                    [str(uri) for uri in parsed_uris],
-                    profile=profile,
-                    online=online,
-                    step_names=step_names,
-                )
+            dag_run = client.ingest(
+                resolved_dag_id,
+                [str(uri) for uri in parsed_uris],
+                profile=profile,
+                online=online,
+                step_names=step_names,
+            )
         except AirflowClientError as error:
             print(f"ingest: {error}", file=sys.stderr)
             if error.status == 404:
@@ -784,18 +691,11 @@ def _command_verify_lerobot_import(data_root: str) -> int:
 
 
 def _command_doctor(files: list[str]) -> int:
-    # Findings, not exceptions, across files as well: an unreadable path is a
-    # finding about the corpus, reported in place, so a batch run never loses
-    # the reports for the files it could read. Exit precedence (docs/FORMAT.md):
-    # 2 only when nothing could be diagnosed; otherwise 1 when any file was
-    # non-conforming or unreadable; 0 when everything conformed.
     diagnosed_any = False
     exit_code = 0
     for file in files:
         try:
             doctor_report = diagnose(file)
-        # OSError, not only FileNotFoundError: a file the user cannot open
-        # (PermissionError) is just as unreadable and must not end the batch.
         except (ValueError, OSError) as error:
             print(f"doctor: {file}\n  [error] unreadable: {error}\n  verdict: NOT CONFORMING")
             exit_code = 1
@@ -855,23 +755,15 @@ def _command_serve(
             port=port,
             open_browser=not no_browser,
             read_only=read_only,
-            # A project that names its pipeline gets the pipeline page without
-            # asking; a directory that holds none still serves the catalog,
-            # so this stays the one place a missing pipeline is not an error.
             pipeline=pipeline or _configured_pipeline_spec(),
         )
         _check_workspace_directory(settings.data_root)
     except ValueError as error:
-        # Its own block, before anything is built: nothing is serving, so this
-        # is bad input (2) and not a launch that started and then died (1).
         print(f"serve: {error}", file=sys.stderr)
         return 2
     try:
         serve(settings)
     except ServerStartupError as error:
-        # Only the startup failure, not RuntimeError at large: the free-port
-        # probe runs before uvicorn binds, so this is still "nothing started".
-        # A RuntimeError out of a running server stays an unhandled crash.
         print(f"serve: {error}", file=sys.stderr)
         return 2
     return 0
@@ -1419,8 +1311,8 @@ def _register_ingest_command(app: CliApp) -> None:
         online: Annotated[
             bool,
             Parameter(
-                help="latency-first online lane: process the URIs as one immediate batch "
-                "(no bin-packing, no stagger) -- for per-episode runs as data lands"
+                help="start one batch immediately per group of episodes with the same pending "
+                "steps, without bin-packing or staggering. Applies only to runtime ingestion"
             ),
         ] = False,
         pipeline: Annotated[

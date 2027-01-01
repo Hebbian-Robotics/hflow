@@ -485,6 +485,12 @@ class BuildAIRunMetadata:
             raise ValueError(f"could not read run metadata {metadata_path}: {error}") from error
         if not isinstance(document, dict):
             raise ValueError(f"{metadata_path} must contain a JSON object")
+        return cls.from_document(document, metadata_path)
+
+    @classmethod
+    def from_document(
+        cls, document: Mapping[str, object], metadata_path: Path
+    ) -> BuildAIRunMetadata:
         context = str(metadata_path)
         return cls(
             label=_required_run_metadata_string(document, "label", context),
@@ -537,22 +543,6 @@ def _run_metadata_document(configuration: EvaluationConfiguration) -> dict[str, 
     }
 
 
-def _run_metadata(configuration: EvaluationConfiguration) -> BuildAIRunMetadata:
-    document = _run_metadata_document(configuration)
-    return BuildAIRunMetadata(
-        label=configuration.label,
-        fingerprint=str(document["fingerprint"]),
-        dataset_variant=configuration.dataset_variant.value,
-        model=configuration.model,
-        prompt_sha256s={
-            task.value: _sha256_text(definition.prompt)
-            for task, definition in configuration.task_definitions.items()
-            if task in configuration.selected_tasks
-        },
-        document=document,
-    )
-
-
 def _write_json_atomically(path: Path, value: object) -> None:
     temporary_path = path.with_suffix(f"{path.suffix}.tmp")
     temporary_path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
@@ -562,7 +552,9 @@ def _write_json_atomically(path: Path, value: object) -> None:
 def _prepare_output_directory(configuration: EvaluationConfiguration) -> BuildAIRunMetadata:
     configuration.output_directory.mkdir(parents=True, exist_ok=True)
     metadata_path = configuration.output_directory / RUN_METADATA_FILE_NAME
-    current_metadata = _run_metadata(configuration)
+    current_metadata = BuildAIRunMetadata.from_document(
+        _run_metadata_document(configuration), metadata_path
+    )
     if metadata_path.is_file():
         existing_metadata = BuildAIRunMetadata.from_json_file(metadata_path)
         if existing_metadata.fingerprint != current_metadata.fingerprint:

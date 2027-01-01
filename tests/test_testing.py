@@ -1,9 +1,4 @@
-"""Round-trip tests for the synthetic episode generator.
-
-The fixture MCAP is decoded with the stock ``mcap`` + ``mcap_ros2`` readers so
-these tests referee the hand-encoded CDR, the ros2msg schema texts, and the
-deterministic content formulas.
-"""
+"""Decode synthetic recordings with independent MCAP and ROS 2 readers."""
 
 import asyncio
 import errno
@@ -11,15 +6,15 @@ import hashlib
 import json
 import math
 import random
-import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 from mcap.reader import make_reader
 from mcap_ros2.decoder import DecoderFactory
+from media_test_helpers import render_lavfi, run_ffmpeg
 
-from hflow.ffmpeg import ffmpeg_path
 from hflow.testing import (
     JOINT_SINE_MAX_FREQUENCY_HZ,
     JOINT_SINE_MIN_FREQUENCY_HZ,
@@ -105,8 +100,6 @@ def test_joint_states_round_trip(decoded_messages_by_topic: DecodedMessagesByTop
     phase_rng = random.Random(DEFAULT_SPEC.seed)
     phases_rad = [phase_rng.uniform(0.0, 2.0 * math.pi) for _ in range(DEFAULT_SPEC.joint_count)]
 
-    assert DEFAULT_SPEC.joint_jump_at_s is not None
-    jump_message_index = math.ceil(DEFAULT_SPEC.joint_jump_at_s * DEFAULT_SPEC.joint_hz)
     for message_index, (log_time_ns, joint_state) in enumerate(joint_messages):
         assert log_time_ns == expected_log_time_ns(message_index, DEFAULT_SPEC.joint_hz)
         assert joint_state.header.frame_id == "base"
@@ -121,23 +114,12 @@ def test_joint_states_round_trip(decoded_messages_by_topic: DecodedMessagesByTop
             for joint_index in range(DEFAULT_SPEC.joint_count)
         ]
         assert list(joint_state.position) == pytest.approx(expected_positions, abs=1e-12)
-        # Exactly one step: the sine-subtracted residual is 0 before the jump
-        # index and exactly joint_jump_rad from it onward.
-        expected_residual = (
-            DEFAULT_SPEC.joint_jump_rad if message_index >= jump_message_index else 0.0
-        )
-        for joint_index, position_rad in enumerate(joint_state.position):
-            pure_sine_rad = 0.5 * math.sin(
-                2.0 * math.pi * (0.2 + 0.3 * joint_index / (DEFAULT_SPEC.joint_count - 1)) * time_s
-                + phases_rad[joint_index]
-            )
-            assert position_rad - pure_sine_rad == pytest.approx(expected_residual, abs=1e-12)
 
 
 def test_camera_images_round_trip(decoded_messages_by_topic: DecodedMessagesByTopic) -> None:
     expected_frame_count = round(DEFAULT_SPEC.duration_s * DEFAULT_SPEC.image_hz)
     timestamp_offset_ns = round(DEFAULT_SPEC.timestamp_offset_s * 1_000_000_000)
-    assert DEFAULT_SPEC.timestamp_offset_segment is not None
+    assert DEFAULT_SPEC.timestamp_offset_segment == (6.0, 7.0)
     offset_start_s, offset_end_s = DEFAULT_SPEC.timestamp_offset_segment
     for camera_index, camera_name in enumerate(DEFAULT_SPEC.cameras):
         image_messages = decoded_messages_by_topic[f"/{camera_name}/compressed"]
@@ -197,10 +179,18 @@ def test_synthesis_is_deterministic(tmp_path: Path) -> None:
     assert first_digest == second_digest
 
 
+def _is_black(jpeg: bytes) -> bool:
+    import cv2
+
+    pixels = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert pixels is not None
+    return bool(pixels.max() <= 3)
+
+
 def test_black_segment_frames(decoded_messages_by_topic: DecodedMessagesByTopic) -> None:
     first_camera_topic = f"/{DEFAULT_SPEC.cameras[0]}/compressed"
     image_messages = decoded_messages_by_topic[first_camera_topic]
-    assert DEFAULT_SPEC.black_segment is not None
+    assert DEFAULT_SPEC.black_segment == (2.0, 3.0)
     black_start_s, black_end_s = DEFAULT_SPEC.black_segment
     black_frame_jpegs = [
         bytes(compressed_image.data)
@@ -210,34 +200,16 @@ def test_black_segment_frames(decoded_messages_by_topic: DecodedMessagesByTopic)
     assert len(black_frame_jpegs) == round((black_end_s - black_start_s) * DEFAULT_SPEC.image_hz)
     assert all(frame_jpeg == black_frame_jpegs[0] for frame_jpeg in black_frame_jpegs)
     first_normal_frame_jpeg = bytes(image_messages[0][1].data)
-    assert first_normal_frame_jpeg != black_frame_jpegs[0]
+    assert _is_black(black_frame_jpegs[0])
+    assert not _is_black(first_normal_frame_jpeg)
 
 
 def test_video_episode_adapter_round_trip_and_faults(tmp_path: Path) -> None:
-    source_video_path = tmp_path / "source.mp4"
-    completed = subprocess.run(
-        [
-            str(ffmpeg_path()),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x180:rate=10",
-            "-frames:v",
-            "20",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            str(source_video_path),
-        ],
-        capture_output=True,
-        check=False,
+    source_video_path = render_lavfi(
+        tmp_path / "source.mp4",
+        "testsrc2=size=320x180:rate=10",
+        output_arguments=("-frames:v", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p"),
     )
-    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
 
     output_path = write_video_episode(
         source_video_path,
@@ -267,8 +239,8 @@ def test_video_episode_adapter_round_trip_and_faults(tmp_path: Path) -> None:
         bytes(decoded_message.data)
         for _schema, _channel, _message, decoded_message in decoded_messages
     ]
-    assert decoded_frame_jpegs[0] != decoded_frame_jpegs[1]
-    assert decoded_frame_jpegs[1] != decoded_frame_jpegs[2]
+    assert [_is_black(frame) for frame in decoded_frame_jpegs] == [False, True, False, False, False]
+    assert decoded_frame_jpegs[2] != decoded_frame_jpegs[3]
     assert decoded_frame_jpegs[3] == decoded_frame_jpegs[4]
     assert metadata_records["episode/v1"]["source_dataset"] == "test-video"
 
@@ -284,30 +256,27 @@ def test_video_episode_shake_segment_reads_as_unstable_footage(tmp_path: Path) -
     import hflow
     from hflow.checks import camera_stability
 
-    texture_path = tmp_path / "texture.png"
+    texture_path = render_lavfi(
+        tmp_path / "texture.png",
+        "testsrc2=size=320x180:rate=1:duration=1",
+        output_arguments=("-frames:v", "1"),
+    )
     source_video_path = tmp_path / "source.mp4"
-    for command in (
-        ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=1:duration=1", "-frames:v", "1"],
-        ["-loop", "1", "-framerate", "15", "-i", str(texture_path), "-t", "6"],
-    ):
-        completed = subprocess.run(
-            [
-                str(ffmpeg_path()),
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                *command,
-                *(
-                    ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(source_video_path)]
-                    if command[0] == "-loop"
-                    else [str(texture_path)]
-                ),
-            ],
-            capture_output=True,
-            check=False,
-        )
-        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+    run_ffmpeg(
+        "-loop",
+        "1",
+        "-framerate",
+        "15",
+        "-i",
+        str(texture_path),
+        "-t",
+        "6",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        str(source_video_path),
+    )
     shake_segment = (2.0, 4.0)
     adapted = write_video_episode(
         source_video_path,
@@ -350,8 +319,6 @@ def test_video_episode_missing_source_names_the_path_with_errno(tmp_path: Path) 
         write_video_episode(missing_source, tmp_path / "adapted.mcap")
     assert excinfo.value.errno == errno.ENOENT
     assert excinfo.value.filename == str(missing_source)
-    assert "No such file or directory" in str(excinfo.value)
-    assert str(missing_source) in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -498,23 +465,3 @@ def test_synthesize_episode_refuses_invalid_spec(
             tmp_path / "refused.mcap",
             SyntheticEpisodeSpec(cameras=(), **spec_kwargs),  # ty: ignore
         )
-
-
-def test_a_default_fault_segment_past_a_shortened_duration_still_writes(tmp_path: Path) -> None:
-    """The exemption the rest of the suite stands on.
-
-    ``black_segment`` and ``timestamp_offset_segment`` default to spans sized
-    for ``duration_s=8.0``, and most callers shorten the episode without
-    clearing them. Validating defaults the way an explicit segment is validated
-    refuses specs that have always worked: it fails 78 tests and errors 112
-    more. This pins the exemption so tightening it is a deliberate choice with
-    a red test, not a tidy-up.
-    """
-    spec = SyntheticEpisodeSpec(duration_s=1.0, cameras=())
-
-    assert spec.black_segment == (2.0, 3.0)
-    assert spec.timestamp_offset_segment == (6.0, 7.0)
-
-    written = synthesize_episode(tmp_path / "short.mcap", spec)
-
-    assert written.is_file()

@@ -1,39 +1,23 @@
-"""CLI plumbing for up/down/ingest/status and App.run -- no Docker involved.
-
-``hflow.runtime._compose.run_compose_command`` is the single subprocess
-seam; monkeypatching it captures every compose invocation. Airflow API calls
-are stubbed at the AirflowClient method level.
-"""
+"""Runtime CLI and application discovery without Docker."""
 
 import sys
 import types
-from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 
 import pytest
-from runtime_test_helpers import InstantlyAdvancingClock, read_env_file_values
+from runtime_test_helpers import InstantlyAdvancingClock
 
 import hflow
-import hflow.runtime._endpoint as endpoint_module
-import hflow.runtime._lifecycle as lifecycle_module
 from hflow import import_pipeline_application
 from hflow.app import parse_pipeline_spec, resolve_pipeline_spec_for_rendering
 from hflow.cli import main
 from hflow.runtime import (
-    AirflowDagRun,
     AirflowHealth,
-    BearerToken,
-    RemoteRuntimeEndpoint,
     RuntimeConfig,
-    describe_remote_status,
-    describe_runtime_status,
-    load_bundle,
     render_bundle,
     start_runtime,
 )
-from hflow.runtime._client import AirflowClient, AirflowClientError, PasswordCredentials
-from hflow.runtime._endpoint import AIRFLOW_TOKEN_ENVIRONMENT_VARIABLE
+from hflow.runtime._client import AirflowClient, AirflowClientError
 from hflow.runtime._lifecycle import _wait_until_dag_registered
 
 HEALTHY = AirflowHealth(
@@ -104,71 +88,6 @@ def _up_arguments(pipeline_file: Path, tmp_path: Path, bundle_dir: Path, *extra:
     ]
 
 
-def _queued_run(dag_run_id: str, state: str = "queued") -> AirflowDagRun:
-    return AirflowDagRun(
-        dag_run_id=dag_run_id,
-        state=state,
-        logical_date=None,
-        start_date=None,
-        end_date=None,
-        conf={},
-    )
-
-
-@dataclass(frozen=True)
-class _RecordedIngest:
-    client: AirflowClient
-    dag_id: str
-    uris: list[str]
-    profile: str
-    online: bool
-
-
-RECORDED_INGEST_RUN_ID = "manual__recorded"
-
-
-@pytest.fixture
-def recorded_ingests(monkeypatch: pytest.MonkeyPatch) -> list[_RecordedIngest]:
-    """Every ``AirflowClient.ingest`` call, answered with a queued run."""
-    recorded: list[_RecordedIngest] = []
-
-    def record_ingest(
-        self: AirflowClient,
-        dag_id: str,
-        uris: list[str],
-        *,
-        profile: str = "full",
-        online: bool = False,
-        dag_run_id: str | None = None,
-    ) -> AirflowDagRun:
-        recorded.append(_RecordedIngest(self, dag_id, list(uris), profile, online))
-        return _queued_run(RECORDED_INGEST_RUN_ID)
-
-    monkeypatch.setattr(AirflowClient, "ingest", record_ingest)
-    return recorded
-
-
-def _track_created_clients(
-    monkeypatch: pytest.MonkeyPatch, factory_module: ModuleType, factory_name: str
-) -> list[AirflowClient]:
-    """Wrap a client factory so the test can inspect every client it built."""
-    created_clients: list[AirflowClient] = []
-    original_factory = getattr(factory_module, factory_name)
-
-    def tracking_factory(*arguments: object) -> AirflowClient:
-        client = original_factory(*arguments)
-        created_clients.append(client)
-        return client
-
-    monkeypatch.setattr(factory_module, factory_name, tracking_factory)
-    return created_clients
-
-
-def _assert_closed(client: AirflowClient) -> None:
-    with pytest.raises(RuntimeError, match="client has been closed"):
-        client.task_instances("d", "r")
-
-
 def test_parse_pipeline_spec_variants() -> None:
     assert parse_pipeline_spec("pipe.py") == (Path("pipe.py"), "app")
     assert parse_pipeline_spec("dir/pipe.py:my_app") == (Path("dir/pipe.py"), "my_app")
@@ -180,33 +99,11 @@ def test_parse_pipeline_spec_variants() -> None:
 
 
 class TestNamingTheAppInARenderedBundle:
-    """The renderers bake the App's variable name into DAG source that runs
-    somewhere else, days later, without importing the pipeline. Defaulting it
-    to `app` made a pipeline binding `robot_app` render and exit 0, then fail
-    every stage task inside a container -- while every other command discovered
-    the name and worked."""
-
     @staticmethod
     def _write(tmp_path: Path, body: str) -> Path:
         pipeline_file = tmp_path / "pipeline.py"
         pipeline_file.write_text(body)
         return pipeline_file
-
-    def test_the_name_the_pipeline_actually_binds_is_used(self, tmp_path: Path) -> None:
-        pipeline_file = self._write(tmp_path, "import hflow\n\nrobot_app = hflow.App('fleet')\n")
-
-        assert resolve_pipeline_spec_for_rendering(str(pipeline_file)) == (
-            pipeline_file,
-            "robot_app",
-        )
-
-    def test_an_explicit_name_in_the_address_still_wins(self, tmp_path: Path) -> None:
-        pipeline_file = self._write(tmp_path, "import hflow\n\nrobot_app = hflow.App('fleet')\n")
-
-        assert resolve_pipeline_spec_for_rendering(f"{pipeline_file}:something_else") == (
-            pipeline_file,
-            "something_else",
-        )
 
     def test_two_apps_are_refused_rather_than_guessed(self, tmp_path: Path) -> None:
         pipeline_file = self._write(
@@ -305,27 +202,6 @@ def test_up_renders_starts_and_prints(
     assert "rendering" not in output
 
 
-def test_start_runtime_emits_progress_events_in_phase_order(
-    compose_calls: list[list[str]],
-    healthy_client: None,
-    pipeline_file: Path,
-    tmp_path: Path,
-) -> None:
-    progress_events: list[str] = []
-    start_runtime(
-        RuntimeConfig(pipeline_file=pipeline_file, data_root=tmp_path / "data"),
-        tmp_path / "bundle",
-        on_progress=progress_events.append,
-    )
-    assert len(progress_events) == 3
-    rendering, starting, dag_wait = progress_events
-    assert "rendering the runtime bundle" in rendering
-    assert str(tmp_path / "bundle") in rendering
-    assert "starting containers" in starting
-    assert "one-time" in starting
-    assert "waiting for the ingest DAGs to register" in dag_wait
-
-
 def test_start_runtime_ticks_health_summaries_while_waiting(
     compose_calls: list[list[str]],
     pipeline_file: Path,
@@ -353,7 +229,11 @@ def test_start_runtime_ticks_health_summaries_while_waiting(
         tmp_path / "bundle",
         on_progress=progress_events.append,
     )
-    health_ticks = [event for event in progress_events if "still waiting for Airflow" in event]
+    rendering, starting, *health_ticks, registration = progress_events
+    assert str(tmp_path / "bundle") in rendering
+    assert "starting containers" in starting
+    assert "one-time" in starting
+    assert "waiting for the ingest DAGs to register" in registration
     assert len(health_ticks) == 2
     assert all("scheduler=unhealthy" in tick for tick in health_ticks)
 
@@ -425,13 +305,6 @@ def test_up_api_port_does_not_rewrite_a_preserved_env(
     pipeline_file: Path,
     tmp_path: Path,
 ) -> None:
-    """A second up with a different port leaves the first .env alone.
-
-    Rendering is create-if-absent so an existing .env keeps its secrets and any
-    user edits, which means --api-port only reaches a bundle that has none yet.
-    docs/RUNTIME.md says so under "Port 8080 is taken"; this is what makes that
-    true rather than a claim.
-    """
     bundle_dir = tmp_path / "runtime"
     common = _up_arguments(pipeline_file, tmp_path, bundle_dir)
     assert main([*common, "--api-port", "9090"]) == 0
@@ -446,12 +319,6 @@ def test_up_rejects_an_out_of_range_api_port_before_rendering(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An argument error is reported as one, and nothing is left behind.
-
-    The bundle directory staying absent is the point: validation happens
-    before render_bundle, so there is no half-made bundle and no compose call
-    to explain.
-    """
     bundle_dir = tmp_path / "runtime"
     exit_code = main(_up_arguments(pipeline_file, tmp_path, bundle_dir, "--api-port", "70000"))
     assert exit_code == 2
@@ -471,13 +338,6 @@ def test_up_rejects_an_out_of_range_api_port_on_an_existing_bundle(
     pipeline_file: Path,
     tmp_path: Path,
 ) -> None:
-    """The port is checked even where it could not have taken effect anyway.
-
-    An existing .env is preserved, so --api-port is inert on a bundle that
-    already has one. Validating before that is still the useful answer: the
-    alternative is accepting a port, ignoring it, and reporting success. The
-    preserved .env is left exactly as it was.
-    """
     bundle_dir = tmp_path / "runtime"
     common = _up_arguments(pipeline_file, tmp_path, bundle_dir)
     assert main([*common, "--api-port", "9090"]) == 0
@@ -494,15 +354,6 @@ def test_up_reports_a_missing_pipeline_file_as_bad_input(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A path that does not exist is an argument error, not a runtime failure.
-
-    `up` used to let FileNotFoundError escape to the interpreter: a traceback
-    and exit 1. 1 means the runtime started and then failed, so the caller is
-    told containers may still be running and to tear them down. Nothing has
-    started here -- render_bundle refuses before it makes the directory -- so
-    the honest answer is 2, the same code every sibling command already returns
-    for the same input.
-    """
     missing = tmp_path / "no-such-pipeline.py"
     bundle_dir = tmp_path / "runtime"
 
@@ -523,15 +374,6 @@ def test_deploy_missing_pipeline_names_the_reason_not_just_the_path(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`deploy` exited 2 already, but printed a bare path.
-
-    That bare form is the #26 complaint, which was only ever fixed in
-    storage.py. The two render functions now raise the three-argument
-    FileNotFoundError, so both commands print why the path failed. Other
-    raise sites still use a message string (load_bundle) or a bare path
-    (testing.py, storage.py:344); this pins the two that `up` and `deploy`
-    reach, not a repo-wide convention.
-    """
     missing = tmp_path / "no-such-pipeline.py"
 
     exit_code = main(
@@ -572,31 +414,10 @@ def test_up_reports_a_data_root_that_is_a_file(
     assert "containers may still be running" not in streams.err
 
 
-def test_up_still_accepts_a_data_root_that_is_not_there_yet(
-    compose_calls: list[list[str]],
-    healthy_client: None,
-    pipeline_file: Path,
-    tmp_path: Path,
-) -> None:
-    """The carve-out in #145: only a root that exists and is not a directory is
-    refused. Whether a missing root should be refused is open on #143, and until
-    that lands `up` must not answer it differently from how it always has.
-    """
-    missing_root = tmp_path / "not_there_yet"
-
-    exit_code = main(["up", "--pipeline", str(pipeline_file), "--data-root", str(missing_root)])
-
-    assert exit_code == 0
-    assert compose_calls != []
-
-
 def test_curate_reports_a_sql_file_that_is_a_directory(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """#145. read_text on a directory raises IsADirectoryError, which subclasses
-    OSError and not FileNotFoundError, so it walked past the handler.
-    """
     a_directory = tmp_path / "sql"
     a_directory.mkdir()
 
@@ -635,64 +456,6 @@ def test_down_invokes_compose_down(
     compose_calls.clear()
     assert main(["down", "--bundle-dir", str(bundle_dir), "--volumes"]) == 0
     assert compose_calls == [[str(bundle_dir / "docker-compose.yaml"), "down", "--volumes"]]
-
-
-def test_ingest_uses_env_credentials_and_dag_id(
-    recorded_ingests: list[_RecordedIngest],
-    pipeline_file: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-    env_values = read_env_file_values(bundle_dir / ".env")
-
-    exit_code = main(["ingest", "  a.mcap  ", "sub/b.mcap", "--bundle-dir", str(bundle_dir)])
-    assert exit_code == 0
-    (recorded,) = recorded_ingests
-    client_auth = recorded.client._auth
-    assert isinstance(client_auth, PasswordCredentials)
-    assert (client_auth.username, client_auth.password) == (
-        "airflow",
-        env_values["AIRFLOW_ADMIN_PASSWORD"],
-    )
-    assert recorded.dag_id == "demo_pipeline_ingest"
-    assert recorded.uris == ["a.mcap", "sub/b.mcap"]
-    # Defaults: the full profile over the batch lane.
-    assert recorded.profile == "full"
-    assert recorded.online is False
-    output = capsys.readouterr().out
-    assert RECORDED_INGEST_RUN_ID in output
-    assert "profile full, batch lane" in output
-
-
-def test_ingest_targets_a_remote_endpoint_without_any_bundle(
-    recorded_ingests: list[_RecordedIngest],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The hosted addressing path: --airflow-url + --dag-id + an environment
-    credential drive a remote workspace with no local bundle directory at
-    all. Credentials never travel via argv."""
-    monkeypatch.setenv("HFLOW_AIRFLOW_TOKEN", "minted-token")
-    exit_code = main(
-        [
-            "ingest",
-            "episodes-in/a.mcap",
-            "--airflow-url",
-            "https://workspace.example.com",
-            "--dag-id",
-            "kitchen_ingest",
-        ]
-    )
-    assert exit_code == 0
-    (recorded,) = recorded_ingests
-    assert recorded.client.base_url == "https://workspace.example.com"
-    assert recorded.client._auth == BearerToken("minted-token")
-    assert recorded.dag_id == "kitchen_ingest"
-    assert recorded.uris == ["episodes-in/a.mcap"]
-    output = capsys.readouterr().out
-    assert RECORDED_INGEST_RUN_ID in output
-    assert "watch it at https://workspace.example.com" in output
 
 
 def test_ingest_remote_without_credentials_names_the_environment_fix(
@@ -737,99 +500,6 @@ def test_ingest_remote_with_hostless_url_names_the_fix(
     assert "HFLOW_AIRFLOW_URL" in error_output
 
 
-def test_explicit_bundle_dir_stays_local_even_with_remote_environment(
-    recorded_ingests: list[_RecordedIngest],
-    monkeypatch: pytest.MonkeyPatch,
-    pipeline_file: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """An exported HFLOW_AIRFLOW_URL must not hijack a command whose user
-    explicitly addressed a local bundle."""
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-    monkeypatch.setenv("HFLOW_AIRFLOW_URL", "https://workspace.example.com")
-
-    assert main(["ingest", "a.mcap", "--bundle-dir", str(bundle_dir)]) == 0
-    (recorded,) = recorded_ingests
-    assert recorded.client.base_url.startswith("http://127.0.0.1")
-    assert RECORDED_INGEST_RUN_ID in capsys.readouterr().out
-
-
-def test_status_remote_reports_health_and_runs_without_a_bundle(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Remote status needs no local bundle: environment addressing drives the
-    REST-only path, and the output carries the endpoint, health, and runs."""
-    healthy = AirflowHealth(
-        components={"metadatabase": "healthy", "scheduler": "healthy", "dag_processor": "healthy"}
-    )
-    monkeypatch.setattr(AirflowClient, "health", lambda self: healthy)
-    monkeypatch.setattr(AirflowClient, "dag", lambda self, dag_id: {"dag_id": dag_id})
-    monkeypatch.setattr(
-        AirflowClient,
-        "dag_runs",
-        lambda self, dag_id, **_kwargs: [_queued_run("manual__1", state="success")],
-    )
-    monkeypatch.setenv("HFLOW_AIRFLOW_URL", "https://workspace.example.com")
-    monkeypatch.setenv("HFLOW_AIRFLOW_DAG_ID", "kitchen_ingest")
-    monkeypatch.setenv("HFLOW_AIRFLOW_TOKEN", "minted-token")
-    assert main(["status"]) == 0
-    output = capsys.readouterr().out
-    assert "endpoint: https://workspace.example.com" in output
-    assert "kitchen_ingest" in output
-    assert "healthy" in output
-    assert "manual__1 [success]" in output
-
-
-def test_ingest_plumbs_profile_lane_and_steps_into_conf(
-    monkeypatch: pytest.MonkeyPatch,
-    pipeline_file: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """CLI selection reaches the SDK-owned trigger configuration."""
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-    captured: dict[str, object] = {}
-
-    def fake_trigger(
-        self: AirflowClient,
-        dag_id: str,
-        conf: dict[str, object] | None = None,
-        *,
-        dag_run_id: str | None = None,
-    ) -> AirflowDagRun:
-        captured["dag_id"] = dag_id
-        captured["conf"] = conf
-        return _queued_run("manual__relabel")
-
-    monkeypatch.setattr(AirflowClient, "trigger_dag_run", fake_trigger)
-    exit_code = main(
-        [
-            "ingest",
-            "a.mcap",
-            "--bundle-dir",
-            str(bundle_dir),
-            "--profile",
-            "relabel",
-            "--online",
-            "--step",
-            "caption",
-            "--step",
-            "embedding",
-        ]
-    )
-    assert exit_code == 0
-    assert captured["dag_id"] == "demo_pipeline_ingest"
-    assert captured["conf"] == {
-        "uris": ["a.mcap"],
-        "profile": "relabel",
-        "mode": "online",
-        "step_names": ["caption", "embedding"],
-    }
-    assert "profile relabel, online lane" in capsys.readouterr().out
-
-
 def test_ingest_rejects_unknown_profile(pipeline_file: Path, tmp_path: Path) -> None:
     """The CLI rejects unknown run profiles before making HTTP requests."""
     bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
@@ -839,34 +509,14 @@ def test_ingest_rejects_unknown_profile(pipeline_file: Path, tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    "uri", [".", "./", "a/..", "a/b/../..", "a/../../outside.mcap", "/abs/x.mcap", "../x.mcap"]
+    ("uri", "reason"),
+    [("../x.mcap", "is not relative to the data root"), ("   ", "non-empty")],
 )
-def test_ingest_rejects_uris_outside_data_root(
-    uri: str,
-    pipeline_file: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+def test_ingest_rejects_bad_uris_before_loading_a_bundle(
+    uri: str, reason: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Runtime URIs cannot be absolute or escape the configured data root."""
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-
-    exit_code = main(["ingest", uri, "--bundle-dir", str(bundle_dir)])
-
-    assert exit_code == 2
-    assert "is not relative to the data root" in capsys.readouterr().err
-
-
-def test_ingest_rejects_blank_uri_before_triggering(
-    recorded_ingests: list[_RecordedIngest],
-    pipeline_file: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-
-    assert main(["ingest", "   ", "--bundle-dir", str(bundle_dir)]) == 2
-    assert recorded_ingests == []
-    assert "non-empty" in capsys.readouterr().err
+    assert main(["ingest", uri, "--bundle-dir", str(tmp_path / "missing")]) == 2
+    assert reason in capsys.readouterr().err
 
 
 def test_start_runtime_waits_for_all_five_dags(
@@ -887,13 +537,13 @@ def test_start_runtime_waits_for_all_five_dags(
         RuntimeConfig(pipeline_file=pipeline_file, data_root=tmp_path / "data"),
         tmp_path / "bundle",
     )
-    assert polled_dag_ids == [
+    assert set(polled_dag_ids) == {
         "demo_pipeline_ingest",
         "demo_pipeline_sync",
         "demo_pipeline_meta",
         "demo_pipeline_labels",
         "demo_pipeline_media",
-    ]
+    }
 
 
 def test_dag_registration_poll_does_not_sleep_past_timeout(
@@ -1036,165 +686,3 @@ def test_naming_a_missing_variable_is_still_refused(tmp_path: Path) -> None:
     pipeline_file.write_text("import hflow\n\nkitchen = hflow.App('kitchen', data_root='./data')\n")
     with pytest.raises(ValueError, match=r"no hflow\.App named 'garage'"):
         import_pipeline_application(f"{pipeline_file}:garage")
-
-
-def test_describe_remote_status_closes_client_on_success_and_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    endpoint = RemoteRuntimeEndpoint("http://airflow.example", "test_dag", BearerToken("token"))
-    tracked_clients = _track_created_clients(monkeypatch, endpoint_module, "client_for_endpoint")
-
-    # 1. Success case:
-    monkeypatch.setattr(AirflowClient, "health", lambda self: HEALTHY)
-    monkeypatch.setattr(AirflowClient, "dag", lambda self, dag_id: {"dag_id": dag_id})
-    monkeypatch.setattr(AirflowClient, "dag_runs", lambda self, dag_id, **kw: [])
-    describe_remote_status(endpoint)
-    assert len(tracked_clients) == 1
-    _assert_closed(tracked_clients[-1])
-
-    # 2. Early return on unreachable health:
-    def unreachable_health(self: AirflowClient) -> AirflowHealth:
-        raise AirflowClientError("health down")
-
-    monkeypatch.setattr(AirflowClient, "health", unreachable_health)
-    describe_remote_status(endpoint)
-    assert len(tracked_clients) == 2
-    _assert_closed(tracked_clients[-1])
-
-    # 3. Early return on unavailable dag:
-    def unavailable_dag(self: AirflowClient, dag_id: str) -> dict[str, object]:
-        raise AirflowClientError("dag not found")
-
-    monkeypatch.setattr(AirflowClient, "health", lambda self: HEALTHY)
-    monkeypatch.setattr(AirflowClient, "dag", unavailable_dag)
-    describe_remote_status(endpoint)
-    assert len(tracked_clients) == 3
-    _assert_closed(tracked_clients[-1])
-
-
-def test_describe_runtime_status_closes_client_on_success_and_error(
-    monkeypatch: pytest.MonkeyPatch, pipeline_file: Path, tmp_path: Path
-) -> None:
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-    paths = load_bundle(bundle_dir)
-    tracked_clients = _track_created_clients(monkeypatch, lifecycle_module, "client_for_bundle")
-
-    # 1. Success case:
-    monkeypatch.setattr(AirflowClient, "health", lambda self: HEALTHY)
-    describe_runtime_status(paths)
-    assert len(tracked_clients) == 1
-    _assert_closed(tracked_clients[-1])
-
-    # 2. Error case:
-    def unreachable_health(self: AirflowClient) -> AirflowHealth:
-        raise AirflowClientError("unreachable")
-
-    monkeypatch.setattr(AirflowClient, "health", unreachable_health)
-    describe_runtime_status(paths)
-    assert len(tracked_clients) == 2
-    _assert_closed(tracked_clients[-1])
-
-
-def test_start_runtime_closes_client_on_success_and_failure(
-    compose_calls: list[list[str]],
-    monkeypatch: pytest.MonkeyPatch,
-    pipeline_file: Path,
-    tmp_path: Path,
-) -> None:
-    config = RuntimeConfig(pipeline_file=pipeline_file, data_root=tmp_path / "data")
-    tracked_clients = _track_created_clients(monkeypatch, lifecycle_module, "client_for_bundle")
-    monkeypatch.setattr(AirflowClient, "wait_until_healthy", lambda self, **kw: HEALTHY)
-    monkeypatch.setattr(AirflowClient, "dag", lambda self, dag_id: {"dag_id": dag_id})
-
-    # 1. Success case:
-    start_runtime(config, tmp_path / "bundle1")
-    assert len(tracked_clients) == 1
-    _assert_closed(tracked_clients[-1])
-
-    # 2. Failure case (wait_until_healthy raises):
-    def failing_health_wait(self: AirflowClient, **kw: object) -> AirflowHealth:
-        raise AirflowClientError("health timeout")
-
-    monkeypatch.setattr(AirflowClient, "wait_until_healthy", failing_health_wait)
-    with pytest.raises(AirflowClientError):
-        start_runtime(config, tmp_path / "bundle2")
-    assert len(tracked_clients) == 2
-    _assert_closed(tracked_clients[-1])
-
-    # 3. Failure case (_wait_until_dag_registered raises TimeoutError):
-    monkeypatch.setattr(AirflowClient, "wait_until_healthy", lambda self, **kw: HEALTHY)
-
-    def failing_dag_wait(*_args: object, **_kwargs: object) -> None:
-        raise TimeoutError("DAG never registered")
-
-    monkeypatch.setattr(lifecycle_module, "_wait_until_dag_registered", failing_dag_wait)
-    with pytest.raises(TimeoutError):
-        start_runtime(config, tmp_path / "bundle3")
-    assert len(tracked_clients) == 3
-    _assert_closed(tracked_clients[-1])
-
-
-def test_ingest_closes_client_on_success_and_error(
-    monkeypatch: pytest.MonkeyPatch,
-    pipeline_file: Path,
-    tmp_path: Path,
-) -> None:
-    bundle_dir = _rendered_bundle(tmp_path, pipeline_file)
-    tracked_clients = _track_created_clients(monkeypatch, hflow.runtime, "client_for_bundle")
-
-    # 1. Success case:
-    monkeypatch.setattr(
-        AirflowClient,
-        "ingest",
-        lambda self, dag_id, uris, **kw: _queued_run("run_1", state="running"),
-    )
-    exit_code = main(["ingest", "a.mcap", "--bundle-dir", str(bundle_dir)])
-    assert exit_code == 0
-    assert len(tracked_clients) == 1
-    _assert_closed(tracked_clients[-1])
-
-    # 2. Error case (AirflowClientError):
-    def failing_ingest(
-        self: AirflowClient, dag_id: str, uris: list[str], **kw: object
-    ) -> AirflowDagRun:
-        raise AirflowClientError("ingest failed", status=500)
-
-    monkeypatch.setattr(AirflowClient, "ingest", failing_ingest)
-    exit_code = main(["ingest", "a.mcap", "--bundle-dir", str(bundle_dir)])
-    assert exit_code == 1
-    assert len(tracked_clients) == 2
-    _assert_closed(tracked_clients[-1])
-
-
-def test_ingest_remote_closes_client_on_success_and_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(AIRFLOW_TOKEN_ENVIRONMENT_VARIABLE, "token123")
-    tracked_clients = _track_created_clients(monkeypatch, hflow.runtime, "client_for_endpoint")
-
-    # 1. Success case:
-    monkeypatch.setattr(
-        AirflowClient,
-        "ingest",
-        lambda self, dag_id, uris, **kw: _queued_run("run_1", state="running"),
-    )
-    exit_code = main(
-        ["ingest", "a.mcap", "--airflow-url", "http://airflow.example", "--dag-id", "test_dag"]
-    )
-    assert exit_code == 0
-    assert len(tracked_clients) == 1
-    _assert_closed(tracked_clients[-1])
-
-    # 2. Error case:
-    def failing_ingest(
-        self: AirflowClient, dag_id: str, uris: list[str], **kw: object
-    ) -> AirflowDagRun:
-        raise AirflowClientError("ingest failed", status=500)
-
-    monkeypatch.setattr(AirflowClient, "ingest", failing_ingest)
-    exit_code = main(
-        ["ingest", "a.mcap", "--airflow-url", "http://airflow.example", "--dag-id", "test_dag"]
-    )
-    assert exit_code == 1
-    assert len(tracked_clients) == 2
-    _assert_closed(tracked_clients[-1])

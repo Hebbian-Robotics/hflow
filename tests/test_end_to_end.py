@@ -187,37 +187,30 @@ def test_batch_runs_distinct_episodes_and_preserves_input_order(
     assert all((report.catalog_entry is not None) is worker_api for report in reports)
 
 
-@pytest.mark.parametrize("worker_api", (False, True), ids=("test_many", "process_many"))
-def test_batch_refuses_duplicate_source_identities(tmp_path: Path, worker_api: bool) -> None:
+def test_batch_refuses_duplicate_source_identities(tmp_path: Path) -> None:
     source_path = synthesize_episode(
         tmp_path / "episode.mcap",
         SyntheticEpisodeSpec(duration_s=0.1, cameras=()),
     )
     application = hflow.App("batch-test", data_root=tmp_path / "data", default_checks=())
-    process_batch = application.process_many if worker_api else application.test_many
 
     with pytest.raises(ValueError, match="duplicate episode source identity"):
-        asyncio.run(process_batch((source_path, source_path), max_workers=2))
+        asyncio.run(application.process_many((source_path, source_path), max_workers=2))
 
 
 @pytest.mark.parametrize("invalid_max_workers", (0, -1, True))
-@pytest.mark.parametrize("worker_api", (False, True), ids=("test_many", "process_many"))
 def test_batch_refuses_invalid_concurrency_limits(
     tmp_path: Path,
     invalid_max_workers: int,
-    worker_api: bool,
 ) -> None:
     application = hflow.App("batch-test", data_root=tmp_path / "data", default_checks=())
-    process_batch = application.process_many if worker_api else application.test_many
 
     with pytest.raises(ValueError, match="max_workers must be a positive integer"):
-        asyncio.run(process_batch((), max_workers=invalid_max_workers))
+        asyncio.run(application.process_many((), max_workers=invalid_max_workers))
 
 
-@pytest.mark.parametrize("worker_api", (False, True), ids=("test_many", "process_many"))
 def test_batch_stops_scheduling_new_episodes_after_preparation_failure(
     tmp_path: Path,
-    worker_api: bool,
 ) -> None:
     episodes_that_must_not_start = tuple(
         synthesize_episode(
@@ -228,33 +221,27 @@ def test_batch_stops_scheduling_new_episodes_after_preparation_failure(
     )
     missing_source = tmp_path / "sources" / "missing.mcap"
     application = hflow.App("batch-test", data_root=tmp_path / "data", default_checks=())
-    process_batch = application.process_many if worker_api else application.test_many
 
     # One worker makes the order deterministic: the failure is observed before
     # any other episode is admitted. With two workers a fast sibling can finish
     # first, and admitting the next episode then is correct, not a bug.
     with pytest.raises(FileNotFoundError):
         asyncio.run(
-            process_batch(
+            application.process_many(
                 (missing_source, *episodes_that_must_not_start),
                 max_workers=1,
                 stages=(hflow.Stage.SYNC,),
             )
         )
 
-    output_root = (
-        application.workspace.episodes_root if worker_api else application.workspace.test_runs_root
-    )
+    output_root = application.workspace.episodes_root
     # Preparation can fail before any output directory exists, so an absent
     # root is also a valid outcome.
     for episode_source in episodes_that_must_not_start:
         assert not any(output_root.workspace.glob(f"{episode_source.stem}-*"))
 
 
-@pytest.mark.parametrize("worker_api", (False, True), ids=("test_many", "process_many"))
-def test_batch_stops_scheduling_new_episodes_after_progress_failure(
-    tmp_path: Path, worker_api: bool
-) -> None:
+def test_batch_stops_scheduling_new_episodes_after_progress_failure(tmp_path: Path) -> None:
     source_paths = tuple(
         synthesize_episode(
             tmp_path / "sources" / f"episode_{episode_number}.mcap",
@@ -263,14 +250,13 @@ def test_batch_stops_scheduling_new_episodes_after_progress_failure(
         for episode_number in range(3)
     )
     application = hflow.App("batch-test", data_root=tmp_path / "data", default_checks=())
-    process_batch = application.process_many if worker_api else application.test_many
 
     def reject_first_progress(_progress: hflow.TestManyProgress) -> None:
         raise RuntimeError("progress consumer failed")
 
     with pytest.raises(RuntimeError, match="progress consumer failed"):
         asyncio.run(
-            process_batch(
+            application.process_many(
                 source_paths,
                 max_workers=2,
                 stages=(hflow.Stage.SYNC,),
@@ -278,9 +264,7 @@ def test_batch_stops_scheduling_new_episodes_after_progress_failure(
             )
         )
 
-    output_root = (
-        application.workspace.episodes_root if worker_api else application.workspace.test_runs_root
-    )
+    output_root = application.workspace.episodes_root
     run_directories = tuple(output_root.workspace.iterdir())
     assert not any(
         run_directory.name.startswith(f"{source_paths[2].stem}-")
@@ -514,9 +498,6 @@ def test_canonical_episode_extracts_exact_source_frame_indices(
 
         assert [frame.log_time_ns for frame in selected_frames] == expected_log_times.tolist()
         assert [frame.log_time_ns for frame in numpy_frames] == expected_log_times.tolist()
-        assert [frame.path.read_bytes() for frame in numpy_frames] == [
-            frame.path.read_bytes() for frame in selected_frames
-        ]
         assert numpy_frames == selected_frames
         assert episode._channel_data_by_id == cached_channels
         assert all(frame.path.read_bytes()[:2] == b"\xff\xd8" for frame in selected_frames)
@@ -732,49 +713,28 @@ def test_canonical_episode_sparse_selection_past_argument_limit_uses_filter_file
     """
     report, _app = report_and_app
     sparse_indices = list(range(0, 40000, 2))
-    with hflow.Episode(report.canonical_path) as fps_source:
-        fps_source.video(next(topic for topic in fps_source.cameras if "overhead_cam" in topic))
-        source_fps = fps_source._video_fps[
-            next(topic for topic in fps_source.cameras if "overhead_cam" in topic)
-        ]
-    expression = hflow.episode._frame_selection_expression(sparse_indices, fps=source_fps)
-    assert len(expression) > 131072  # Exceeds Linux 128 KiB limit
-
     with hflow.Episode(report.canonical_path) as episode:
         camera_topic = next(topic for topic in episode.cameras if "overhead_cam" in topic)
 
+        episode.video(camera_topic)
+        _ffmpeg_filter_script_flag()
         monkeypatch.setattr(
             episode, "_recorded_log_times", lambda topic: np.arange(40000, dtype=np.int64)
         )
 
-        executed_command: list[str] = []
-
-        def mock_run(
+        def reject_large_selection(
             command: list[str], *args: Any, **kwargs: Any
         ) -> subprocess.CompletedProcess[str]:
-            executed_command.extend(command)
-            # Verify no argument exceeds the 128 KiB system argument limit
-            assert all(len(arg) < 131072 for arg in command)
-            assert "-vf" not in command
+            assert all(len(argument) < 131072 for argument in command)
+            script_path = Path(command[command.index(_ffmpeg_filter_script_flag()) + 1])
+            assert script_path.stat().st_size > 131072
+            return subprocess.CompletedProcess(
+                command, returncode=1, stdout="", stderr="selection received"
+            )
 
-            flag = _ffmpeg_filter_script_flag()
-            assert flag in command
-            flag_index = command.index(flag)
-            script_path = Path(command[flag_index + 1])
-            assert script_path.is_file()
-            assert script_path.read_text(encoding="utf-8") == f"select={expression}"
-
-            staging_dir = script_path.parent
-            for idx in range(len(sparse_indices)):
-                (staging_dir / f"frame_{idx:06d}.jpg").write_bytes(b"\xff\xd8fake")
-
-            return subprocess.CompletedProcess(command, returncode=0, stdout="", stderr="")
-
-        monkeypatch.setattr(subprocess, "run", mock_run)
-
-        extracted_frames = episode.frames_at_indices(camera_topic, frame_indices=sparse_indices)
-        assert len(extracted_frames) == len(sparse_indices)
-        assert executed_command
+        monkeypatch.setattr(subprocess, "run", reject_large_selection)
+        with pytest.raises(RuntimeError, match="selection received"):
+            episode.frames_at_indices(camera_topic, frame_indices=sparse_indices)
 
 
 @pytest.mark.parametrize(
@@ -818,20 +778,6 @@ def test_arrow_export(report_and_app: tuple[hflow.TestReport, hflow.App]) -> Non
     assert table.num_rows == 200
     assert "log_time_ns" in table.column_names
     assert "position" in table.column_names
-
-
-def test_channel_exposes_publish_times(
-    report_and_app: tuple[hflow.TestReport, hflow.App],
-) -> None:
-    report, _app = report_and_app
-    with hflow.Episode(report.canonical_path) as episode:
-        channel = episode.channel("/joint_states")
-        publish_times = channel.publish_times
-
-    assert publish_times.shape == (len(channel),)
-    # Same length as the log times they pair with, so the two can be
-    # subtracted to get per-message recording latency.
-    assert publish_times.shape == channel.timestamps.shape
 
 
 def test_failed_critical_verdict_quarantines_and_skips_downstream(

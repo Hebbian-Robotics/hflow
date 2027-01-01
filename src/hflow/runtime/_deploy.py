@@ -1,41 +1,12 @@
-"""``hflow deploy``: emit the DAG bundle for an existing Airflow 3 deployment.
-
-Docker mode (``_bundle``) provisions a runtime; this module targets one the
-user already operates -- Astronomer, MWAA, Cloud Composer, or self-managed
-(docs/ARCHITECTURE.md "Deployment modes", mode 2). ``render_deploy_bundle``
-writes plain files and instructions; it makes no API call to any platform.
-
-Output directory contents:
-
-- ``dags/<dag_id>.py`` plus four ``dags/<sub_dag_id>.py`` -- the same five
-  ingest DAGs the Compose runtime generates (ONE set of templates in
-  ``_templates``): the ingest stage graph's master and its
-  sync/meta/labels/media sub-DAGs, rendered against the deployment's data
-  root and user-venv
-  interpreter instead of the Compose container values -- plus a
-  ``dags/.airflowignore`` so platforms that sync ``user/`` inside the dags
-  folder never parse the pipeline file in Airflow's own environment.
-- ``user/`` -- a copy of the pipeline file (and ``requirements.txt`` when
-  supplied), to be placed wherever the platform allows; the DAG finds it via
-  the ``HFLOW_USER_DIR`` environment variable (default ``/opt/user``).
-- ``DEPLOY.md`` -- concrete instructions: where dags/ and user/ go per
-  platform, the ``AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST`` JSON for
-  self-managed deployments, the external-python venv's package list, and the
-  environment the DAG expects.
-
-The data root is either an absolute filesystem path every worker sees or a
-supported object-store prefix. Object roots use hflow's obstore-backed
-spool-through-mirror boundary; workers therefore keep the processing core on
-local files without pretending bucket keys have ``pathlib.Path`` semantics.
-"""
+"""Render DAGs and setup instructions for an existing Airflow deployment."""
 
 import shlex
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from hflow.app import DEFAULT_APP_VARIABLE
 from hflow.runtime._bundle import (
+    CONTAINER_VENV_PYTHON,
     BundleKind,
     copy_user_project,
     hflow_distribution_requirement,
@@ -53,18 +24,7 @@ from hflow.stage_execution import USER_DIRECTORY_DEFAULT
 from hflow.steps import RUN_PROFILES, Stage
 from hflow.storage import _refuse_unusable_file_path, is_bucket_url, parse_storage_root
 
-# The interpreter of the user venv on the deployment's workers. Matches the
-# Compose runtime's convention so a venv built from these instructions is
-# drop-in there too; every platform can override it (--venv-python).
-DEFAULT_DEPLOY_VENV_PYTHON = "/opt/venvs/user/bin/python"
-
-# What the external-python venv must contain besides the user's requirements.
-# One owner with the Compose renderer, and pinned: an unpinned pendulum here
-# against a pinned one there is a task that fails its bootstrap probe on one
-# deployment path only. virtualenv and lazy_object_proxy are deliberately
-# gone: with expect_airflow=False the venv probe is exactly `import pendulum`,
-# and proxies resolve host-side before pickling so they never cross into it.
-DEPLOY_VENV_BASE_PACKAGES = (EXTERNAL_PYTHON_BOOTSTRAP_REQUIREMENT,)
+DEFAULT_DEPLOY_VENV_PYTHON = CONTAINER_VENV_PYTHON
 
 
 def validate_data_root_uri(data_root_uri: str) -> str:
@@ -100,8 +60,7 @@ class DeployConfig:
     :param data_root_uri: Absolute mounted path or supported object-store
         prefix under which episode URIs resolve (validated loudly).
     :param app_variable: Name of the App instance in the pipeline file.
-    :param requirements_file: The user's requirements for the task venv;
-        ``None`` means only the base packages.
+    :param requirements_file: Optional replacement for the project's requirements.txt.
     :param venv_python_path: The user venv's interpreter on the workers
         (platforms differ; the DAG's ``@task.external_python`` points here).
     :param dag_id: Defaults to ``<pipeline_file stem>_ingest`` (the same rule
@@ -125,9 +84,6 @@ class DeployConfig:
     passthrough_environment_variables: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        # Parse at the boundary: an invalid data root never becomes a config.
-        # The normalized form (no trailing slash) replaces the raw input so
-        # every later join has exactly one owner of that fact.
         object.__setattr__(self, "data_root_uri", validate_data_root_uri(self.data_root_uri))
         object.__setattr__(
             self,
@@ -172,22 +128,16 @@ def render_deploy_bundle(config: DeployConfig, output_dir: Path | str) -> Deploy
     for directory in (dags_dir, user_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
-    copy_user_project(
+    requirements_included = copy_user_project(
         pipeline_source,
         user_dir,
         bundle_directory=output_directory,
+        requirements_file=config.requirements_file,
         data_root=config.data_root_uri,
     )
     warn_if_pipeline_data_root_differs(
         (user_dir / pipeline_source.name).read_text(), pipeline_source.name, config.data_root_uri
     )
-    requirements_copied = False
-    if config.requirements_file is not None:
-        requirements_source = Path(config.requirements_file)
-        _refuse_unusable_file_path(requirements_source)
-        shutil.copyfile(requirements_source, user_dir / "requirements.txt")
-        requirements_copied = True
-
     # On MWAA/Cloud Composer user/ can only ride along inside the synced dags
     # folder, where the parser would try to import the pipeline inside
     # AIRFLOW'S environment (hflow lives only in the task venv, so that
@@ -195,9 +145,6 @@ def render_deploy_bundle(config: DeployConfig, output_dir: Path | str) -> Deploy
     # syntaxes (regexp and glob), so ship the guard unconditionally.
     (dags_dir / ".airflowignore").write_text("user/\n")
 
-    # Five DAG files (the stage graph), each named after its dag id -- platforms
-    # sync whole dags/ folders, so generic filenames would collide across
-    # pipelines.
     dag_id = config.resolved_dag_id()
     dag_sources = render_dag_sources(
         master_dag_id=dag_id,
@@ -223,7 +170,7 @@ def render_deploy_bundle(config: DeployConfig, output_dir: Path | str) -> Deploy
         data_root=config.data_root_uri,
         app_variable=config.app_variable,
         pipeline_filename=pipeline_source.name,
-        requirements_included=requirements_copied,
+        requirements_included=requirements_included,
         task_queue=config.task_queue,
         venv_python=config.venv_python_path,
         passthrough_environment_variables=config.passthrough_environment_variables,
@@ -231,7 +178,7 @@ def render_deploy_bundle(config: DeployConfig, output_dir: Path | str) -> Deploy
 
     deploy_md = output_directory / "DEPLOY.md"
     deploy_md.write_text(
-        _render_deploy_md(config, dag_id=dag_id, requirements_copied=requirements_copied)
+        _render_deploy_md(config, dag_id=dag_id, requirements_included=requirements_included)
     )
     return DeployPaths(
         output_dir=output_directory,
@@ -243,7 +190,7 @@ def render_deploy_bundle(config: DeployConfig, output_dir: Path | str) -> Deploy
     )
 
 
-def _render_deploy_md(config: DeployConfig, *, dag_id: str, requirements_copied: bool) -> str:
+def _render_deploy_md(config: DeployConfig, *, dag_id: str, requirements_included: bool) -> str:
     """The bundle's instructions -- everything a platform operator must do.
 
     Kept as one generated document (not a static file) so the concrete values
@@ -258,10 +205,12 @@ def _render_deploy_md(config: DeployConfig, *, dag_id: str, requirements_copied:
     hflow_requirement = hflow_distribution_requirement(
         include_bucket_extra=is_bucket_url(config.data_root_uri)
     )
-    venv_packages = " ".join((*DEPLOY_VENV_BASE_PACKAGES, shlex.quote(hflow_requirement)))
+    venv_packages = " ".join(
+        (EXTERNAL_PYTHON_BOOTSTRAP_REQUIREMENT, shlex.quote(hflow_requirement))
+    )
     requirements_line = (
         f"{config.venv_python_path.removesuffix('/python')}/pip install -r user/requirements.txt"
-        if requirements_copied
+        if requirements_included
         else "# (no user requirements file was supplied)"
     )
     passthrough_environment_rows = "".join(
@@ -289,16 +238,13 @@ API is called; you place these files with the tools you already use.
   master triggers (transform & sync, metadata, labels & artifacts, media).
   Their tasks run in the task venv below.
 - `user/{pipeline_filename}` -- your pipeline, imported by the sub-DAGs' tasks.
-- `user/requirements.txt` -- your task-venv requirements{"" if requirements_copied else " (not supplied)"}.
+- `user/requirements.txt` -- your task-venv requirements{"" if requirements_included else " (not supplied)"}.
 
 ## 1. Build the task venv on every worker
 
 Every sub-DAG task runs through `@task.external_python` against
 `{config.venv_python_path}`. On every machine that executes tasks, create a
-venv at that path and install the base packages plus your requirements
-(`virtualenv` must be preinstalled in the venv, and `pendulum` +
-`lazy_object_proxy` satisfy the operator's datetime-context probes -- see the
-Airflow external-python docs):
+venv at that path and install the packages below.
 
 ```bash
 python -m venv {config.venv_python_path.removesuffix("/bin/python")}
@@ -381,7 +327,7 @@ every worker.
 
 Trigger the MASTER DAG `{dag_id}`; it fans out to the stage sub-DAGs its
 profile enables (run profiles: {profile_names}; `"mode": "online"` is the
-latency-first per-episode lane -- one immediate batch, no stagger).
+latency-first mode with one immediate batch per distinct set of pending steps).
 
 Airflow UI: trigger `{dag_id}` with conf
 `{{"uris": ["episodes-in/run_0001.mcap"], "profile": "full", "mode": "batch"}}`.

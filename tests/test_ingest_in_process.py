@@ -120,19 +120,6 @@ def test_a_rendered_bundle_still_wins_over_running_in_process(
     assert "no runtime addressed" not in printed.err
 
 
-def test_the_mass_failure_budget_still_applies_in_process(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A hand-rolled loop over app.process would report success here."""
-    monkeypatch.delenv("HFLOW_DATA_ROOT", raising=False)
-    monkeypatch.delenv("HFLOW_AIRFLOW_URL", raising=False)
-    (project / "data" / "episodes-in" / "corrupt.mcap").write_bytes(b"not an mcap file")
-    monkeypatch.chdir(project)
-
-    assert cli_main(["ingest", "episodes-in/corrupt.mcap"]) == 1
-    assert "processing errors" in capsys.readouterr().err
-
-
 def test_an_absolute_uri_is_refused_before_anything_runs(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -220,7 +207,9 @@ def test_a_failed_source_is_recorded_where_it_can_be_found(
     monkeypatch.chdir(project)
 
     assert cli_main(["ingest", "episodes-in/corrupt.mcap"]) == 1
-    assert "ingest_failures" in capsys.readouterr().err
+    diagnostic = capsys.readouterr().err
+    assert "processing errors" in diagnostic
+    assert "ingest_failures" in diagnostic
 
     # The ledger writes the catalog's format marker first: otherwise a corpus
     # whose every episode failed would hold a table no reader would open.

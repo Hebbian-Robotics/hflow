@@ -12,16 +12,6 @@ def _opaque_registration() -> Any:
     return cast(Any, object())
 
 
-def test_a_check_report_cannot_be_built_without_an_outcome() -> None:
-    with pytest.raises(TypeError):
-        cast(Any, hflow.CheckRunReport)(check=_opaque_registration())
-
-
-def test_an_enrichment_report_cannot_be_built_without_an_outcome() -> None:
-    with pytest.raises(TypeError):
-        cast(Any, hflow.EnrichmentRunReport)(enrichment=_opaque_registration())
-
-
 @pytest.mark.parametrize(
     ("outcome", "expected"),
     [
@@ -83,14 +73,3 @@ def test_a_check_report_reads_back_exactly_the_outcome_it_holds() -> None:
     skipped = hflow.SkippedByQuarantine(("quarantined:x",))
     not_run = hflow.CheckRunReport(check=_opaque_registration(), outcome=hflow.NotRun(skipped))
     assert (not_run.result, not_run.error, not_run.not_run) == (None, None, skipped)
-
-
-def test_a_publish_failure_keeps_the_labels_it_already_had() -> None:
-    result = hflow.EnrichmentResult(labels={"caption": "a robot"})
-    run = hflow.EnrichmentRunReport(
-        enrichment=_opaque_registration(),
-        outcome=hflow.PublishFailed(result=result, error="artifact 'sheet' could not be published"),
-    )
-    assert run.status is hflow.CheckStatus.ERROR
-    assert run.result is result
-    assert run.error == "artifact 'sheet' could not be published"

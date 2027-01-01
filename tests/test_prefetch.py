@@ -124,11 +124,13 @@ def test_cancelling_the_caller_stops_the_reader_before_draining_preparation(
     tmp_path: Path,
 ) -> None:
     # Item 1's preparation waits on an external reader that only the hook stops.
+    preparation_started = threading.Event()
     reader_stopped = threading.Event()
     lifecycle: list[str] = []
 
     def prepare(item: int, directory: Path) -> int:
         if item == 1:
+            preparation_started.set()
             if not reader_stopped.wait(timeout=10):
                 raise TimeoutError("cancel hook never stopped the reader")
             (directory / "late-write.txt").write_text("written before cleanup")
@@ -152,7 +154,7 @@ def test_cancelling_the_caller_stops_the_reader_before_draining_preparation(
 
     async def scenario() -> None:
         consumer = asyncio.create_task(consume())
-        await asyncio.sleep(0.05)
+        assert await asyncio.to_thread(preparation_started.wait, 10)
         consumer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(consumer, timeout=10)
@@ -222,32 +224,31 @@ def test_running_preparations_never_exceed_the_lookahead(tmp_path: Path, lookahe
     assert peak_running_count == max(lookahead, 1)
 
 
-def test_concurrent_aclose_during_anext_terminates_cleanly_without_index_error(
-    tmp_path: Path,
+@pytest.mark.parametrize("preparation_fails", [False, True])
+def test_closing_during_preparation_discards_its_result_and_cleans_up(
+    tmp_path: Path, preparation_fails: bool
 ) -> None:
     preparation_started = threading.Event()
     release_preparation = threading.Event()
 
-    def slow_prepare(item: int, directory: Path) -> int:
+    def prepare(item: int, directory: Path) -> int:
         preparation_started.set()
         if not release_preparation.wait(timeout=10):
             raise TimeoutError("preparation timed out")
+        if preparation_fails:
+            raise RuntimeError("preparation failed intentionally")
         return item
 
-    async def scenario() -> list[int]:
-        received: list[int] = []
-        items = prefetch(range(5), slow_prepare, working_directory=tmp_path, lookahead=1)
-
-        async def consumer() -> None:
-            async for item in items:
-                received.append(item.item)
-
-        consumer_task = asyncio.create_task(consumer())
-        await asyncio.to_thread(preparation_started.wait, 10)
+    async def stop_reader() -> None:
         release_preparation.set()
+
+    async def scenario() -> None:
+        items = prefetch(range(5), prepare, working_directory=tmp_path, cancel_hook=stop_reader)
+        pending = asyncio.create_task(anext(items))
+        assert await asyncio.to_thread(preparation_started.wait, 10)
         await items.aclose()
-        await consumer_task
-        return received
+        with pytest.raises(StopAsyncIteration):
+            await pending
 
     try:
         asyncio.run(scenario())
@@ -280,39 +281,4 @@ def test_preparation_error_allows_consumer_to_recover_and_continue(tmp_path: Pat
         return received
 
     assert asyncio.run(scenario()) == [0, 2, 3]
-    assert not tuple(tmp_path.iterdir())
-
-
-def test_concurrent_aclose_during_failing_preparation_terminates_cleanly_without_index_error(
-    tmp_path: Path,
-) -> None:
-    preparation_started = threading.Event()
-    release_preparation = threading.Event()
-
-    def failing_prepare(item: int, directory: Path) -> int:
-        preparation_started.set()
-        if not release_preparation.wait(timeout=10):
-            raise TimeoutError("preparation timed out")
-        raise RuntimeError("preparation failed intentionally")
-
-    async def scenario() -> list[int]:
-        received: list[int] = []
-        items = prefetch(range(5), failing_prepare, working_directory=tmp_path, lookahead=1)
-
-        async def consumer() -> None:
-            async for item in items:
-                received.append(item.item)
-
-        consumer_task = asyncio.create_task(consumer())
-        await asyncio.to_thread(preparation_started.wait, 10)
-        release_preparation.set()
-        await items.aclose()
-        await consumer_task
-        return received
-
-    try:
-        assert asyncio.run(scenario()) == []
-    finally:
-        release_preparation.set()
-
     assert not tuple(tmp_path.iterdir())

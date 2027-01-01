@@ -29,6 +29,19 @@ RegisteredStepSelection = AllRegisteredSteps | SelectedRegisteredSteps
 ALL_REGISTERED_STEPS = AllRegisteredSteps()
 
 
+@dataclass(frozen=True)
+class ProcessSelection:
+    stages: frozenset[Stage]
+    steps: RegisteredStepSelection
+
+    def includes(self, stage: Stage, step_name: str) -> bool:
+        return stage in self.stages and registered_step_is_selected(self.steps, step_name)
+
+    @property
+    def partial_meta_run(self) -> bool:
+        return Stage.META not in self.stages or isinstance(self.steps, SelectedRegisteredSteps)
+
+
 def registered_step_is_selected(
     selection: RegisteredStepSelection,
     step_name: str,

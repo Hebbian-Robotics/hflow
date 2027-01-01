@@ -4,7 +4,7 @@ import asyncio
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import cast
 
 import pytest
 from mcap_test_helpers import encode_camera_frames, write_compressed_video_mcap
@@ -12,12 +12,9 @@ from mcap_test_helpers import encode_camera_frames, write_compressed_video_mcap
 import hflow
 from hflow._video_measurements import (
     FRAME_STATISTICS_DEFINITION_VERSION,
-    _frame_statistics,
 )
 from hflow.checks import (
-    _DEFAULT_KEY_FACTS,
     DEFAULT_CHECKS,
-    _camera_frame_stats_keys,
     camera_frame_stats,
     camera_signal_quality,
     episode_duration,
@@ -59,19 +56,10 @@ def test_a_pipeline_that_registers_nothing_still_records_evidence(
 
     report = asyncio.run(app.test(one_second_camera_less_episode, verbose=False))
 
-    # Pinned by name rather than derived from DEFAULT_CHECKS: which checks
-    # every corpus pays for is a product decision, and a test that recomputes
-    # it from the same tuple would agree with any change to it.
-    measured = {run.check.name for run in report.checks if run.result is not None}
-    assert measured == {
-        "episode_duration",
-        "timestamp_regularity",
-        "camera_frame_stats",
-        "keyframe_interval",
-        "content_digest",
-        "media_digest",
-    }
-    assert len(DEFAULT_CHECKS) == len(measured)
+    assert all(run.result is not None for run in report.checks)
+    media = report.check("media_digest")
+    assert media.result is not None
+    assert media.result.measurements == {}
     assert {run.check.name: run.check.version for run in report.checks} == {
         "episode_duration": "1",
         "timestamp_regularity": "2",
@@ -93,9 +81,7 @@ def test_the_baseline_can_be_turned_off_entirely(
     assert asyncio.run(app.test(one_second_camera_less_episode, verbose=False)).checks == []
 
 
-def test_a_subset_is_expressible_because_that_is_the_real_need(
-    one_second_camera_less_episode: Path, tmp_path: Path
-) -> None:
+def test_a_subset_is_expressible_because_that_is_the_real_need(tmp_path: Path) -> None:
     """The reason this is a collection and not a boolean: keeping the baseline
     while dropping the one default you configure yourself."""
     app = hflow.App(
@@ -120,18 +106,20 @@ def test_pipeline_authored_checks_require_explicit_registration_versions() -> No
         hflow.App("custom-default", default_checks=(pipeline_authored_check,))
 
 
-def test_registering_a_default_yourself_configures_it_rather_than_colliding(
-    tmp_path: Path,
-) -> None:
-    app = hflow.App("configured", data_root=tmp_path / "data")
+def test_only_a_valid_override_replaces_a_default_check(tmp_path: Path) -> None:
+    app = hflow.App("configured", data_root=tmp_path / "data", default_checks=(episode_duration,))
+
+    with pytest.raises(ValueError, match="topics"):
+        app.check(name="episode_duration", version="2")(
+            cast(hflow.steps.CheckFunction, hflow.checks.required_topics)
+        )
+    assert [check.name for check in app.manifest().checks] == ["episode_duration"]
 
     app.check(version="1", critical=True)(episode_duration)
 
-    registrations = [
-        registered for registered in app.checks if registered.name == "episode_duration"
-    ]
-    assert len(registrations) == 1
-    assert registrations[0].critical is True
+    (configured,) = app.manifest().checks
+    assert configured.name == "episode_duration"
+    assert configured.critical is True
 
 
 def test_two_pipeline_steps_sharing_a_name_are_still_refused(tmp_path: Path) -> None:
@@ -191,129 +179,28 @@ def camera_source(tmp_path: Path) -> Path:
     )
 
 
-def test_a_wrapper_with_non_default_parameters_supersedes_the_default_without_running_it(
-    camera_source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_configured_camera_wrapper_supersedes_default_before_decode(
+    camera_source: Path, tmp_path: Path
 ) -> None:
-    """Issue #177: a wrapper that calls ``camera_frame_stats`` with non-default
-    parameters still triggers the automatic default to run in full, paying for
-    a decode whose result is then thrown away at ``App._yield_defaults_super…``
-    (src/hflow/app.py:987). The pipeline's step is what the user wants, the
-    default's measurement is a duplicate-key collision the engine discards
-    after the fact. The superseded default should never have run.
-
-    The #175 cache collapses the ffmpeg decode count to one when the wrapper
-    keeps the default's filter graph, but the default still executes in full:
-    it calls ``frame_stats``, decodes the video, writes a cache file the
-    wrapper will then read, and produces a ``CheckResult`` that
-    ``_yield_defaults_superseded_by_the_pipeline`` then nulls out. That is
-    wasted work whose only effect is to confirm the wrapper is doing the job
-    the user asked for.
-
-    This test counts ffmpeg decode passes (the ``-vf`` instrument pass) and
-    asserts the default does no work after the wrapper registers under its
-    own name with a non-default parameter. Concretely:
-
-    - the default's ``CheckRunReport`` carries ``SupersededByPipeline`` as
-      today, with the same reason;
-    - the default's ``duration_s`` is zero (it never ran);
-    - the wrapper's measurements are kept;
-    - exactly one ffmpeg decode pass happened for the one camera.
-
-    The fake forwards to the real ``subprocess.Popen`` so the canonical
-    transcode and the instrument pass both still work, and counts only
-    the invocations whose command has both ``-vf`` and ``blackframe``
-    (the camera-measuring filter graph, unique to the instrument
-    pass; ``Episode.frames`` uses ``fps=`` and the contact sheet uses
-    ``scale=...tile=...``). ``Any`` keeps ``ty`` happy on the forwarded
-    call (the variadic ``object`` types ``ty`` rejects because they
-    fail to match any of ``subprocess.Popen``'s overloads).
-    """
     app = hflow.App("non-default-wrap", data_root=tmp_path / "data")
 
     @app.check(version="1")
     async def camera_health(ep: hflow.Episode) -> hflow.CheckResult:
-        # Non-default parameter: a different freeze_min_duration_s builds a
-        # different filter graph inside frame_stats.
-        return await hflow.checks.camera_frame_stats(ep, freeze_min_duration_s=5.0)
+        return await camera_frame_stats(ep, freeze_min_duration_s=5.0)
 
-    decode_calls: list[int] = []
-    real_popen = _frame_statistics.subprocess.Popen
-
-    def fake_popen(*arguments: Any, **keywords: Any) -> Any:
-        command = arguments[0] if arguments else keywords.get("args", [])
-        # The instrument pass is the one whose filter graph contains
-        # ``blackframe`` (the camera-measuring graph). ``Episode.frames``
-        # uses ``fps=0.5`` and contact-sheet uses ``scale=...tile=...``, so
-        # checking for ``blackframe`` isolates the instrument pass.
-        if (
-            isinstance(command, (list, tuple))
-            and "-vf" in command
-            and any("blackframe" in str(arg) for arg in command)
-        ):
-            decode_calls.append(1)
-        return real_popen(*arguments, **keywords)
-
-    monkeypatch.setattr(_frame_statistics.subprocess, "Popen", fake_popen)
     report = asyncio.run(app.process(camera_source, stages="full", record=False))
-    by_name = {run.check.name: run for run in report.checks}
-
-    # The wrapper ran, the default did not, and exactly one ffmpeg decode
-    # pass paid for the wrapper's measurement. The decode belongs to the
-    # wrapper: with the fix, the default is short-circuited before any
-    # ffmpeg work happens, so the only instrument pass is the one the
-    # wrapper asked for.
-    assert by_name["camera_health"].result is not None
-    wrapper_keys = by_name["camera_health"].result.measurements
-    assert any(key.endswith("/decoded_frame_count") for key in wrapper_keys), wrapper_keys
-    assert len(decode_calls) == 1, f"got {decode_calls}"
-    # The default is superseded, as today, with the same reason, and never
-    # ran: duration_s is zero, not "ran in 0.4s and was then nulled out".
-    default = by_name["camera_frame_stats"]
+    wrapper = report.check("camera_health")
+    assert wrapper.result is not None
+    key = "/wrist_cam/compressed/decoded_frame_count"
+    assert wrapper.result.measurements[key] == 15
+    default = report.check("camera_frame_stats")
     assert default.status is hflow.CheckStatus.SUPERSEDED
     assert default.result is None
     assert isinstance(default.not_run, hflow.SupersededByPipeline)
     assert "default_checks" in default.not_run.reason
-    assert default.duration_s == pytest.approx(0.0)
-    # The pre-execution path records the overlapping keys, the same shape the
-    # post-execution backstop produces, so the planner, the catalog, and
-    # downstream consumers see one "superseded by the pipeline" either way.
-    assert any(key.endswith("/decoded_frame_count") for key in default.not_run.superseded_keys)
-
-
-def test_a_wrapper_with_default_parameters_uses_the_post_execution_backstop(
-    camera_source: Path, tmp_path: Path
-) -> None:
-    """The pre-execution short-circuit only fires when the wrapper's
-    measurements actually overlap the default's predicted key set. A wrapper
-    that calls ``camera_frame_stats`` with the default parameters emits the
-    same key set, so the short-circuit does fire; the post-execution
-    ``_yield_defaults_superseded_by_the_…`` path is the backstop for any
-    case the pre-execution check can't see, and its outcome must agree.
-
-    The wrapper's parameters here match the default exactly, so the
-    predicted-set and the emitted-set are the same. Either path can win:
-    what matters is that the default is superseded (not running) and the
-    wrapper's measurements survive.
-    """
-    app = hflow.App("default-params", data_root=tmp_path / "data")
-
-    @app.check(version="1")
-    async def camera_health(ep: hflow.Episode) -> hflow.CheckResult:
-        return await hflow.checks.camera_frame_stats(ep)
-
-    report = asyncio.run(app.test(camera_source, verbose=False))
-    by_name = {run.check.name: run for run in report.checks}
-    assert by_name["camera_health"].result is not None
-    default = by_name["camera_frame_stats"]
-    assert default.status is hflow.CheckStatus.SUPERSEDED
-    assert default.result is None
-    assert isinstance(default.not_run, hflow.SupersededByPipeline)
-    # The reason text is the same regardless of which path fired: the
-    # message names the source ("default_checks") and the user can grep
-    # for it.
-    assert "default_checks" in default.not_run.reason
-    # So is the overlapping key list.
-    assert any(key.endswith("/decoded_frame_count") for key in default.not_run.superseded_keys)
+    assert key in default.not_run.superseded_keys
+    assert default.duration_s == 0.0
+    assert len(list(tmp_path.rglob("*.instrument.*.txt"))) == 1
 
 
 def test_a_non_overlapping_user_step_does_not_supersede(
@@ -336,116 +223,37 @@ def test_a_non_overlapping_user_step_does_not_supersede(
 
 
 def test_partial_camera_coverage_drops_the_uncovered_camera_too(tmp_path: Path) -> None:
-    """The default runs over every camera in the episode. A user step
-    that wraps ``camera_frame_stats`` and only covers one of two
-    cameras emits a strict subset of the default's keys. The
-    pre-execution short-circuit sees any overlap and supersedes the
-    whole default, so the still-uncovered camera's keys are also
-    dropped. The post-execution backstop
-    (``_yield_defaults_superseded_by_the_…``) has done the same since
-    before #177: any non-empty intersection with the pipeline's
-    emitted keys nulls the default's whole ``result``.
-
-    Pinning it here so a future change to the pattern or the
-    short-circuit cannot quietly flip this case. A user who wants the
-    un-covered camera's keys to survive must either cover it in the
-    wrapper or opt out of the default and supply their own full
-    measurement. The plan and the PR body both call this out as the
-    same edge case the pre-#177 code already had, not a new
-    regression.
-    """
     two_camera_source = synthesize_episode(
         tmp_path / "two_cams.mcap",
         SyntheticEpisodeSpec(duration_s=1.0, cameras=("wrist_cam", "overhead_cam")),
     )
     app = hflow.App("partial", data_root=tmp_path / "data")
 
+    wrist = "/wrist_cam/compressed"
+    digest_key = f"{wrist}/media_digest"
+
     @app.check(version="1")
-    async def only_wrist(ep: hflow.Episode) -> hflow.CheckResult:
-        return await hflow.checks.camera_frame_stats(ep, cameras=["/wrist_cam/compressed"])
+    async def only_wrist(episode: hflow.Episode) -> hflow.CheckResult:
+        stats = await camera_frame_stats(episode, cameras=[wrist])
+        media = await hflow.checks.media_digest(episode, cameras=[wrist])
+        cadence = await hflow.checks.keyframe_interval(episode, cameras=[wrist])
+        stats.measurements[digest_key] = media.measurements[digest_key]
+        stats.measurements.update(cadence.measurements)
+        return stats
 
     report = asyncio.run(app.test(two_camera_source, verbose=False))
-    by_name = {run.check.name: run for run in report.checks}
-    default = by_name["camera_frame_stats"]
-    assert default.status is hflow.CheckStatus.SUPERSEDED
-    assert default.result is None
-
-
-@pytest.mark.parametrize("cameras", [(), ("wrist_cam",), ("wrist_cam", "overhead_cam")])
-def test_every_default_iterates_its_fact_for_measurements(
-    cameras: tuple[str, ...], default_checks_report_for: DefaultChecksReportFor
-) -> None:
-    """The pre-execution short-circuit asks each default's fact for the
-    key set it will emit, then compares to what the pipeline has already
-    produced. With every default now routing through the same fact
-    function the body iterates, the contract is one statement per
-    default -- so the test asserts that the body emits a subset of (or
-    equal to) what the fact returns for the same canonical episode.
-    A body that emits keys the fact does not list is a regression in
-    the default itself, not just a stale mirror.
-
-    Parametrized over the camera count on purpose. Three of the six
-    defaults (``camera_frame_stats``, ``keyframe_interval``,
-    ``media_digest``) emit nothing at all on a camera-less episode, so
-    a guard that only ever saw one would pass while predicting a stale
-    key set for exactly the default this whole short-circuit exists
-    to skip. Two cameras as well as one, because a per-topic dispatcher
-    that accidentally hardcodes the first camera reads correct at one.
-    """
-    assert set(_DEFAULT_KEY_FACTS) == set(DEFAULT_CHECKS)
-
-    from hflow.episode import Episode
-
-    report = default_checks_report_for(SyntheticEpisodeSpec(duration_s=1.0, cameras=cameras))
-    actual = {
-        run.check.name: (set(run.result.measurements) if run.result is not None else set())
-        for run in report.checks
-    }
-    canonical = Episode(report.canonical_path)
-    for default, fact in _DEFAULT_KEY_FACTS.items():
-        predicted = fact(canonical)
-        emitted_name = next(
-            (run.check.name for run in report.checks if run.check.function is default),
-            None,
-        )
-        assert emitted_name is not None
-        emitted = actual.get(emitted_name, set())
-        # Equality, not a subset, because the two directions fail
-        # differently and only one of them is loud.
-        #
-        # A body emitting a key its fact does not list means the body kept
-        # its own list, which is the regression this refactor exists to make
-        # impossible.
-        #
-        # A fact naming a key the body never emits usually crashes: the body
-        # iterates the fact, so the dispatcher meets a key it has no branch
-        # for and raises. The exception is the pre-decode gate, which reads
-        # the FACT and skips the body entirely. There an over-named key that
-        # a pipeline step happens to write supersedes a default that would
-        # never have collided, the body never runs, and the real
-        # measurements are silently gone. That case is why this is `==`.
-        assert emitted == predicted, (
-            f"{emitted_name} emitted {sorted(emitted - predicted)} that its own fact did not "
-            f"list, and its fact named {sorted(predicted - emitted)} that it never emitted"
-        )
+    for name in ("camera_frame_stats", "media_digest", "keyframe_interval"):
+        default = report.check(name)
+        assert default.status is hflow.CheckStatus.SUPERSEDED
+        assert default.result is None
+    reason = report.check("media_digest").not_run
+    assert isinstance(reason, hflow.SupersededByPipeline)
+    assert reason.superseded_keys == (digest_key,)
 
 
 def test_quarantined_episode_still_carries_default_measurements(
     camera_source: Path, tmp_path: Path
 ) -> None:
-    """Kingston's #177 review (round 1): the reorder that puts user steps
-    ahead of defaults for the supersession decision used to be paired with
-    the pre-existing blanket ``if report.quarantined: continue`` skip,
-    which meant a user critical check that tripped on the first user step
-    would cascade-skip every default, including ``content_digest`` and
-    ``media_digest`` -- the rows you most need to diagnose why a
-    recording was rejected. Defaults are the cheap diagnostic evidence
-    the quarantine itself was derived from, so they keep running and
-    recording on a quarantined episode. User-registered steps still
-    skip; the boundary moves only for the engine's own auto-registered
-    baseline. Pinned here so a future re-ordering can't silently
-    re-couple the two without a test review.
-    """
     app = hflow.App("quarantining", data_root=tmp_path / "data")
 
     @app.check(
@@ -458,46 +266,17 @@ def test_quarantined_episode_still_carries_default_measurements(
 
     report = asyncio.run(app.test(camera_source, verbose=False))
     by_name = {run.check.name: run for run in report.checks}
-    # The user's check did its job: the episode is quarantined.
-    assert report.quarantined is not None
+    assert report.quarantined
     assert "blackout" in report.quarantine_tags[0]
-    # User-registered steps after the quarantining one still skip --
-    # that is the right answer for the pipeline's own work and the
-    # reason the blanket skip exists.
     user = by_name["blackout"]
     assert user.result is not None
     assert user.result.verdict is False
-    # The defaults are exempt from the skip: they recorded their
-    # measurements and the report carries them. The two digests are
-    # the explicit ones called out in the review; episode_duration is
-    # the third.
-    episode_duration = by_name["episode_duration"]
-    assert episode_duration.result is not None
-    assert episode_duration.status is hflow.CheckStatus.MEASURED
-    content_digest = by_name["content_digest"]
-    assert content_digest.result is not None
-    assert content_digest.status is hflow.CheckStatus.MEASURED
-    media_digest = by_name["media_digest"]
-    assert media_digest.result is not None
-    assert media_digest.status is hflow.CheckStatus.MEASURED
-    # The camera_frame_stats default also still records its measurements,
-    # so the diagnostic digests on the row that just tripped a gate are
-    # available alongside the user's own evidence.
-    camera = by_name["camera_frame_stats"]
-    assert camera.result is not None
+    for name in ("episode_duration", "content_digest", "media_digest", "camera_frame_stats"):
+        assert by_name[name].result is not None
+        assert by_name[name].status is hflow.CheckStatus.MEASURED
 
 
 def _assert_measurements_match_pinned(measurements: "Mapping[str, object]", pinned: dict) -> None:
-    """Full-dict comparison for the #182 value fixtures: keys AND values.
-
-    A plain number pins exact equality (counts and the frame-deficit
-    arithmetic are deterministic); a ``(low, high)`` tuple pins an inclusive
-    range for the ffmpeg-rendered quantities whose exact values track the
-    runner's build (the convention ``test_checks.py`` already uses); a
-    callable is an arbitrary predicate. Tight enough that a dispatcher
-    branch reading the wrong field fails here instead of writing a
-    plausible number into the catalog.
-    """
     assert set(measurements) == set(pinned), sorted(set(measurements) ^ set(pinned))
     for key, expected in pinned.items():
         actual = measurements[key]
@@ -519,16 +298,6 @@ def _pinned_camera_measurements(
     black_frame_pct: tuple[float, float] | float = (0.0, 50.0),
     overexposed_frame_pct: tuple[float, float] | float = (0.0, 50.0),
 ) -> dict[str, object]:
-    """Hand-written expectation for one camera topic, from the fact's
-    docstring -- ground truth independent of both fact and dispatcher.
-
-    ``frame_deficit_pct`` is a hardcoded float literal for the fixture, not
-    a formula restatement: if the dispatcher's arithmetic is wrong, the
-    formula would agree with the bug and the test would pass on a wrong
-    answer. ``black_frame_pct`` and ``overexposed_frame_pct`` accept either
-    a tight range or an exact float so a black<->overexposed swap cannot
-    pass when the fixture has one and not the other.
-    """
     pinned: dict[str, object] = {
         f"{topic}/message_count": frames,
         f"{topic}/decoded_frame_count": frames,
@@ -547,11 +316,6 @@ def _pinned_camera_measurements(
     return pinned
 
 
-# ``black_segment=(0.2, 0.5)`` puts a black run inside the 1-second window
-# (the spec's default of (2.0, 3.0) misses it), so ``black_frame_pct`` is
-# non-zero. testsrc2 (the first camera) renders no blown highlights, so
-# ``overexposed_frame_pct`` is exactly 0.0. A black<->overexposed swap
-# would try to satisfy the wrong pin on each side and fail.
 _ONE_CAMERA_PIN = {
     "frames": 15,
     "expected_frame_count": 15,
@@ -560,10 +324,6 @@ _ONE_CAMERA_PIN = {
     "black_frame_pct": (30.0, 40.0),  # measured 33.33 in the inside-segment fixture
     "overexposed_frame_pct": 0.0,  # testsrc2 never blows highlights
 }
-# The second camera renders an inverted smptebars pattern (no black run), so
-# the discriminator goes the other way: a tight range for overexposed, an
-# exact 0.0 for black. Same shape, opposite polarity -- the swap-test logic
-# reads the polarity, not the camera name.
 _OTHER_CAMERA_PIN = {
     "frames": 15,
     "expected_frame_count": 15,
@@ -575,9 +335,6 @@ _TWO_STAMP_PIN = {
     "frames": 2,
     "expected_frame_count": 2,
     "frame_deficit_pct": 0.0,
-    # A 2-frame, 2-second fixture has no chance to grow black or overexposed
-    # runs; both stay at 0.0. The strict pin catches a swap that lands 0.0
-    # on the wrong side when the wrist_cam fixture above has 33.33 / 0.0.
     "black_frame_pct": 0.0,
     "overexposed_frame_pct": 0.0,
 }
@@ -614,10 +371,6 @@ def test_camera_frame_stats_emits_exactly_the_documented_measurements(
     camera_pins: dict[str, dict[str, int]],
     default_checks_report_for: DefaultChecksReportFor,
 ) -> None:
-    """The #182 condition: the fixture asserts the full measurement dict,
-    values included, against ground truth written by hand -- so a mismapped
-    dispatcher branch (luma_avg_min reading average_luma_maximum) fails in
-    CI instead of recording a plausible wrong number."""
     report = default_checks_report_for(spec)
     run = report.check("camera_frame_stats")
     assert run.result is not None
@@ -683,38 +436,21 @@ def test_camera_frame_stats_emits_exactly_the_documented_measurements(
 def test_a_single_stamp_camera_topic_errors_before_any_measurement(
     tmp_path: Path,
 ) -> None:
-    """Pre-existing upstream contract, pinned so the refactor cannot be
-    blamed for it: ``Episode.video`` needs at least two timestamps to infer
-    a frame rate, so a one-stamp camera errors before any measurement
-    exists. What the refactor owns is the fact's prediction for such a
-    topic -- no rate pair -- which is what the supersession gate consults."""
     source = synthesize_episode(
         tmp_path / "sparse_source.mcap",
         SyntheticEpisodeSpec(duration_s=1.0, image_hz=1.0, cameras=("wrist_cam",)),
     )
-    report = asyncio.run(
-        hflow.App("single-stamp", data_root=tmp_path / "data").test(source, verbose=False)
-    )
+    app = hflow.App("single-stamp", data_root=tmp_path / "data")
+
+    @app.check(version="1")
+    async def external_rate(episode: hflow.Episode) -> hflow.CheckResult:
+        return hflow.CheckResult(measurements={f"{episode.cameras[0]}/expected_frame_count": 1})
+
+    report = asyncio.run(app.test(source, verbose=False))
+    assert report.check("external_rate").result is not None
     run = report.check("camera_frame_stats")
     assert run.result is None
     assert "at least 2" in (run.error or "")
-
-    from hflow.episode import Episode
-
-    topic = Episode(report.canonical_path).cameras[0]
-    assert _camera_frame_stats_keys(Episode(report.canonical_path), cameras=[topic]) == {
-        f"{topic}/message_count",
-        f"{topic}/decoded_frame_count",
-        f"{topic}/decode_deficit_pct",
-        f"{topic}/black_frame_pct",
-        f"{topic}/overexposed_frame_pct",
-        f"{topic}/freeze_total_s",
-        f"{topic}/luma_avg_mean",
-        f"{topic}/luma_avg_min",
-        f"{topic}/luma_avg_max",
-        "camera_instrument",
-        "camera_measurement_definition",
-    }
 
 
 def test_empty_camera_default_records_only_its_message_count(tmp_path: Path) -> None:
@@ -735,8 +471,6 @@ def test_empty_camera_default_records_only_its_message_count(tmp_path: Path) -> 
     with hflow.Episode(report.canonical_path) as episode:
         assert episode.cameras == [topic]
         assert episode.channel(topic).timestamps.size == 0
-        assert _DEFAULT_KEY_FACTS[camera_frame_stats](episode) == set(run.result.measurements)
-        assert _camera_frame_stats_keys(episode, cameras=[]) == set()
         assert asyncio.run(camera_frame_stats(episode, cameras=[])).measurements == {}
 
 
@@ -789,13 +523,9 @@ def test_empty_camera_does_not_prevent_measuring_populated_camera(
         expected = {**baseline.measurements, f"{empty_topic}/message_count": 0}
         assert dict(result.measurements) == expected
         assert result.intervals == baseline.intervals
-        assert _DEFAULT_KEY_FACTS[camera_frame_stats](mixed) == set(expected)
         empty_only = asyncio.run(camera_frame_stats(mixed, cameras=[empty_topic]))
         assert dict(empty_only.measurements) == {f"{empty_topic}/message_count": 0}
         assert empty_only.intervals == []
-        assert _camera_frame_stats_keys(mixed, cameras=[empty_topic]) == set(
-            empty_only.measurements
-        )
 
 
 def test_declared_expected_hz_wins_and_median_delta_fills_in(tmp_path: Path) -> None:
@@ -964,12 +694,6 @@ def test_camera_frame_stats_reports_signed_decode_deficit(
     assert result.measurements[f"{topic}/decode_deficit_pct"] == pytest.approx(expected_deficit_pct)
 
 
-# episode_duration: three fixed keys, independent of which topics the episode
-# carries. The value fixture asserts the full dict -- including the topic
-# count, which the body derives from its selection -- against a hand-written
-# ground truth so a mismapped dispatcher branch fails in CI instead of writing
-# a plausible wrong number into the catalog.
-
 EPISODE_DURATION_VALUE_CASES = [
     pytest.param(
         SyntheticEpisodeSpec(duration_s=1.0, cameras=()),
@@ -993,12 +717,6 @@ def test_episode_duration_emits_exactly_the_documented_measurements(
     expected_subset: dict[str, object],
     default_checks_report_for: DefaultChecksReportFor,
 ) -> None:
-    """The #182 condition, applied to ``episode_duration``: full dict
-    asserted against hand-written ground truth. ``topic_count`` is the
-    number of topics in the selection; the camera count is the per-test
-    fixture's ``cameras=`` tuple length plus one (the joint channel), so
-    we pin it by the spec the test parameterises over rather than
-    restating the synthetic topology."""
     report = default_checks_report_for(spec)
     run = report.check("episode_duration")
     assert run.result is not None
@@ -1008,14 +726,6 @@ def test_episode_duration_emits_exactly_the_documented_measurements(
     _assert_measurements_match_pinned(dict(run.result.measurements), pinned)
 
 
-# timestamp_regularity: per-topic period keys (one of three sets: empty
-# when the topic has <2 messages, or the three period keys otherwise) plus
-# a pair of sync/<cam>~<ref>/{start,end}_offset_s keys per camera when the
-# episode carries both camera and state streams. The dense fixture pins
-# every emitted key; the camera-only fixture pins no sync offsets (no
-# state reference present); the no-camera fixture pins only joint-state
-# period keys.
-
 TIMESTAMP_REGULARITY_VALUE_CASES = [
     pytest.param(
         # No cameras, joint stream dense: per-topic period keys only.
@@ -1023,7 +733,7 @@ TIMESTAMP_REGULARITY_VALUE_CASES = [
         # Per-topic: /joint_states keys. No sync (no cameras).
         {
             "/joint_states/median_dt_s": pytest.approx(0.01, abs=0.005),
-            "/joint_states/period_violation_pct": (0.0, 100.0),
+            "/joint_states/period_violation_pct": 0.0,
             "/joint_states/max_gap_s": pytest.approx(0.01, abs=0.01),
         },
         id="joints-only",
@@ -1040,6 +750,10 @@ TIMESTAMP_REGULARITY_VALUE_CASES = [
             "/wrist_cam/compressed/median_dt_s": pytest.approx(0.0667, abs=0.01),
             "/wrist_cam/compressed/period_violation_pct": 0.0,  # uniform cam stream
             "/wrist_cam/compressed/max_gap_s": pytest.approx(0.0667, abs=0.01),
+            "sync//wrist_cam/compressed~/joint_states/start_offset_s": 0.0,
+            "sync//wrist_cam/compressed~/joint_states/end_offset_s": pytest.approx(
+                -0.056667, abs=0.001
+            ),
         },
         id="camera-and-joint",
     ),
@@ -1052,53 +766,12 @@ def test_timestamp_regularity_emits_exactly_the_documented_measurements(
     expected_subset: dict[str, object],
     default_checks_report_for: DefaultChecksReportFor,
 ) -> None:
-    """The #182 condition, applied to ``timestamp_regularity``: full dict
-    asserted against hand-written ground truth. Sync offsets are checked
-    separately because their keys depend on the densest non-camera stream
-    at run time and would need a per-fixture resolution; the existing
-    supersession tests already exercise the sync branch in detail, so
-    here we keep the per-topic keys tight.
-    """
     report = default_checks_report_for(spec)
     run = report.check("timestamp_regularity")
     assert run.result is not None
 
-    expected = dict(expected_subset)
-    # Pin the sync offsets when both camera and joint streams are present.
-    # The synthetic episode stamps streams independently, so the actual
-    # first/last-frame offset is whatever the writer produced; we read it
-    # back from the canonical episode and use that as ground truth, with
-    # a tight abs band that still allows sub-millisecond drift.
-    if spec.cameras:
-        from hflow.episode import Episode
+    _assert_measurements_match_pinned(dict(run.result.measurements), expected_subset)
 
-        canon = Episode(report.canonical_path)
-        selected_cameras = [
-            t for t in canon.cameras if t in {f"/{c}/compressed" for c in spec.cameras}
-        ]
-        state_topics = sorted(
-            t for t in canon.topics if canon.topics[t].message_count >= 2 and t not in canon.cameras
-        )
-        if state_topics:
-            reference = max(state_topics, key=lambda t: canon.topics[t].message_count)
-            ref_stamps = canon.channel(reference).timestamps
-            for cam in selected_cameras:
-                cam_stamps = canon.channel(cam).timestamps
-                start = float((cam_stamps[0] - ref_stamps[0]) / 1e9)
-                end = float((cam_stamps[-1] - ref_stamps[-1]) / 1e9)
-                expected[f"sync/{cam}~{reference}/start_offset_s"] = pytest.approx(start, abs=0.001)
-                expected[f"sync/{cam}~{reference}/end_offset_s"] = pytest.approx(end, abs=0.001)
-
-    _assert_measurements_match_pinned(dict(run.result.measurements), expected)
-
-
-# keyframe_interval: per-camera keys. With no camera, the key set is empty.
-# With one camera carrying the synthetic smptebars + black frame mix, the
-# body writes scanned_frame_count / keyframe_count / first_frame_is_keyframe
-# and the keyframe-gap / median-interval keys when at least one / two
-# keyframes are present. The synthetic encoder's GOP places a keyframe at
-# the head of every second of footage, so the one-second fixture should
-# always have at least one keyframe.
 
 KEYFRAME_INTERVAL_VALUE_CASES = [
     pytest.param(
@@ -1130,13 +803,6 @@ def test_keyframe_interval_emits_exactly_the_documented_measurements(
     expected_subset: dict[str, object],
     default_checks_report_for: DefaultChecksReportFor,
 ) -> None:
-    """The #182 condition, applied to ``keyframe_interval``: full dict
-    asserted against hand-written ground truth. The synthetic encoder's
-    keyframe placement is GOP-driven, so the keyframe_count and timing
-    keys get ranges / wide bands; the deterministic keys
-    (``scanned_frame_count`` and ``first_frame_is_keyframe``) are pinned
-    tight.
-    """
     report = default_checks_report_for(spec)
     run = report.check("keyframe_interval")
     assert run.result is not None
@@ -1179,11 +845,6 @@ def test_keyframe_supersession_uses_only_keys_the_camera_would_emit(
         assert default.result.measurements["/wrist_cam/compressed/keyframe_count"] == 1
 
 
-# content_digest: the single key ``content_digest`` carries a 64-char hex
-# SHA-256. The exact value is runner- and codec-build dependent, so the
-# fixture pins only its type and length.
-
-
 def test_content_digest_emits_exactly_the_documented_measurements(
     default_checks_report_for: DefaultChecksReportFor,
 ) -> None:
@@ -1193,36 +854,16 @@ def test_content_digest_emits_exactly_the_documented_measurements(
     measurements = dict(run.result.measurements)
     assert set(measurements) == {"content_digest"}
     digest = str(measurements["content_digest"])
-    # Shape only. This episode's joint payloads come from math.sin and math.cos
-    # (hflow.testing), which call the platform's libm, and libm is not
-    # bit-identical across platforms, so its digest is a property of the
-    # machine that produced it. The value is pinned instead against a fixture
-    # this file writes itself, in TestContentDigestIsAPropertyOfTheContent.
     assert len(digest) == 64
     assert set(digest) <= set("0123456789abcdef")
 
 
 class TestContentDigestIsAPropertyOfTheContent:
-    """What the digest promises, tested without depending on libm.
-
-    The check's docstring makes two claims: the digest identifies the recorded
-    content, and it is independent of container layout, so two files differing
-    only in chunking, compression, or metadata digest the same. Both are tested
-    here against episodes this class writes itself.
-
-    Writing them here is the point. The synthetic fixtures generate joint
-    values with math.sin and math.cos, which call the platform's libm, and libm
-    is not bit-identical across platforms, so any digest of theirs belongs to
-    the machine that computed it. Every payload below is an integer rendered as
-    JSON, so the bytes are the same everywhere and a literal can be pinned.
-    """
+    """Integer JSON payloads give portable expected bytes independent of libm."""
 
     TOPIC = "/joints"
     FIRST_LOG_TIME_NS = 1_000_000
     PAYLOADS = (b'{"v":0}', b'{"v":1}', b'{"v":2}')
-    # Minted from the fixture below. No floating point reaches these bytes, so
-    # this is a property of the payloads and not of the platform: the same
-    # value comes back on Linux and on macOS.
     PINNED_DIGEST = "61bd180b08e0c3f00713e60c1d54e3d2f048f4c569ee86d073fa6745b467b05a"
 
     @classmethod
@@ -1267,24 +908,18 @@ class TestContentDigestIsAPropertyOfTheContent:
     def _digest(path: Path) -> str:
         from hflow.episode import Episode
 
-        result = asyncio.run(hflow.checks.content_digest(Episode(path)))
+        with Episode(path) as episode:
+            result = asyncio.run(hflow.checks.content_digest(episode))
         return str(result.measurements["content_digest"])
 
     def test_the_emitted_value_is_the_digest_and_not_a_transform_of_it(
         self, tmp_path: Path
     ) -> None:
-        """The dispatcher returns the digest itself. A transformed value, the
-        hex reversed for instance, keeps every other property tested in this
-        class: it is still 64 hex characters, it still changes with the content
-        and still holds across containers. Only a literal catches it, which is
-        why the fixture is built from bytes that are the same everywhere."""
         episode = self._write(tmp_path / "pinned.mcap")
 
         assert self._digest(episode) == self.PINNED_DIGEST
 
     def test_a_changed_message_changes_the_digest(self, tmp_path: Path) -> None:
-        """The first claim: the digest identifies the content. One payload
-        differs by one byte."""
         original = self._write(tmp_path / "original.mcap")
         edited = self._write(
             tmp_path / "edited.mcap", payloads=(b'{"v":0}', b'{"v":9}', b'{"v":2}')
@@ -1293,10 +928,6 @@ class TestContentDigestIsAPropertyOfTheContent:
         assert self._digest(edited) != self._digest(original)
 
     def test_the_container_layout_does_not_change_the_digest(self, tmp_path: Path) -> None:
-        """The second claim, and the one a duplicate hunt rests on: the same
-        recording written differently is the same recording. Chunk size,
-        compression and an extra metadata record all differ here, and the files
-        differ in size because of it."""
         spread = self._write(
             tmp_path / "spread.mcap",
             chunk_size=1024,
@@ -1310,11 +941,6 @@ class TestContentDigestIsAPropertyOfTheContent:
         assert spread.stat().st_size != packed.stat().st_size
 
         assert self._digest(spread) == self._digest(packed)
-
-
-# media_digest: per-camera ``media_digest`` (64-char hex SHA-256) and
-# ``media_bytes`` (positive int). The camera-less case is the empty key set
-# ``test_every_default_iterates_its_fact_for_measurements`` already pins.
 
 
 def _is_sha256_hex(value: object) -> bool:

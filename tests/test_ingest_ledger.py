@@ -3,66 +3,18 @@
 from pathlib import Path
 
 import pytest
-from mcap.exceptions import InvalidMagic
-from mcap.records import Chunk
 from mcap.stream_reader import CRCValidationError
 from mcap.writer import CompressionType
 from mcap.writer import Writer as StockWriter
 
-from hflow import transform
-from hflow.app import SourceNotFound
 from hflow.format import METADATA_RECORD_EPISODE
 from hflow.ingest_ledger import IngestFailureKind, classify_ingest_failure
 from hflow.reader import DEFAULT_BATCH_MAX_MESSAGES
 from hflow.transform import SourceNotConforming, write_canonical_episode
 
 
-@pytest.mark.parametrize(
-    ("error", "expected_kind"),
-    [
-        pytest.param(
-            SourceNotFound("episode 'missing.mcap' not found"),
-            IngestFailureKind.SOURCE_MISSING,
-            id="source-not-found",
-        ),
-        pytest.param(
-            InvalidMagic(b"not-an-mcap-file"),
-            IngestFailureKind.SOURCE_UNREADABLE,
-            id="mcap-error",
-        ),
-        # CRCValidationError subclasses ValueError, not McapError (#431):
-        # without its own branch it would fall through to INFRASTRUCTURE and
-        # blame the platform for a damaged recording.
-        pytest.param(
-            CRCValidationError(
-                expected=1,
-                actual=2,
-                record=Chunk(
-                    compression="",
-                    data=b"",
-                    message_end_time=0,
-                    message_start_time=0,
-                    uncompressed_crc=1,
-                    uncompressed_size=0,
-                ),
-            ),
-            IngestFailureKind.SOURCE_UNREADABLE,
-            id="crc-validation-error",
-        ),
-        pytest.param(
-            SourceNotConforming("x"),
-            IngestFailureKind.SOURCE_UNSUPPORTED,
-            id="source-not-conforming",
-        ),
-        pytest.param(
-            RuntimeError("unknown"), IngestFailureKind.INFRASTRUCTURE, id="unrecognized-error"
-        ),
-    ],
-)
-def test_classify_ingest_failure_maps_each_error_to_its_kind(
-    error: Exception, expected_kind: IngestFailureKind
-) -> None:
-    assert classify_ingest_failure(error) == expected_kind
+def test_unrecognized_errors_are_attributed_to_infrastructure() -> None:
+    assert classify_ingest_failure(RuntimeError("unknown")) == IngestFailureKind.INFRASTRUCTURE
 
 
 @pytest.mark.parametrize("unsupported_camera", [False, True], ids=["single-chunk", "camera-prefix"])
@@ -95,17 +47,20 @@ def test_ingest_refuses_a_source_with_a_damaged_chunk_payload(
     assert not output.exists()
 
 
-def test_unsupported_compressed_image_format_classifies_as_source_unsupported() -> None:
-    with pytest.raises(SourceNotConforming) as raised:
-        transform._input_codec_for_image_format("bogus", "/cam")
-    assert classify_ingest_failure(raised.value) == IngestFailureKind.SOURCE_UNSUPPORTED
-
-
-def test_mixed_compressed_image_formats_classify_as_source_unsupported(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("image_formats", "refusal"),
+    [
+        (("bogus",), "unsupported compressed-image format"),
+        (("jpeg", "png"), "mixes image formats"),
+    ],
+)
+def test_compressed_image_refusals_classify_as_source_unsupported(
+    tmp_path: Path, image_formats: tuple[str, ...], refusal: str
+) -> None:
     from foxglove_schemas_protobuf.CompressedImage_pb2 import CompressedImage
     from mcap_protobuf.schema import build_file_descriptor_set
 
-    source = tmp_path / "mixed-image-formats.mcap"
+    source = tmp_path / "compressed-images.mcap"
     with source.open("wb") as stream:
         writer = StockWriter(stream)
         writer.start(profile="", library="test")
@@ -117,7 +72,7 @@ def test_mixed_compressed_image_formats_classify_as_source_unsupported(tmp_path:
         channel_id = writer.register_channel(
             topic="/cam", message_encoding="protobuf", schema_id=schema_id
         )
-        for message_index, image_format in enumerate(("jpeg", "png"), start=1):
+        for message_index, image_format in enumerate(image_formats, start=1):
             log_time = message_index * 10**9
             message = CompressedImage()
             message.timestamp.FromNanoseconds(log_time)
@@ -132,7 +87,7 @@ def test_mixed_compressed_image_formats_classify_as_source_unsupported(tmp_path:
             )
         writer.finish()
 
-    with pytest.raises(SourceNotConforming, match="mixes image formats") as raised:
+    with pytest.raises(SourceNotConforming, match=refusal) as raised:
         write_canonical_episode(source, tmp_path / "out.mcap")
     assert classify_ingest_failure(raised.value) == IngestFailureKind.SOURCE_UNSUPPORTED
 

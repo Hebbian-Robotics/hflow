@@ -31,9 +31,10 @@ def spa_api(populated_workspace: PopulatedWorkspace, built_assets_directory: Pat
     return TestClient(create_app(settings))
 
 
-def test_placeholder_page_when_no_frontend_is_installed(api: TestClient) -> None:
+@pytest.mark.parametrize("path", ["/", "/episodes/abc123"])
+def test_placeholder_page_when_no_frontend_is_installed(api: TestClient, path: str) -> None:
     """No bundle is not an error: the API is the product, a UI is a client."""
-    response = api.get("/")
+    response = api.get(path)
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "No frontend bundle" in response.text
@@ -42,14 +43,9 @@ def test_placeholder_page_when_no_frontend_is_installed(api: TestClient) -> None
     assert "HFLOW_UI_ASSETS" in response.text  # how to serve your own
 
 
-def test_client_routes_get_the_placeholder_too(api: TestClient) -> None:
-    response = api.get("/episodes/some-episode-id")
-    assert response.status_code == 200
-    assert "text/html" in response.headers["content-type"]
-
-
-def test_index_is_served_at_the_root(spa_api: TestClient) -> None:
-    response = spa_api.get("/")
+@pytest.mark.parametrize("path", ["/", "/episodes/abc123"])
+def test_index_is_served_for_client_routes(spa_api: TestClient, path: str) -> None:
+    response = spa_api.get(path)
     assert response.status_code == 200
     assert "SPA INDEX" in response.text
 
@@ -58,12 +54,6 @@ def test_assets_are_served_by_path(spa_api: TestClient) -> None:
     response = spa_api.get("/assets/app.js")
     assert response.status_code == 200
     assert "console.log" in response.text
-
-
-def test_extensionless_paths_fall_back_to_index(spa_api: TestClient) -> None:
-    response = spa_api.get("/episodes/abc123")
-    assert response.status_code == 200
-    assert "SPA INDEX" in response.text
 
 
 def test_missing_asset_files_are_404_not_index(spa_api: TestClient) -> None:

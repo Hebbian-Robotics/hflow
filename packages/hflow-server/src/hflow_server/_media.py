@@ -21,19 +21,11 @@ from hflow.workspace import (
 )
 from hflow_server._settings import local_data_root_or_none
 
-# The layout directories a workspace's own files live under, owned by
-# hflow.workspace. Used to recognise a path recorded from another vantage of
-# this workspace (a container mount) and re-anchor it here.
 _WORKSPACE_LAYOUT_DIRECTORY_NAMES = frozenset(
     {EPISODES_DIRECTORY_NAME, CATALOG_DIRECTORY_NAME, TEST_RUNS_DIRECTORY_NAME}
 )
 
-# Media types inert enough to render inline in the browser: raster images and
-# common audio/video containers. Deliberately excludes text/html,
-# image/svg+xml, and application/xhtml+xml -- an active document served from
-# the UI's own origin runs script same-origin with this workspace's API and
-# could drive every endpoint it exposes (read the catalog, pin manifests,
-# trigger runs), so anything not on this list is forced to download.
+# Active documents served inline could run scripts on the workspace API's origin.
 _INLINE_SERVABLE_MEDIA_TYPES = frozenset(
     {
         "image/png",
@@ -59,9 +51,6 @@ _INLINE_SERVABLE_MEDIA_TYPES = frozenset(
     }
 )
 
-# Every byte-serving response carries these: no sniffing an octet-stream back
-# into an active type, and a policy that denies script/resource loads even if
-# a viewer opens the bytes directly.
 _HARDENING_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -69,14 +58,7 @@ _HARDENING_HEADERS = {
 
 
 class MediaResolutionError(HTTPException):
-    """One refusal to serve a catalog URI.
-
-    It IS the HTTP refusal rather than something a caller converts into one:
-    raised from anywhere under a route, FastAPI renders it with the status and
-    detail given here. It stays its own type so
-    :func:`is_uri_servable` can catch media refusals specifically, without also
-    swallowing an unrelated refusal raised nearby.
-    """
+    """Containment and availability refusals that is_uri_servable can recognize."""
 
 
 def _resolved_local_data_root(data_root: str) -> Path:
@@ -98,19 +80,8 @@ def _strictly_resolved(candidate: Path) -> Path | None:
 
 
 def _rebased_onto_this_workspace(recorded_path: Path, resolved_data_root: Path) -> Path | None:
-    """The same workspace-relative file, as THIS host addresses it.
+    """Translate a runtime mount path before applying the usual containment check."""
 
-    One workspace is reachable from several vantages: the Compose runtime
-    mounts the data root inside its containers, so a run executed there
-    catalogs ``/opt/airflow/data/episodes/<run>/media/x.jpg`` while the very
-    same bytes sit at ``<data root>/episodes/<run>/media/x.jpg`` here. A path
-    recorded from another vantage is not foreign data -- it is this
-    workspace, named differently -- so it is re-anchored at the first
-    workspace layout directory in it and re-checked exactly like any other
-    candidate. Containment is still enforced afterwards, so this only ever
-    resolves to files already inside the data root; it never widens what may
-    be served.
-    """
     for index, component in enumerate(recorded_path.parts):
         if component in _WORKSPACE_LAYOUT_DIRECTORY_NAMES:
             return resolved_data_root.joinpath(*recorded_path.parts[index:])
@@ -167,32 +138,17 @@ def is_uri_servable(uri: str, *, data_root: str) -> bool:
 def served_file_response(
     resolved_file: Path, *, attachment_filename: str | None = None
 ) -> FileResponse:
-    """Bytes served safely: an allowlisted inert media type renders inline;
-    anything else (or an explicit ``attachment_filename``) is downloaded as
-    opaque ``application/octet-stream``. Every response carries ``nosniff``
-    and a locked-down CSP, so a workspace file whose name ends in .html/.svg
-    can never execute as an active document on the UI's own origin.
-
-    Starlette's FileResponse handles Range requests where it can, and a plain
-    GET always works. Passing ``attachment_filename`` names the download
-    (manifest exports)."""
-    if attachment_filename is not None:
-        return FileResponse(
-            resolved_file,
-            media_type="application/octet-stream",
-            filename=attachment_filename,
-            headers=dict(_HARDENING_HEADERS),
-        )
-    guessed_type, _ = mimetypes.guess_type(resolved_file.name)
-    if guessed_type in _INLINE_SERVABLE_MEDIA_TYPES:
-        return FileResponse(
-            resolved_file, media_type=guessed_type, headers=dict(_HARDENING_HEADERS)
-        )
-    # Not a known-inert type: force a download so an .html/.svg/unknown file
-    # is never rendered as an active document on this origin.
+    """Only known inert media without an explicit download name can render inline."""
+    if attachment_filename is None:
+        guessed_type, _ = mimetypes.guess_type(resolved_file.name)
+        if guessed_type in _INLINE_SERVABLE_MEDIA_TYPES:
+            return FileResponse(
+                resolved_file, media_type=guessed_type, headers=dict(_HARDENING_HEADERS)
+            )
+        attachment_filename = resolved_file.name
     return FileResponse(
         resolved_file,
         media_type="application/octet-stream",
-        filename=resolved_file.name,
+        filename=attachment_filename,
         headers=dict(_HARDENING_HEADERS),
     )

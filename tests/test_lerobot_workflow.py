@@ -271,40 +271,10 @@ def test_workflow_end_to_end_on_small_fixture(tmp_path: Path, installed_fake_imp
     finally:
         conn_read.close()
 
-    # Clean-process verifier accepts the export.
-    verify_script = Path(__file__).resolve().parents[1] / "examples" / "lerobot" / "verify.py"
-    proc = subprocess.run(
-        [sys.executable, str(verify_script), str(data_dir / "v3"), "--expect", "0,1,2"],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "OK" in proc.stdout
-
 
 def test_workflow_runs_the_corpus_in_a_given_source_manifest(
-    tmp_path: Path, installed_fake_import: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, installed_fake_import: Path
 ) -> None:
-    fake_import = workflow.hflow.import_lerobot_dataset
-    imported: list[int | None] = []
-
-    def _recording_import(
-        dataset_repo: str,
-        revision: str,
-        output_dir: Path,
-        episode_index: int | None = None,
-        camera_keys: tuple[str, ...] = (),
-    ) -> list[str]:
-        imported.append(episode_index)
-        return fake_import(
-            dataset_repo=dataset_repo,
-            revision=revision,
-            output_dir=output_dir,
-            episode_index=episode_index,
-            camera_keys=camera_keys,
-        )
-
-    monkeypatch.setattr(workflow.hflow, "import_lerobot_dataset", _recording_import)
     source_manifest = tmp_path / "other-corpus.json"
     source_manifest.write_text(json.dumps({**FIXTURE_MANIFEST, "episodes": [0, 2]}))
 
@@ -312,9 +282,8 @@ def test_workflow_runs_the_corpus_in_a_given_source_manifest(
     assert (
         workflow.main(["--data-dir", str(data_dir), "--source-manifest", str(source_manifest)]) == 0
     )
-    # The import step runs first, one call per listed episode; the export step's own
-    # importer calls come after it.
-    assert imported[:2] == [0, 2]
+    provenance = json.loads((data_dir / "v3/export-provenance.json").read_text())
+    assert sorted(provenance["source_episode_indexes"]) == [0, 2]
 
 
 def test_verify_rejects_a_missing_reference(tmp_path: Path) -> None:
@@ -375,6 +344,14 @@ def test_verify_rejects_a_missing_reference(tmp_path: Path) -> None:
     assert ok.returncode == 0, ok.stderr
     assert "OK" in ok.stdout
 
+    mismatch = subprocess.run(
+        [sys.executable, str(verify_script), str(v3), "--expect", "0,1"],
+        capture_output=True,
+        text=True,
+    )
+    assert mismatch.returncode != 0
+    assert "declares 1 episodes, expected 2" in mismatch.stderr
+
     (v3 / "videos" / "camera.up" / "chunk-000" / "file-000.mp4").unlink()
     broken = subprocess.run(
         [sys.executable, str(verify_script), str(v3), "--expect", "0"],
@@ -382,11 +359,4 @@ def test_verify_rejects_a_missing_reference(tmp_path: Path) -> None:
         text=True,
     )
     assert broken.returncode != 0
-    assert "FAIL" in broken.stderr
-
-    mismatch = subprocess.run(
-        [sys.executable, str(verify_script), str(v3), "--expect", "0,1"],
-        capture_output=True,
-        text=True,
-    )
-    assert mismatch.returncode != 0
+    assert "references missing video" in broken.stderr

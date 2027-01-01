@@ -18,7 +18,7 @@ rather than a shared ``message_count``.
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 
 import numpy as np
 from hebbian_mcap import CompressedVideoCodec
@@ -66,28 +66,11 @@ from hflow.steps import (
     Threshold,
 )
 
-# Recommended camera-integrity thresholds over the keys `camera_frame_stats`
-# emits. Shipped as a VALUE, not a default: nothing gates until a pipeline
-# passes it to `@app.check(version="1", gate=...)`. Copy it with your own numbers to tune,
-# or build a Gate of your own.
-#
-# Deliberately no motion-smoothness clause. Smoothness metrics ship as flags
-# only, never a default reject rule -- Voxel51's audit found them scoring an
-# early-gripper-release defect BETTER than clean demos, so a shipped threshold
-# on one would reject the wrong episodes with our name on it. Nothing here
-# matches a key from `joint_discontinuity` or `idle_fraction`, and
-# `tests/test_gates.py` pins that.
-#
-# `*black_frame_pct` rather than `*/black_frame_pct`: the glob's `*` crosses
-# `/`, but a leading `*/` still requires one, and examples/egocentric emits the
-# key unprefixed. This form covers both shapes.
+# The glob must also match unprefixed keys. Motion metrics are diagnostic
+# only because a failed grasp can move more smoothly than a successful one.
 RECOMMENDED_CAMERA_INTEGRITY = Gate(
     accept_when=(
-        # Half the episode blind is a dead camera, not a matter of taste. The
-        # number the README, quickstart, and end-to-end camera gates all use.
         Threshold("*black_frame_pct", Comparison.AT_MOST, 50.0),
-        # Matches camera_frame_stats' own freeze_min_duration_s default, so the
-        # metric and the threshold agree on what counts as a freeze.
         Threshold("*freeze_total_s", Comparison.AT_MOST, 2.0),
     )
 )
@@ -132,12 +115,7 @@ def _joint_motion_profile(
     measurable = (deltas_s > 0) & finite_jump
     safe_deltas_s = np.where(deltas_s > 0, deltas_s, np.nan)
     velocities = np.abs(position_jumps) / safe_deltas_s[:, np.newaxis]
-    # The mask picks the measurable rows, and every measurable row is finite,
-    # so the per-step maximum is an ordinary max over those rows; unmeasurable
-    # rows stay NaN because they are exactly the rows not filled. np.nanmax
-    # here computed the same values but warned "All-NaN slice encountered" on
-    # every duplicate-stamped or NaN stream -- numpy noise aimed at precisely
-    # the users this profile exists to serve (#549 review).
+    # Reducing only valid rows avoids all-NaN warnings on duplicate stamps.
     per_step_max_speed = np.full(len(deltas_s), np.nan)
     if measurable.any():
         per_step_max_speed[measurable] = np.max(velocities[measurable], axis=1)
@@ -178,21 +156,6 @@ class _TimestampRegularitySync:
 def _timestamp_regularity_keys(
     episode: Episode, *, topics: Sequence[str] | None = None
 ) -> set[str]:
-    """The one statement of ``timestamp_regularity``'s measurement key set.
-
-    Per selected topic: ``period_sample_count`` when the topic has fewer
-    than two messages, else the three period keys
-    (``median_dt_s``/``period_violation_pct``/``max_gap_s``). Across all
-    selected topics: a pair of ``sync/<cam>~<ref>/{start,end}_offset_s``
-    keys per populated camera when the episode carries both camera and state
-    streams -- the densest populated non-camera stream is the reference. Empty camera
-    channels retain their per-topic sample count but have no sync offsets. Candidate state
-    streams with no timestamps are similarly ignored for sync reference. ``App``'s
-    pre-decode supersession consults this function through the routing
-    map, which only ever sees the automatic bare registration. The
-    selection rule mirrors the body's exactly: ``topics=`` is taken as
-    given, otherwise every topic with at least two messages (#182).
-    """
     selected, state_topics = _timestamp_regularity_resolve_selected(episode, topics)
     keys: set[str] = set()
     for topic in selected:
@@ -223,19 +186,6 @@ def _timestamp_regularity_value(
     sync: _TimestampRegularitySync,
     tolerance_s: float,
 ) -> MeasurementValue:
-    """The value of one measurement key from the resolved intermediates.
-
-    Raises on any key it does not recognise: an unbranched name means the
-    fact and the dispatcher disagree, and letting ``match`` fall through
-    to ``None`` would surface only as a null measurement under
-    ``record=True`` (#182). ``episode`` is needed for the sync dispatch
-    because the camera stamps are not on the per-topic struct.
-
-    Two key shapes:
-    - ``<topic>/<name>`` -- per-topic period keys
-    - ``sync/<cam>~<ref>/<name>`` -- cross-stream offsets; the rightmost
-      ``/`` divides the name, the rest is the camera~reference pair.
-    """
     if key.startswith("sync/"):
         cam_ref, _, name = key[len("sync/") :].rpartition("/")
         if name not in {"start_offset_s", "end_offset_s"}:
@@ -303,11 +253,6 @@ async def timestamp_regularity(
     capture needs the looser default here). Deltas beyond ``gap_factor``
     periods become labeled gap intervals. Cross-stream: start/end offsets of
     every populated camera stream against the densest populated non-camera stream.
-
-    The emitted key set is owned by :func:`_timestamp_regularity_keys`: this
-    body iterates that function's output and routes each key through
-    ``_timestamp_regularity_value``, so a key the fact does not name cannot
-    be emitted (#182).
     """
     return await run_blocking(
         _measure_timestamp_regularity,
@@ -380,13 +325,6 @@ def _measure_timestamp_regularity(
             reference_stamps_ns=None,
         )
 
-    # The fact is the single statement of what this default emits; when
-    # the caller passed ``topics=``, the fact runs the same selection
-    # rule and returns the exact key set the body should write. No
-    # post-hoc filter is needed: the fact and the body share selection
-    # and key set, so a key the fact names must have a dispatcher arm
-    # and a key no dispatcher arm handles will not be in the fact's
-    # output (#182).
     measurements: dict[str, MeasurementValue] = {
         key: _timestamp_regularity_value(episode, key, per_topic, sync, tolerance_s)
         for key in sorted(_timestamp_regularity_keys(episode, topics=topics))
@@ -477,25 +415,6 @@ def _measure_joint_discontinuity(
 
 
 def _camera_frame_stats_keys(episode: Episode, *, cameras: Sequence[str] | None = None) -> set[str]:
-    """The one statement of ``camera_frame_stats``' measurement key set.
-
-    The check's body iterates this function's output, so a key is emitted
-    exactly when it is named here -- there is no second list in production
-    code to fall out of sync with (#182). ``cameras=None`` resolves to
-    ``episode.cameras`` here exactly as it does in the body, so the fact and
-    the body can never disagree about what was selected. ``App``'s
-    pre-decode supersession consults this function through
-    ``_DEFAULT_KEY_FACTS``, which only ever sees the automatic bare
-    registration (a configured variant is a different function object and
-    takes the post-execution path), so the fact is always called with
-    default parameters.
-
-    Per topic: ``message_count`` always; the eight decoded-evidence keys only
-    for nonempty topics; ``expected_frame_count`` and ``frame_deficit_pct``
-    only with at least two timestamps and an increasing step. The two non-topic
-    keys, ``camera_instrument`` and ``camera_measurement_definition``, are
-    emitted only when at least one selected camera has messages to decode.
-    """
     selected = _resolve_selected_cameras(episode, cameras)
     keys: set[str] = set()
     has_nonempty_camera = False
@@ -529,13 +448,6 @@ def _camera_frame_stats_keys(episode: Episode, *, cameras: Sequence[str] | None 
 
 @dataclass(frozen=True)
 class _CameraIntermediates:
-    """Everything one camera key's value needs from its topic, computed once.
-
-    The instrument call is the expensive step (one ffmpeg decode per topic,
-    cached on disk across runs); one instance per topic keeps the key
-    dispatch at dict-lookup cost instead of re-decoding per key.
-    """
-
     stamps_ns: np.ndarray
     stats: CameraFrameSummary | VideoFrameStatistics
     # None below two messages or on non-advancing timestamps, mirroring the branches that need a rate.
@@ -566,18 +478,6 @@ def _camera_intermediates(
 def _camera_value(
     key: str, intermediates_by_topic: dict[str, _CameraIntermediates]
 ) -> MeasurementValue:
-    """The value of one measurement key from its topic's intermediates.
-
-    Raises on any key it does not recognise. The fact names the keys, so an
-    unbranched name means the fact and the dispatcher disagree, and letting
-    ``match`` fall through to ``None`` would surface only as a null value in
-    a run that used ``record=True`` (#182). A mismapped *field* returns a
-    plausible number and cannot crash -- the full-measurement fixtures in
-    ``tests/test_default_checks.py`` are what catch those.
-    """
-    # Parse from the right: topics are paths (``/wrist_cam/compressed``), so
-    # the topic prefix itself contains slashes and only the LAST separator
-    # divides topic from measurement name. A bare key has no slash at all.
     topic, sep, name = key.rpartition("/")
     if sep:
         if topic not in intermediates_by_topic:
@@ -672,12 +572,6 @@ async def camera_frame_stats(
     dark. Signal-quality measurements from the same decode pass -- coding
     range, exposure, impulse noise -- live in
     :func:`camera_signal_quality`.
-
-    The emitted key set is owned by :func:`_camera_frame_stats_keys`: this
-    body iterates that function's output and routes each key through
-    ``_camera_value``, so a key the fact does not name cannot be emitted.
-    The trade is one right-to-left key parse (``rpartition``) plus one dict
-    lookup per key on top of the ffmpeg decode each topic already pays (#182).
     """
     return await run_blocking(
         _measure_camera_frame_stats,
@@ -714,16 +608,11 @@ def _measure_camera_frame_stats(
     freeze_min_duration_s: float = 2.0,
     bright_luma_threshold: float = 235.0,
 ) -> CheckResult:
-    # Above selected_cameras so a bad threshold is refused on a camera-less
-    # episode too: guards inside the per-camera loop never fire there, which
-    # is what #445 found and #447 is about. Each message names the parameter
-    # as the signature spells it, never the internal settings field.
+    # Check the public parameters even when there are no cameras.
     require_int_in_range(black_frame_amount_pct, "black_frame_amount_pct", minimum=0, maximum=100)
     require_int_in_range(black_pixel_threshold, "black_pixel_threshold", minimum=0, maximum=255)
     require_finite_float(freeze_noise_db, "freeze_noise_db")
     require_positive_float(freeze_min_duration_s, "freeze_min_duration_s")
-    # A float, so it composes rather than mapping onto require_int_in_range:
-    # the helper owns finiteness and the bound stays here.
     require_finite_float(bright_luma_threshold, "bright_luma_threshold")
     if not 0 <= bright_luma_threshold <= 255:
         raise ValueError(f"bright_luma_threshold must be in [0, 255], got {bright_luma_threshold}")
@@ -855,13 +744,6 @@ def _measure_idle_fraction(
 def _timestamp_regularity_resolve_selected(
     episode: Episode, topics: Sequence[str] | None
 ) -> tuple[list[str], list[str]]:
-    """Return ``(selected_topics, candidate_state_topics)``.
-
-    The two pieces both the fact and the body walk; the fact only needs
-    the selected list, the body also needs the state topics to pick the
-    densest non-camera reference. Same selection rule, same partition --
-    one statement of "which topics the check ran over".
-    """
     infos = episode.topics
     selected = (
         list(topics)
@@ -877,30 +759,20 @@ def _timestamp_regularity_resolve_selected(
 
 
 def _resolve_selected_cameras(episode: Episode, cameras: Sequence[str] | None) -> list[str]:
-    """The cameras a check ran over: the caller's list, or every camera.
-
-    ``is not None`` rather than truthiness, and that is the whole reason this
-    is worth stating once. ``cameras=[]`` asks for no cameras and must select
-    none; ``cameras=None`` asks for the default and selects all of them.
-    Collapsing the two would silently turn nine checks into whole-episode
-    scans for a caller who passed an empty selection on purpose.
-    """
     return list(cameras) if cameras is not None else episode.cameras
 
 
 @dataclass(frozen=True)
-class _EpisodeDurationIntermediates:
-    """Everything one ``episode_duration`` key's value reads, computed once."""
-
+class _EpisodeDurationMeasurements:
     duration_s: float
     message_count_total: int
     topic_count: int
 
 
-def _episode_duration_intermediates(
+def _episode_duration_measurements(
     episode: Episode,
     topics: Sequence[str] | None,
-) -> _EpisodeDurationIntermediates:
+) -> _EpisodeDurationMeasurements:
     """Statistics select default topics. Actual log times supply all measurements."""
     infos = episode.topics
     multiplicities = Counter(
@@ -920,7 +792,7 @@ def _episode_duration_intermediates(
         first_ns, last_ns = int(stamps_ns[0]), int(stamps_ns[-1])
         start_ns = first_ns if start_ns is None else min(start_ns, first_ns)
         end_ns = last_ns if end_ns is None else max(end_ns, last_ns)
-    return _EpisodeDurationIntermediates(
+    return _EpisodeDurationMeasurements(
         duration_s=(end_ns - start_ns) / 1e9
         if start_ns is not None and end_ns is not None
         else 0.0,
@@ -929,36 +801,8 @@ def _episode_duration_intermediates(
     )
 
 
-def _episode_duration_value(
-    key: str, intermediates: _EpisodeDurationIntermediates
-) -> MeasurementValue:
-    """The value of one measurement key from the aggregated intermediates.
-
-    Raises on any key it does not recognise: an unbranched name means the
-    fact and the dispatcher disagree, and letting ``match`` fall through to
-    ``None`` would surface only as a null measurement under ``record=True``
-    (#182).
-    """
-    match key:
-        case "duration_s":
-            return intermediates.duration_s
-        case "message_count_total":
-            return intermediates.message_count_total
-        case "topic_count":
-            return intermediates.topic_count
-    raise ValueError(f"episode_duration has no branch for the key {key!r}")
-
-
 def _episode_duration_keys(_episode: Episode) -> set[str]:
-    """The one statement of ``episode_duration``'s measurement key set.
-
-    Three fixed keys, independent of which topics the episode carries --
-    including of the check's own ``topics=`` selection, which changes only
-    which streams' stamps feed the numbers, never their names (#182).
-    ``App``'s pre-decode supersession consults this function through the
-    routing map, which only ever sees the automatic bare registration.
-    """
-    return {"duration_s", "message_count_total", "topic_count"}
+    return {measurement.name for measurement in fields(_EpisodeDurationMeasurements)}
 
 
 async def episode_duration(episode: Episode, *, topics: Sequence[str] | None = None) -> CheckResult:
@@ -970,11 +814,6 @@ async def episode_duration(episode: Episode, *, topics: Sequence[str] | None = N
 
         SELECT episode_id FROM episodes
         WHERE duration_s < 2 OR duration_s > 300
-
-    The emitted key set is owned by :func:`_episode_duration_keys`: this body
-    iterates that function's output and routes each key through
-    ``_episode_duration_value``, so a key the fact does not name cannot be
-    emitted (#182).
     """
     return await run_blocking(_measure_episode_duration, episode, topics=topics)
 
@@ -982,12 +821,7 @@ async def episode_duration(episode: Episode, *, topics: Sequence[str] | None = N
 def _measure_episode_duration(
     episode: Episode, *, topics: Sequence[str] | None = None
 ) -> CheckResult:
-    intermediates = _episode_duration_intermediates(episode, topics)
-    measurements: dict[str, MeasurementValue] = {
-        key: _episode_duration_value(key, intermediates)
-        for key in sorted(_episode_duration_keys(episode))
-    }
-    return CheckResult(measurements=measurements)
+    return CheckResult(measurements=asdict(_episode_duration_measurements(episode, topics)))
 
 
 async def required_topics(episode: Episode, *, topics: Sequence[str]) -> CheckResult:
@@ -1077,7 +911,6 @@ _CONTENT_DIGEST_KEY = "content_digest"
 
 
 def _content_digest_keys(_episode: Episode) -> set[str]:
-    """The one statement of ``content_digest``'s measurement key set."""
     return {_CONTENT_DIGEST_KEY}
 
 
@@ -1087,12 +920,8 @@ async def content_digest(episode: Episode) -> CheckResult:
     SHA-256 over every channel's log times and raw payloads (channels in
     (topic, channel_id) order), so it identifies the recorded *content*
     independent of container layout: two files that differ only in chunking,
-    compression, or metadata records digest the same. Exact-duplicate
-    detection is then a curation query::
-
-        SELECT value_text AS digest, count(*) AS copies
-        FROM measurements WHERE key = 'content_digest'
-        GROUP BY digest HAVING count(*) > 1
+    compression, or metadata records digest the same. See the duplicate
+    query in docs/CATALOG.md for counting only current episodes.
 
     Note ``episode_id`` already content-addresses the canonical *file*, which
     dedupes byte-identical re-ingests on its own; this digest additionally
@@ -1393,7 +1222,6 @@ def _measure_camera_signal_quality(
     freeze_noise_db: float = -60.0,
     freeze_min_duration_s: float = 2.0,
 ) -> CheckResult:
-    # Same placement and reason as camera_frame_stats above (#447).
     require_int_in_range(black_pixel_threshold, "black_pixel_threshold", minimum=0, maximum=255)
     require_finite_float(freeze_noise_db, "freeze_noise_db")
     require_positive_float(freeze_min_duration_s, "freeze_min_duration_s")
@@ -1713,12 +1541,8 @@ def _media_keys_for_topic(topic: str) -> tuple[str, str]:
     return f"{topic}/media_bytes", f"{topic}/media_digest"
 
 
-def _media_digest_keys(episode: Episode, *, cameras: Sequence[str] | None = None) -> set[str]:
-    return {
-        key
-        for topic in _resolve_selected_cameras(episode, cameras)
-        for key in _media_keys_for_topic(topic)
-    }
+def _media_digest_keys(episode: Episode) -> set[str]:
+    return {key for topic in episode.cameras for key in _media_keys_for_topic(topic)}
 
 
 async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
@@ -1794,27 +1618,13 @@ def _keyframe_interval_intermediates(
     return by_topic
 
 
-def _keyframe_interval_keys(
-    episode: Episode,
-    *,
-    cameras: Sequence[str] | None = None,
-    intermediates_by_camera: Mapping[str, _KeyframeIntervalPerCamera] | None = None,
-) -> set[str]:
-    """The one statement of ``keyframe_interval``'s measurement key set.
+def _keyframe_interval_keys(episode: Episode) -> set[str]:
+    return _keyframe_measurement_keys(_keyframe_interval_intermediates(episode, episode.cameras))
 
-    Per selected camera: ``scanned_frame_count`` and ``keyframe_count``
-    and ``first_frame_is_keyframe`` always (when the camera has any
-    frames); ``max_keyframe_gap_s`` once at least one keyframe is
-    found; ``median_keyframe_interval_s`` only when at least two
-    keyframes are found. ``App``'s pre-decode supersession reads this
-    through the routing map, which only ever sees the automatic bare
-    registration. The body supplies its already-computed intermediates;
-    standalone callers compute them here.
-    """
-    if intermediates_by_camera is None:
-        intermediates_by_camera = _keyframe_interval_intermediates(
-            episode, _resolve_selected_cameras(episode, cameras)
-        )
+
+def _keyframe_measurement_keys(
+    intermediates_by_camera: Mapping[str, _KeyframeIntervalPerCamera],
+) -> set[str]:
     keys: set[str] = set()
     for topic, inter in intermediates_by_camera.items():
         keys.add(f"{topic}/scanned_frame_count")
@@ -1835,10 +1645,6 @@ def _keyframe_interval_value(
     name: str,
     inter: _KeyframeIntervalPerCamera,
 ) -> MeasurementValue:
-    """Dispatcher for one ``keyframe_interval`` key. The body builds the
-    intermediates struct once per camera and iterates the fact's keys
-    through this, so the key set has one source of truth (#182).
-    """
     if name == "scanned_frame_count":
         return inter.frame_count
     if name == "keyframe_count":
@@ -1892,7 +1698,7 @@ def _measure_keyframe_interval(
 ) -> CheckResult:
     selected_cameras = _resolve_selected_cameras(episode, cameras)
     intermediates = _keyframe_interval_intermediates(episode, selected_cameras)
-    keys = _keyframe_interval_keys(episode, intermediates_by_camera=intermediates)
+    keys = _keyframe_measurement_keys(intermediates)
     measurements: dict[str, MeasurementValue] = {}
     for key in sorted(keys):
         topic, _, name = key.rpartition("/")
@@ -1900,46 +1706,24 @@ def _measure_keyframe_interval(
     return CheckResult(measurements=measurements)
 
 
-# The checks an App runs unless its pipeline says otherwise. Every episode
-# gets a baseline of evidence without anyone opting in, because the answer to
-# "was this recording sound?" should not depend on whether the pipeline author
-# remembered to ask.
-#
-# Membership has three conditions, and each one excludes something:
-#
-# - **Registrable with no configuration.** `required_topics`, `action_rate`,
-#   and `camera_fps_conformance` need a topic list or a nominal rate that is
-#   the pipeline author's to supply, so they cannot be defaults.
-# - **Meaningful on any corpus.** The joint and trajectory checks assume a
-#   state stream; on human egocentric video there is none, and a default that
-#   records nothing on a whole class of corpora is noise. A camera-less or
-#   camera-only recording simply gets fewer keys from the checks below.
-# - **Bounded default cost.** Frame statistics measure each camera once.
-#   Signal quality shares that decode with matching settings and adds optional
-#   diagnostics. Camera stability requires the motion extra.
-#
-# Automatic defaults are still explicitly versioned; HFlow is their author,
-# so it owns these promises on behalf of pipelines that accept the baseline.
-# A pipeline-authored check always declares its version at registration.
+# Automatic checks must work without configuration, domain-specific streams
+# or optional dependencies. HFlow owns their versions.
 @dataclass(frozen=True)
 class _AutomaticCheckDefinition:
     function: CheckFunction
     version: str
-    keys: Callable[..., set[str]]
+    keys: Callable[[Episode], set[str]]
 
 
 _DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
     _AutomaticCheckDefinition(episode_duration, "1", _episode_duration_keys),
     _AutomaticCheckDefinition(timestamp_regularity, "2", _timestamp_regularity_keys),
-    # 3: black-frame runs join the freeze spans as black:<topic> intervals.
     _AutomaticCheckDefinition(camera_frame_stats, "4", _camera_frame_stats_keys),
     _AutomaticCheckDefinition(keyframe_interval, "2", _keyframe_interval_keys),
     _AutomaticCheckDefinition(content_digest, "1", _content_digest_keys),
     _AutomaticCheckDefinition(media_digest, "1", _media_digest_keys),
 )
 
-# Pass `hflow.App(default_checks=...)` to change the set; registering one of
-# these yourself replaces the automatic copy rather than colliding with it.
 DEFAULT_CHECKS: tuple[CheckFunction, ...] = tuple(
     definition.function for definition in _DEFAULT_CHECK_DEFINITIONS
 )
@@ -1961,12 +1745,7 @@ def _default_check_version_for_automatic_registration(check_function: CheckFunct
         ) from None
 
 
-# Internal: maps a default function to the fact that owns its key set.
-# ``App`` reads this once at default-skip time to ask the fact "what
-# keys will you emit for this episode?" and use that to decide whether
-# a pipeline step has already covered them (#182). Every default now
-# routes to the same statement the body iterates, so prediction and
-# emission are the same function -- no separate mirror, no drift.
-_DEFAULT_KEY_FACTS: dict[CheckFunction, Callable[..., set[str]]] = {
+# Predict overlap with pipeline checks before paying for an automatic decode.
+_DEFAULT_KEY_FACTS: dict[CheckFunction, Callable[[Episode], set[str]]] = {
     definition.function: definition.keys for definition in _DEFAULT_CHECK_DEFINITIONS
 }

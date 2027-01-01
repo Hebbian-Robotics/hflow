@@ -1,35 +1,24 @@
 # Query and curate Physical AI datasets
 
-HFlow's answer to "which episodes go in the dataset?" is a SQL query over
-plain files: every processed episode appends rows to **plain Parquet files
-under your data root**, and [DuckDB](https://duckdb.org/) queries them
-directly. This gives researchers a SQL interface without requiring a database
-service. A curation is a query; its output is `manifest.parquet`.
-
-Nothing on this page is a gate. The catalog is ordinary Parquet: point
-DuckDB, pandas, or polars at the files and ignore our helpers entirely.
+Use SQL to select episodes for a dataset and write a Parquet manifest.
+[DuckDB](https://duckdb.org/) reads the catalog directly from Parquet
+files under your data root without a database service.
 
 ## Recording runs
 
-Two entry points write the catalog, one operation underneath:
+Use `app.process()` for ingest. In the development loop, `app.test()` only
+writes to the catalog when you pass `record=True`. Both report the
+[append result](../src/hflow/catalog.py) through `report.catalog_entry`.
 
 ```python
-report = await app.test("episode_0001.mcap", record=True)  # dev loop: OFF by default
-report = await app.process("episode_0001.mcap")  # ingest path: ON by default
+report = await app.process("episode_0001.mcap")
+if entry := report.catalog_entry:
+    print(entry.episode_id, entry.run_fingerprint, entry.written)
 ```
 
-`app.test()` never records unless you ask; iterating on a check should not
-pollute the corpus. `app.process()` is what the ingest DAG maps over (outputs
-land under `<data_root>/episodes/<stem>-<source-identity-hash>/`, so equal
-basenames from different source paths or bucket keys cannot collide), and recording
-is the point. Either way, `report.catalog_entry` tells you what happened:
-
-```python
-entry = report.catalog_entry
-entry.episode_id  # content address of the canonical file
-entry.run_fingerprint  # outcome hash, with an occurrence suffix when needed
-entry.written  # False when this occurrence was already recorded
-```
+Ingest stores canonical outputs under
+`<data_root>/episodes/<stem>-<source-identity-hash>/` so sources with the
+same basename can coexist.
 
 For a targeted backfill, `step_names=` records only the selected registered
 steps:
@@ -47,43 +36,36 @@ for later execution. A partial metadata run retains existing quarantine from
 unselected or errored critical checks; successfully re-running a selected gate
 replaces that gate's prior quarantine state.
 
-One append writes one Parquet file into each of six table directories under
-`<data_root>/catalog/`, all named `<episode_id>-<run_fingerprint>.parquet`.
-A separate `ingest_failures/` directory records the attempts that produced no
-append at all:
+Each append writes `<episode_id>-<run_fingerprint>.parquet` in each
+[episode table](../src/hflow/catalog.py) under `<data_root>/catalog/`.
+To see the exact columns and types available in your workspace, run this
+in [DuckDB UI](#explore-in-duckdb-ui) or on an open catalog connection.
 
-| Table | One row per | Carries |
-|---|---|---|
-| `episodes` | episode append | `uri`, `source_uri`, version stamps (`schema_version`, `pipeline_version`, `robot_software_version`, `ffmpeg_version`), promoted semantics (`task`, `operator`, `success`, `embodiment`), the rest of `episode/v1` as `metadata_json`, `quarantined` + `quarantine_tags_json`, `orchestrator_run_id`, `recorded_at`, and the episode's time axis `start_ns`/`end_ns` (log time of its first and last message, from the MCAP summary; NULL on rows written before it was recorded) |
-| `check_runs` | (episode, step) invocation | `check_name`, `check_version`, `critical`, `status`, `duration_s`, `error`; present even when a step produced nothing, which is what makes coverage countable |
-| `measurements` | measurement key | `key`, typed value columns (`value_double`, `value_text`, `value_bool`), the producing `check_name`/`check_version` |
-| `observations` | observation field | `observation_id`, `timestamp_ns`, `key`, typed value columns, and the producing `check_name`/`check_version` |
-| `tags` | tag | `check_name`, `tag` |
-| `intervals` | labeled time span | `label`, `start_ns`, `end_ns` |
-| `ingest_failures` | attempt that produced NO episode row | `source_uri`, `stage`, `failure_kind` (`source-missing` / `source-unreadable` / `source-unsupported` / `infrastructure`), `error_type`, `message`, `pipeline_version`, `orchestrator_run_id`, `recorded_at` |
+```sql
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'main'
+ORDER BY table_name, ordinal_position
+```
 
-`ingest_failures` is the complement of `episodes`, and exists because
-`episode_id` is a hash of canonical bytes: a recording that never
-canonicalized has nothing to hash and so cannot be an episode row at all. It
-is keyed by source rather than by episode, which is why it is not one of the
-tables above in any other sense. `failure_kind` is a heuristic and is stored
-next to the verbatim `error_type` and `message` rather than in place of them;
-anything unrecognized is `infrastructure`, never an accusation against the
-recording.
-
-The ledger preserves the classification assigned at write time. For a
-content refusal, check the original `error_type` and `message` as well as
-`failure_kind`. Ingest records `SourceNotConforming` as `source-unsupported`.
+The separate [ingest failure ledger](../src/hflow/ingest_ledger.py) records
+attempts that produced no episode row. Use `source_uri` to identify the
+recording, since it may never have acquired an `episode_id`. For triage,
+read the original `error_type` and `message` alongside `failure_kind`.
+The classification is a heuristic preserved at write time. Ingest classifies
+`SourceNotConforming` as `source-unsupported` and unknown failures as
+`infrastructure`.
 
 These durability rules govern writes:
 
-- **Content-addressed**: `episode_id` is a sha256 of the canonical file's
-  bytes. Re-ingesting an unchanged episode dedupes; a reprocessed episode
-  (new `pipeline_version`) is a distinct fact.
+- **Content identity.** The [episode ID](../src/hflow/catalog.py) is a prefix
+  of the canonical file's SHA-256 digest. A new `pipeline_version` changes
+  the canonical bytes and therefore the episode ID.
 - **Create-if-absent**: an append whose `(episode_id, run_fingerprint)` file
   already exists is a no-op (`written=False`). Consecutive identical outcomes
   deduplicate. If an outcome recurs after a different append for the same
-  episode or source, it gets a new occurrence fingerprint and timestamp:
+  episode or source, it gets a new occurrence fingerprint and timestamp.
+  For a single critical check,
   error → success → identical error ends with `status = 'unverified'`, and
   success → error → identical success ends with `status = 'ok'`.
 - **Append, never overwrite**: when a check's results are no longer comparable,
@@ -95,15 +77,11 @@ These durability rules govern writes:
   stage sub-DAG's own run id; a local run records NULL). It is deliberately
   outside `run_fingerprint`, or a rerun producing the same outcome would stop
   deduplicating. So it names the run that FIRST recorded an occurrence, and since
-  filters read the latest row per episode, selecting on it answers "whose work
+  filters read the latest row per source, selecting on it answers "whose work
   is the current answer" rather than "which runs ever touched this".
 
-An append opens a private DuckDB connection on its first query and reuses
-it for lookup, replay checks and writing. It uses at most four DuckDB threads
-and respects a lower setting. The connection closes when the append ends.
-
 Every table file in an append carries the same `recorded_at` timestamp.
-The writer creates the five dependent files first. Creating the `episodes`
+The writer creates the dependent files first. Creating the `episodes`
 file commits the append. The winner repairs only the dependent files that
 already existed, since a concurrent writer or crashed attempt may have
 given them a different timestamp. Replaying a committed append repairs
@@ -279,37 +257,39 @@ catalog rows, and manifests publish to the bucket. Catalog table files are
 append-only and content-named, so a mirror only downloads rows it does not yet
 have.
 
-Running SQL you did not write? Pass `constrained=True` to `curate()` or
-`open_catalog_connection()`: the DuckDB connection's file access is limited
-to the catalog (plus the manifest's own destination), extension
-auto-install/auto-load is off, and the configuration is locked -- the
-posture a service uses for tenant-supplied SQL
-([docs/HOSTING.md](./HOSTING.md#trust-model)). File locking is not the whole
-story: `curate()` also runs the single-SELECT statement gate before executing
-tenant SQL, including when `output` is omitted / `--dry-run` (report-only).
-The default stays unrestricted for your own exploration.
+For SQL supplied by other users, pass `constrained=True` to
+[`curate()` or `open_catalog_connection()`](../src/hflow/curation.py).
+HFlow loads the catalog into memory, disables external access and automatic
+extension loading, and locks the connection configuration. When writing a
+manifest, only its private staging directory is available to the query.
+The default connection allows unrestricted local exploration.
+
+`curate()` also enforces the single-SELECT rule, including in report-only
+mode (`output=None` or CLI `--dry-run`). A raw connection leaves statement
+selection to the caller. See the [hosting trust model](./HOSTING.md#trust-model).
 
 ### The view surface
 
-`hflow.open_catalog_connection(catalog_root)` returns a DuckDB connection with
-these views registered (it is what `curate()` uses; take it and explore):
+Use `hflow.open_catalog_connection(catalog_root)` to query the same
+[views](../src/hflow/curation.py) as `curate()`.
 
-- `episodes`: the wide view for everyday cuts. It has the latest row per
-  episode, a `status` column (`'quarantined'` / `'unverified'` / `'ok'`), and **one numeric
-  column per measurement key** (latest value; booleans as 0/1).
-- `episodes_raw`, `check_runs`, `measurements`, `observations`, `tags`, `intervals`,
-  `ingest_failures`: the long tables, exactly as stored.
-- `episodes_latest`: one row per episode, most recent append wins.
-- `measurements_latest`: one row per `(episode_id, key)`, taken only from the
-  latest run of each `(episode_id, check_name)`. A key that the latest run of
-  its check did not record (a newer version omitted it, or the run errored) is
-  withdrawn: the wide `episodes` view keeps the column and reads `NULL`.
-- `observations_latest`: all observation fields from the latest run of each
-  `(episode_id, check_name)`; it switches the repeated result as a unit, so
-  fields omitted by a newer check version do not leak in from an older one.
-- `tags_latest`: tags from the latest run of each `(episode_id, check_name)`.
-- `intervals_latest`: intervals from the latest run of each
-  `(episode_id, check_name)`.
+| Relation | What each row represents |
+|---|---|
+| `episodes_raw` | One append, including earlier generations of a source. The episode row carries the URI, versions, metadata, quarantine state and time bounds. |
+| `episodes_latest` | The newest append per source URI, falling back to episode ID when the URI is null. |
+| `episodes` | The same current generation with [status](#worked-queries) and a column per numeric measurement key. Booleans appear as 0 or 1. |
+| `check_runs` | One step invocation, including its version, outcome and any error. |
+| `measurements` | One key and typed value per step result. |
+| `observations` | One field of a timestamped observation. |
+| `tags`, `intervals` | One tag or labeled time span. |
+| `ingest_failures` | One failed attempt without an episode row. |
+
+`check_runs_latest` selects the latest committed run per episode ID and
+check name. `observations_latest`, `tags_latest` and `intervals_latest` keep
+only evidence from those runs. `measurements_latest` also selects one value
+per episode ID and key. When a check errors or drops a key, its older value
+disappears and the corresponding wide column reads `NULL`. Join these views
+to `episodes` by `episode_id` to restrict evidence to current generations.
 
 ### Timestamped observations
 
@@ -357,7 +337,7 @@ the catalog.
 
 Because every numeric key becomes a column of the wide view, key names are a
 queryable surface with no rename path: old rows keep the old name forever.
-Four rules keep that surface unambiguous.
+Use these conventions to keep the columns unambiguous.
 
 **One key, one owner.** Every step of a run shares that run's fingerprint and
 timestamp, so two steps recording the same key on one episode is a tie
@@ -417,118 +397,61 @@ The built-in `camera_frame_stats` check keeps two deficits separate:
 `frame_deficit_pct` measures missing messages against the expected rate, while
 `decode_deficit_pct` measures messages present whose frames did not decode.
 
-**Omit the key rather than measuring NaN or infinity.** A non-finite float is
-refused at append time, naming the check and the key. NaN compares false against
-everything, so an episode carrying one falls out of both a threshold and its
-complement: it is in neither `black_pct < 1.0` nor `black_pct >= 1.0`, and it
-poisons any `avg()` over the corpus. A check with nothing to say about an episode
-says nothing, and the coverage denominator already records that it ran.
+**Omit unavailable values.** The catalog refuses NaN and infinity at
+append time, naming the check and key. Coverage still records that the
+check ran when it omits a measurement.
 
-**End the key with a unit the tooling knows.** The workspace UI labels a value
-by the token after the key's last `_`, so `_s`, `_ms`, `_ns`, `_hz`, `_pct`,
-`_ratio`, `_count`, `_bytes`, `_deg`, `_rad`, and `_m` render with their unit
-and anything else renders as a bare number. Avoid the word `duration` in a key
-that is not an episode length: it is read as a candidate for the episode's
-timeline span, so a summed denominator named `..._duration_s` would claim to be
-one.
+**End the key with a known unit.** The [workspace server](../packages/hflow-server/src/hflow_server/_catalog.py)
+infers units from the last underscore-delimited token. For example, use
+`_dps` for degrees per second, since `_deg_per_s` ends in seconds. Reserve
+`duration` in time measurements for episode length. The server can use
+such measurements to reconstruct a missing timeline.
 
 ### Worked queries
 
-The everyday cut (this is the README example, running for real):
+For a training dataset, start with the [pipeline's default selection](../src/hflow/dataset.py).
+Inspect the generated SQL before writing any files.
+
+```bash
+hflow dataset create clean --print-sql
+hflow dataset create clean
+```
+
+The command writes an immutable selection at
+`manifests/clean-<timestamp>.parquet` and matching JSON with the SQL,
+version requirements, row count and coverage. Pass the Parquet file to
+`hflow export snapshot --manifest`. Use `--sql` to replace the policy
+while keeping the same output and provenance.
+
+The default query selects current source generations matching the pipeline
+and schema versions. It also checks **both** episode status and step
+completion.
+
+| `episodes.status` | Meaning, in precedence order |
+|---|---|
+| `quarantined` | A critical check rejected the episode and the quarantine remains in effect. |
+| `unverified` | A critical check's latest run errored without a verdict. |
+| `ok` | Neither condition applies. Some steps may still be missing or unfinished. |
+
+Only `ok` qualifies. A critical rejection counts as a completed check,
+but excludes the episode. Conversely, a noncritical error leaves status
+unchanged but disqualifies the episode because the latest run of every
+registered check and enrichment must have [settled](../src/hflow/steps.py)
+at its current version. An earlier success cannot fill that gap.
+Evidence-only checks count as `measured`, and replaced defaults as
+`superseded`. A skipped step still has work to do.
+
+Custom SQL applies only the filters you supply. For example, this query
+uses the [quickstart's](../examples/quickstart.py) `black_pct` measurement
+and excludes both rejected and unverified episodes. It omits the default
+version and completion requirements.
 
 ```sql
 SELECT episode_id, uri FROM episodes
 WHERE task = 'fold_napkin'
-  AND status = 'ok'            -- not just un-quarantined; see the status table below
-  AND black_pct < 1.0          -- measurement keys are columns; units are yours
+  AND status = 'ok'
+  AND black_pct < 1.0
 ```
-
-For the everyday cut you do not have to write any of this. `hflow dataset
-create` asks the pipeline itself:
-
-```bash
-hflow dataset create clean
-hflow dataset create clean --print-sql   # see the policy, change nothing
-```
-
-It selects the current generation of every source recording that is not
-quarantined, was produced by this pipeline's current transform, and has every
-registered step's latest run settled at its current version, then writes two
-immutable files: `manifests/clean-<timestamp>.parquet` (the selection, which
-`hflow export snapshot --manifest` reads) and `manifests/clean-<timestamp>.json`
-(the effective SQL, the version stamps it required, the row count, and the
-coverage). Nothing is hidden -- `--print-sql` gives you the query to edit into
-a sharper one, and `--sql` runs yours instead while keeping the artifact and
-the provenance record. If a check or enrichment errors on replay, its earlier
-settled result no longer qualifies the episode, even when the step is noncritical
-and the episode's status remains `ok`.
-
-Two subtleties worth knowing if you write the equivalent yourself, because
-both of them silently return an empty dataset that reads like a policy
-decision:
-
-- The policy asks whether each step **ran**, not whether it passed.
-  Evidence-only checks offer no verdict and record `measured`, so a
-  `status = 'passed'` filter selects nothing at all.
-- It counts `superseded` as settled too, not only `passed`/`failed`/`measured`.
-  A built-in you wrapped under a name of your own supersedes the automatic copy,
-  which then records `superseded` on every episode by design -- reading that as
-  an unfilled hole excludes the whole corpus. `skipped` is different and stays
-  excluded: a step skipped because a critical check quarantined the episode has
-  real work to do the moment that check is retuned. So does `error`: a crash is
-  infrastructure, so it is a retry -- unlike an ingest-time content refusal
-  (`ingest_failures.failure_kind = source-unsupported`), which never reaches
-  a check run at all and is not retried.
-
-An episode inherits a term of its own from that last case. A crash is a retry
-for the *check*, but the episode it was supposed to check is left in a third
-state, and the `status` column on the `episodes` view names it:
-
-| `status` | what it means |
-|---|---|
-| `quarantined` | a critical check ran and returned a False verdict |
-| `unverified` | a critical check crashed, so no verdict was ever produced |
-| `ok` | every critical check that ran answered |
-
-`unverified` is not a milder `quarantined`. Nothing has said this episode is
-bad; the point is that nobody knows, because the check that would have said so
-never finished. That distinction is why the value exists at all. Before it,
-`status = 'ok'` meant "not quarantined", which covered *verified clean* and
-*never verified* alike, so a filter meaning "episodes I have checked for blur"
-silently included the ones where the blur check crashed.
-
-Only `error` earns it. A critical check can also record `skipped` (the episode
-was already quarantined upstream) or `superseded` (your pipeline measures the
-same thing itself); neither is a crash, and neither leaves the episode
-unchecked, so both still read `ok`. A non-critical check that crashes does not
-change the episode's status either, for the same reason it cannot quarantine
-one.
-
-Two consequences worth stating, because both are easy to trip over:
-
-```sql
--- Keeps episodes nobody checked: their critical check crashed, so the
--- verdict this filter is standing in for was never produced.
-SELECT episode_id FROM episodes WHERE status != 'quarantined'
-
--- What you almost always mean.
-SELECT episode_id FROM episodes WHERE status = 'ok'
-```
-
-`hflow dataset create` applies `status = 'ok'` for you, so its default policy
-does not need this filter written by hand. It also requires every registered
-step to have a settled `check_runs` row, and `error` is not settled (see
-`SETTLED_STATUSES`).
-
-Those two rules overlap, and neither replaces the other. An episode whose
-critical check *only ever* crashed has no settled row at all, so the step
-requirement excludes it on its own. An episode that settled once and crashed on
-a later run is different: the step requirement is satisfied by the older row,
-and only the status column still reads `unverified`. That case is why the
-default policy filters on status rather than leaning on the step rule alone.
-
-Your own selection SQL gets neither rule for free. `status = 'ok'` is the one
-worth carrying over.
 
 Pinning a check version by hand (the mixed-version-corpus reality).
 `check_version` is an opaque identifier declared by the pipeline, not an
@@ -558,13 +481,14 @@ FROM intervals_latest WHERE label LIKE 'gap:%'
 GROUP BY episode_id ORDER BY gap_seconds DESC
 ```
 
-Exact duplicates, from the built-in `content_digest` check (`episode_id`
-already dedupes byte-identical canonical files; the digest catches the same
-recorded content landed under different names or provenance):
+Find sources with identical recorded content even when their provenance
+differs. Joining the latest digest to current episodes keeps repeated
+appends and superseded generations out of the count.
 
 ```sql
-SELECT value_text AS digest, count(*) AS copies, list(episode_id) AS episodes
-FROM measurements WHERE key = 'content_digest'
+SELECT evidence.value_text AS digest, count(*) AS copies, list(episode_id) AS episodes
+FROM measurements_latest evidence JOIN episodes USING (episode_id)
+WHERE evidence.key = 'content_digest'
 GROUP BY digest HAVING count(*) > 1
 ```
 
@@ -663,7 +587,7 @@ tags table:
 
 ```sql
 SELECT episode_id, value_text AS caption
-FROM measurements WHERE key = 'caption'
+FROM measurements_latest WHERE key = 'caption'
 ```
 
 ## No lock-in: it's just Parquet

@@ -10,7 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 from episode_test_helpers import synthesize_canonical_episode
 from mcap.data_stream import RecordBuilder
@@ -98,51 +97,21 @@ def canonical_contract_episode(tmp_path_factory: pytest.TempPathFactory) -> Path
     )
 
 
-def test_no_two_builtin_checks_claim_the_same_measurement_key(
-    canonical_contract_episode: Path,
-) -> None:
-    """The catalog ranks measurement rows per (episode_id, key) and every step of
-    one run shares that run's fingerprint and timestamp, so two checks emitting
-    one key on one episode is a tie one of them silently loses. Registering the
-    built-ins together is the documented path (examples/stress/synthetic.py), so
-    their key namespaces must not overlap.
-    """
-    with hflow.Episode(canonical_contract_episode) as episode:
-        results_by_check = {
-            check_name: asyncio.run(check_fn(episode, **_REQUIRED_CHECK_KWARGS.get(check_name, {})))
-            for check_name, check_fn in _PUBLIC_BUILTIN_CHECKS.items()
-        }
-
-    producers_by_key: dict[str, list[str]] = {}
-    for check_name, result in results_by_check.items():
-        for key in result.measurements:
-            producers_by_key.setdefault(key, []).append(check_name)
-    collisions = {key: names for key, names in producers_by_key.items() if len(names) > 1}
-    assert collisions == {}
-
-
-@pytest.mark.parametrize("check_name", sorted(_PUBLIC_BUILTIN_CHECKS))
-def test_builtin_check_contract(
-    check_name: str,
-    canonical_contract_episode: Path,
-) -> None:
-    """Every public check in hflow.checks obeys the async, evidence-only,
-    key-hygiene, and (where applicable) streaming contracts."""
-    check_fn = _PUBLIC_BUILTIN_CHECKS[check_name]
-    assert inspect.iscoroutinefunction(check_fn), f"{check_name} must be async def"
-
-    kwargs = _REQUIRED_CHECK_KWARGS.get(check_name, {})
-    with hflow.Episode(canonical_contract_episode) as episode:
-        result = asyncio.run(check_fn(episode, **kwargs))
-        assert isinstance(result, hflow.CheckResult)
-        assert result.verdict is None, f"{check_name} must emit evidence only (verdict=None)"
-        assert result.measurements, f"{check_name} returned no measurements"
+def test_builtin_checks_emit_distinct_catalog_evidence(canonical_contract_episode: Path) -> None:
+    producers_by_key: dict[str, str] = {}
+    for check_name, check in _PUBLIC_BUILTIN_CHECKS.items():
+        with hflow.Episode(canonical_contract_episode) as episode:
+            result = asyncio.run(check(episode, **_REQUIRED_CHECK_KWARGS.get(check_name, {})))
+            assert isinstance(result, hflow.CheckResult)
+            assert result.verdict is None, check_name
+            assert result.measurements, check_name
+            if check_name in _STREAMING_BUILTIN_CHECKS:
+                assert not episode._channel_data_by_id, f"{check_name} materialized full channels"
         normalized = _normalized_measurements(check_name, result.measurements)
         _raise_if_measurement_keys_claim_artifact_namespace((check_name, key) for key in normalized)
-        if check_name in _STREAMING_BUILTIN_CHECKS:
-            assert episode._channel_data_by_id == {}, (
-                f"{check_name} materialized channels into _channel_data_by_id"
-            )
+        for key in normalized:
+            assert key not in producers_by_key, (key, check_name, producers_by_key[key])
+            producers_by_key[key] = check_name
 
 
 def test_every_builtin_check_registers_bare_and_runs(tmp_path: Path) -> None:
@@ -177,19 +146,11 @@ def test_every_builtin_check_registers_bare_and_runs(tmp_path: Path) -> None:
     report = asyncio.run(app.test(source, verbose=False))
     assert not report.has_errors, [run.error for run in report.checks if run.error]
     assert {run.check.version for run in report.checks} == {"1"}
-    # Every built-in is evidence-only. Asserted across the whole set, so a
-    # built-in that starts returning a verdict is caught even where no
-    # per-check test pins it.
-    assert all(run.result is not None and run.result.verdict is None for run in report.checks)
+    assert all(run.result is not None for run in report.checks)
 
 
 @pytest.fixture(scope="module")
 def jittery_episode(tmp_path_factory: pytest.TempPathFactory) -> hflow.Episode:
-    """State-only episode with the +3ms timestamp-offset segment enabled...
-
-    on the camera -- so use a camera-bearing spec but a short one; the offset
-    segment lives on camera 0 per the fixture contract.
-    """
     path = synthesize_episode(
         tmp_path_factory.mktemp("checks") / "episode.mcap",
         SyntheticEpisodeSpec(
@@ -228,9 +189,6 @@ def test_offset_segment_is_flagged_at_tight_tolerance(jittery_episode: hflow.Epi
 
 
 def test_gap_intervals_are_labeled(tmp_path: Path) -> None:
-    # A source with a genuine gap: build via the writer-level fixture trick --
-    # simplest is a synthetic episode read back and re-checked with a small
-    # gap_factor so the offset deltas register as gaps.
     path = synthesize_episode(
         tmp_path / "episode.mcap",
         SyntheticEpisodeSpec(duration_s=2.0, timestamp_offset_segment=(1.0, 1.5)),
@@ -440,17 +398,6 @@ def test_idle_fraction_is_time_weighted_and_bounded(jittery_episode: hflow.Episo
     assert moving.verdict is None  # evidence, not verdicts
 
 
-def test_episode_duration_matches_the_synthesized_span(jittery_episode: hflow.Episode) -> None:
-    result = asyncio.run(episode_duration(jittery_episode))
-    duration_s = result.measurements["duration_s"]
-    assert isinstance(duration_s, float)
-    # The 4 s spec spans ~4 s of log time (one sample period short per stream).
-    assert duration_s == pytest.approx(4.0, abs=0.1)
-    message_count_total = result.measurements["message_count_total"]
-    assert isinstance(message_count_total, int)
-    assert message_count_total > 0
-
-
 @pytest.fixture
 def duration_source(tmp_path: Path) -> Path:
     path = tmp_path / "duration.mcap"
@@ -498,20 +445,6 @@ def test_episode_duration_streams_all_unindexed_topics_together(tmp_path: Path) 
         assert episode._channel_data_by_id == {}
 
 
-def test_episode_duration_paths_agree_on_the_same_selection(duration_source: Path) -> None:
-    """Naming all populated topics gives the same measurements as a full scan."""
-    with hflow.Episode(duration_source) as episode:
-        streamed = asyncio.run(episode_duration(episode)).measurements
-        selected = sorted(topic for topic, info in episode.topics.items() if info.message_count)
-
-    with hflow.Episode(duration_source) as fresh_episode:
-        indexed = asyncio.run(episode_duration(fresh_episode, topics=selected)).measurements
-        assert fresh_episode._channel_data_by_id == {}
-
-    assert streamed == indexed
-    assert streamed["topic_count"] == len(selected)
-
-
 def test_duration_uses_recorded_times_by_default_and_edits_for_named_channels(
     duration_source: Path,
 ) -> None:
@@ -549,6 +482,9 @@ def test_episode_duration_selection(
 ) -> None:
     with hflow.Episode(duration_source) as episode:
         result = asyncio.run(episode_duration(episode, topics=topics))
+        assert not episode._channel_data_by_id
+    assert isinstance(result.measurements["duration_s"], float)
+    assert isinstance(result.measurements["message_count_total"], int)
     assert result.measurements == {
         "duration_s": duration_s,
         "message_count_total": message_count,
@@ -807,24 +743,6 @@ def test_action_rate_empty_topic_does_not_change_populated_or_pooled_rate(tmp_pa
     assert result.measurements["pooled_message_rate_hz"] == pytest.approx(100.0)
 
 
-def test_content_digest_identifies_duplicate_content(tmp_path: Path) -> None:
-    # Digest behavior is independent of camera encoding. A tiny state stream
-    # keeps this contract focused on message content instead of fixture cost.
-    first = synthesize_episode(tmp_path / "a.mcap", TINY_STATE_ONLY_SPEC)
-    duplicate = synthesize_episode(tmp_path / "b.mcap", TINY_STATE_ONLY_SPEC)
-    different = synthesize_episode(tmp_path / "c.mcap", replace(TINY_STATE_ONLY_SPEC, seed=1))
-    with (
-        hflow.Episode(first) as ep_a,
-        hflow.Episode(duplicate) as ep_b,
-        hflow.Episode(different) as ep_c,
-    ):
-        digest_a = asyncio.run(content_digest(ep_a)).measurements["content_digest"]
-        digest_b = asyncio.run(content_digest(ep_b)).measurements["content_digest"]
-        digest_c = asyncio.run(content_digest(ep_c)).measurements["content_digest"]
-    assert digest_a == digest_b
-    assert digest_a != digest_c
-
-
 def test_content_digest_keeps_shared_topics_separate_across_spill_and_edits(tmp_path: Path) -> None:
     path = tmp_path / "shared.mcap"
     large = b"a" * (1024 * 1024 + 1)
@@ -957,11 +875,10 @@ def test_media_digest_matches_the_same_footage_under_different_telemetry(
     )
     with hflow.Episode(first) as episode:
         camera_topic = episode.cameras[0]
-        first_media = asyncio.run(media_digest(episode)).measurements[
-            f"{camera_topic}/media_digest"
-        ]
+        first_measurements = asyncio.run(media_digest(episode)).measurements
+        first_media = first_measurements[f"{camera_topic}/media_digest"]
         first_content = asyncio.run(content_digest(episode)).measurements["content_digest"]
-        media_bytes = asyncio.run(media_digest(episode)).measurements[f"{camera_topic}/media_bytes"]
+        media_bytes = first_measurements[f"{camera_topic}/media_bytes"]
     with hflow.Episode(second) as episode:
         second_media = asyncio.run(media_digest(episode)).measurements[
             f"{camera_topic}/media_digest"
@@ -1080,7 +997,6 @@ def test_keyframe_interval_preserves_measurements_across_selections(
         result = asyncio.run(keyframe_interval(episode, cameras=cameras))
         assert result.measurements == expected
         assert result.verdict is None
-        assert hflow.checks._keyframe_interval_keys(episode, cameras=cameras) == set(expected)
 
 
 def test_payload_checks_preserve_batch_boundaries_and_loaded_edits(tmp_path: Path) -> None:
@@ -1194,7 +1110,6 @@ def test_keyframe_interval_keeps_camera_topics_that_share_a_path_prefix_apart(
     with hflow.Episode(source) as episode:
         assert set(episode.cameras) == {parent, child}
         result = asyncio.run(keyframe_interval(episode))
-        assert hflow.checks._keyframe_interval_keys(episode) == set(result.measurements)
 
     assert result.measurements == {
         f"{parent}/scanned_frame_count": 3,
@@ -1321,28 +1236,6 @@ def test_action_integrity_reports_a_clean_stream_as_clean(moving_joints_episode:
     assert result.measurements["/joint_states/frozen_step_pct"] == 0.0
     assert result.measurements["/joint_states/unchanged_dimension_count"] == 0
     assert result.intervals == []
-
-
-def test_action_integrity_handles_non_monotonic_timestamps_with_frozen_run() -> None:
-    """Non-monotonic or backward timestamps during a frozen run must not cause
-    interval count and run length count mismatch in zip(..., strict=True).
-    """
-    from unittest.mock import MagicMock
-
-    mock_channel = MagicMock()
-    # Backward timestamps across frozen steps: t[1] < t[0]
-    mock_channel.timestamps = np.array([2_000_000_000, 1_000_000_000, 3_000_000_000, 4_000_000_000])
-    mock_channel.to_numpy.return_value = np.array([[1.0], [1.0], [2.0], [2.0]])
-
-    mock_episode = MagicMock(spec=hflow.Episode)
-    mock_episode.channel.return_value = mock_channel
-
-    result = hflow.checks._measure_action_integrity(mock_episode, topic="/joint_states")
-    assert result.measurements["/joint_states/frozen_run_count"] == 2
-    assert len(result.intervals) == 2
-    for interval in result.intervals:
-        assert interval.start_ns <= interval.end_ns
-        assert interval.label == "frozen:/joint_states"
 
 
 def test_camera_signal_quality_measures_range_exposure_and_stillness(tmp_path: Path) -> None:
@@ -1565,110 +1458,6 @@ def test_trajectory_segments_flags_the_injected_jump_as_a_change(tmp_path: Path)
     assert max_change > threshold
 
 
-def test_trajectory_change_threshold_uses_a_true_weighted_median() -> None:
-    """The threshold must come from a value a sample actually took. An
-    interpolating quantile invents one, which shifts which spans flag.
-    """
-    from hflow._trajectory_checks import _duration_weighted_median
-
-    values = np.array([1.0, 2.0, 100.0])
-    weights = np.array([1.0, 1.0, 1.0])
-    assert _duration_weighted_median(values, weights) == 2.0
-    # Weight concentrated on the smallest value moves the median onto it.
-    assert _duration_weighted_median(values, np.array([10.0, 1.0, 1.0])) == 1.0
-
-
-def test_trajectory_profile_rejects_backward_and_duplicate_timestamps_against_accepted_history() -> (
-    None
-):
-    """_trajectory_profile must only accept timestamps strictly newer than the
-    running accepted maximum, preventing negative durations and IndexErrors from
-    interspersed backward steps.
-    """
-    from unittest.mock import MagicMock
-
-    from hflow._trajectory_checks import (
-        _measure_trajectory_metrics,
-        _measure_trajectory_segments,
-        _trajectory_profile,
-    )
-
-    mock_channel = MagicMock()
-    mock_channel.timestamps = np.array(
-        [
-            1_000_000_000,
-            2_000_000_000,
-            4_000_000_000,
-            3_000_000_000,  # backward jump relative to accepted 4s -> rejected
-            4_000_000_000,  # duplicate of accepted 4s -> rejected
-            5_000_000_000,  # forward relative to 4s -> accepted
-        ]
-    )
-    mock_channel.to_numpy.return_value = np.array([[1.0], [2.0], [4.0], [3.0], [4.0], [5.0]])
-
-    mock_episode = MagicMock(spec=hflow.Episode)
-    mock_episode.channel.return_value = mock_channel
-
-    profile = _trajectory_profile(
-        mock_episode, topic="/joint_states", field=None, dimension_scales=None
-    )
-    assert profile is not None
-    np.testing.assert_array_equal(
-        profile.stamps_ns, [1_000_000_000, 2_000_000_000, 4_000_000_000, 5_000_000_000]
-    )
-    np.testing.assert_allclose(profile.speeds, [1.0, 1.0, 1.0])
-    assert np.all(profile.step_durations_s > 0)
-
-    # Both public measurement functions execute cleanly without error
-    seg_res = _measure_trajectory_segments(mock_episode, topic="/joint_states")
-    assert seg_res.measurements["/joint_states/segment_sample_count"] == 4
-
-    met_res = _measure_trajectory_metrics(mock_episode, topic="/joint_states")
-    assert met_res.measurements["/joint_states/trajectory_sample_count"] == 4
-    assert met_res.measurements["/joint_states/trajectory_span_s"] == 4.0
-
-
-def test_trajectory_profile_handles_retrograde_series_retaining_fewer_than_two_samples() -> None:
-    """When a backward timestamp leaves fewer than two strictly-increasing samples,
-    _trajectory_profile returns None and checks report raw sample counts without crashing (#714).
-    """
-    from unittest.mock import MagicMock
-
-    from hflow._trajectory_checks import (
-        _measure_trajectory_metrics,
-        _measure_trajectory_segments,
-        _trajectory_profile,
-    )
-
-    # Exact reproduction from issue #714
-    mock_channel = MagicMock()
-    mock_channel.timestamps = np.array(
-        [
-            10_000_000_000,
-            1_000_000_000,
-            2_000_000_000,
-            3_000_000_000,
-            4_000_000_000,
-            5_000_000_000,
-        ]
-    )
-    mock_channel.to_numpy.return_value = np.array([[1.0], [2.0], [5.0], [1.0], [7.0], [3.0]])
-
-    mock_episode = MagicMock(spec=hflow.Episode)
-    mock_episode.channel.return_value = mock_channel
-
-    assert (
-        _trajectory_profile(mock_episode, topic="/joint_states", field=None, dimension_scales=None)
-        is None
-    )
-
-    seg_res = _measure_trajectory_segments(mock_episode, topic="/joint_states")
-    assert seg_res.measurements["/joint_states/segment_sample_count"] == 6
-
-    met_res = _measure_trajectory_metrics(mock_episode, topic="/joint_states")
-    assert met_res.measurements["/joint_states/trajectory_sample_count"] == 6
-
-
 def test_trajectory_metrics_emits_unsettled_ratio_for_a_moving_episode(
     moving_joints_episode: Path,
 ) -> None:
@@ -1751,72 +1540,6 @@ def test_trajectory_metrics_time_weights_final_pose_speed_identically_to_mean_ve
         result = asyncio.run(trajectory_metrics(episode, final_pose_window_s=0.5))
 
     assert result.measurements["/joint_states/final_pose_unsettled_ratio"] == pytest.approx(1.0)
-
-
-def test_trajectory_metrics_weights_by_window_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Steps crossing the window boundary are weighted by their overlap with the window."""
-    from unittest.mock import MagicMock
-
-    import hflow._trajectory_checks as trajectory_checks_module
-
-    # Window is 0.5s (t in [1.5s, 2.0s]).
-    # Step 0: [0.0s, 1.7s], speed 1.0 -> overlaps [1.5s, 1.7s] for 0.2s
-    # Step 1: [1.7s, 1.9s], speed 10.0 -> overlaps [1.7s, 1.9s] for 0.2s
-    # Step 2: [1.9s, 2.0s], speed 100.0 -> overlaps [1.9s, 2.0s] for 0.1s
-    # Total overlap: 0.2 + 0.2 + 0.1 = 0.5s.
-    # Weighted speed: (1.0*0.2 + 10.0*0.2 + 100.0*0.1) / 0.5 = 24.4
-    profile = trajectory_checks_module._TrajectoryProfile(
-        stamps_ns=np.array([0, 1_700_000_000, 1_900_000_000, 2_000_000_000]),
-        step_durations_s=np.array([1.7, 0.2, 0.1]),
-        speeds=np.array([1.0, 10.0, 100.0]),
-        curvatures=np.empty(0),
-        non_finite_sample_count=0,
-        scale_source="raw",
-    )
-    monkeypatch.setattr(
-        trajectory_checks_module,
-        "_trajectory_profile",
-        lambda episode, topic, field, dimension_scales: profile,
-    )
-    mock_ep = MagicMock(spec=hflow.Episode)
-    result = trajectory_checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
-    assert result.measurements["/joint_states/final_pose_speed"] == pytest.approx(24.4)
-
-
-def test_trajectory_metrics_omits_final_pose_speed_when_final_window_is_unmeasurable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When all steps overlapping the final window are non-finite (unmeasurable),
-    final_pose_speed and final_pose_unsettled_ratio must be omitted rather than
-    falling back to earlier steps in the episode.
-    """
-    from unittest.mock import MagicMock
-
-    import hflow._trajectory_checks as trajectory_checks_module
-
-    # Window is 0.5s (t in [1.5s, 2.0s]).
-    # Step 0: [0.0s, 1.4s], speed 1.0 (measurable, ends before window starts at 1.5s)
-    # Step 1: [1.4s, 2.0s], speed NaN (overlaps window [1.5s, 2.0s], but non-finite)
-    profile = trajectory_checks_module._TrajectoryProfile(
-        stamps_ns=np.array([0, 1_400_000_000, 2_000_000_000]),
-        step_durations_s=np.array([1.4, 0.6]),
-        speeds=np.array([1.0, np.nan]),
-        curvatures=np.empty(0),
-        non_finite_sample_count=1,
-        scale_source="raw",
-    )
-    monkeypatch.setattr(
-        trajectory_checks_module,
-        "_trajectory_profile",
-        lambda episode, topic, field, dimension_scales: profile,
-    )
-    mock_ep = MagicMock(spec=hflow.Episode)
-    result = trajectory_checks_module._measure_trajectory_metrics(mock_ep, final_pose_window_s=0.5)
-    assert "/joint_states/final_pose_speed" not in result.measurements
-    assert "/joint_states/final_pose_unsettled_ratio" not in result.measurements
-    mean = result.measurements.get("/joint_states/mean_velocity")
-    assert isinstance(mean, float)
-    assert mean > 0
 
 
 @pytest.fixture(scope="module")

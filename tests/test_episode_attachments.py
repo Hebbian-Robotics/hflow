@@ -11,7 +11,6 @@ def test_episode_attachments_round_trip(tmp_path: Path) -> None:
     attachment_data = b"calibration data"
     media_type = "text/plain"
 
-    # 1. Write it to a temporary MCAP file using the internal grouped writer
     with GroupedMcapWriter(mcap_path) as writer:
         writer.add_attachment(
             attachment_name,
@@ -19,12 +18,8 @@ def test_episode_attachments_round_trip(tmp_path: Path) -> None:
             attachment_data,
         )
 
-    # 2. Read the MCAP file back into an Episode object
-    ep = Episode(mcap_path)
-
-    # 3. Assert that the attachment's name and content survived the round-trip
-    assert len(ep.attachments) == 1
-    attachment = ep.attachments[0]
+    with Episode(mcap_path) as episode:
+        (attachment,) = episode.attachments
 
     assert attachment.name == attachment_name
     assert attachment.data == attachment_data

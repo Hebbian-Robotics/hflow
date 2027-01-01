@@ -41,7 +41,7 @@ def _written_pipeline_file(tmp_path: Path, source: str) -> Path:
     return pipeline_file
 
 
-def test_pipeline_page_reports_manifest_lanes_observed_and_stale(
+def test_pipeline_page_reports_manifest_observed_versions_and_staleness(
     populated_workspace: PopulatedWorkspace, unbuilt_assets_dir: Path, tmp_path: Path
 ) -> None:
     pipeline_file = _written_pipeline_file(tmp_path, WORKING_PIPELINE_SOURCE)
@@ -80,7 +80,9 @@ def test_pipeline_page_reports_manifest_lanes_observed_and_stale(
     }
 
 
-def test_pipeline_capability_and_empty_catalog(tmp_path: Path, unbuilt_assets_dir: Path) -> None:
+def test_pipeline_capability_and_empty_catalog(
+    tmp_path: Path, unbuilt_assets_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     pipeline_file = _written_pipeline_file(tmp_path, WORKING_PIPELINE_SOURCE)
     data_root = tmp_path / "no-catalog-root"
     data_root.mkdir()
@@ -91,6 +93,7 @@ def test_pipeline_capability_and_empty_catalog(tmp_path: Path, unbuilt_assets_di
     # No catalog: nothing observed, staleness unknowable -- not an error.
     assert payload["observed"] == []
     assert payload["stale"] is None
+    assert "could not be imported" not in capsys.readouterr().err
 
 
 def test_pipeline_spec_selects_a_named_app_variable(
@@ -106,14 +109,17 @@ def test_pipeline_spec_selects_a_named_app_variable(
     assert payload["manifest"]["pipeline_name"] == "named-app"
 
 
-def test_pipeline_import_failure_is_remembered_not_fatal(
-    tmp_path: Path, unbuilt_assets_dir: Path
+def test_pipeline_import_failure_warns_and_keeps_the_server_available(
+    tmp_path: Path, unbuilt_assets_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pipeline_file = _written_pipeline_file(tmp_path, RAISING_PIPELINE_SOURCE)
     data_root = tmp_path / "root"
     data_root.mkdir()
     client = _client_over(data_root, unbuilt_assets_dir, pipeline=str(pipeline_file))
-    # The server still boots and answers; the capability reports the failure.
+    stderr_text = capsys.readouterr().err
+    assert str(pipeline_file) in stderr_text
+    assert "boom at import" in stderr_text
+    assert "--pipeline" in stderr_text
     assert client.get("/api/v1/config").json()["capabilities"]["pipeline"] is False
     response = client.get("/api/v1/pipeline")
     assert response.status_code == 409
@@ -132,43 +138,11 @@ def test_pipeline_file_defining_no_app_is_a_409(tmp_path: Path, unbuilt_assets_d
     assert "defines no hflow.App" in response.json()["detail"]
 
 
-def test_pipeline_unconfigured_is_a_409_naming_the_flag(api: TestClient) -> None:
+def test_pipeline_unconfigured_is_a_409_naming_the_flag(
+    tmp_path: Path, unbuilt_assets_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    api = _client_over(tmp_path, unbuilt_assets_dir, pipeline=None)
+    assert "could not be imported" not in capsys.readouterr().err
     response = api.get("/api/v1/pipeline")
     assert response.status_code == 409
     assert "--pipeline" in response.json()["detail"]
-
-
-def test_failed_startup_import_warns_on_stderr_naming_path_and_reason(
-    tmp_path: Path, unbuilt_assets_dir: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The operator asked for a pipeline and did not get one: the launch says
-    so on stderr, naming the path and the reason, while still serving."""
-    pipeline_file = _written_pipeline_file(tmp_path, RAISING_PIPELINE_SOURCE)
-    data_root = tmp_path / "root"
-    data_root.mkdir()
-    client = _client_over(data_root, unbuilt_assets_dir, pipeline=str(pipeline_file))
-    assert client.get("/api/v1/config").json()["capabilities"]["pipeline"] is False
-    stderr_text = capsys.readouterr().err
-    assert str(pipeline_file) in stderr_text
-    assert "boom at import" in stderr_text
-    assert "--pipeline" in stderr_text
-
-
-def test_no_import_warning_for_a_working_or_unconfigured_launch(
-    populated_workspace: PopulatedWorkspace,
-    unbuilt_assets_dir: Path,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Only a configured-and-failed import warns: a working pipeline and the
-    ordinary no---pipeline launch are both silent."""
-    working_file = _written_pipeline_file(tmp_path, WORKING_PIPELINE_SOURCE)
-    client = _client_over(
-        populated_workspace.data_root, unbuilt_assets_dir, pipeline=str(working_file)
-    )
-    assert client.get("/api/v1/pipeline").status_code == 200
-    assert "could not be imported" not in capsys.readouterr().err
-
-    unconfigured = _client_over(populated_workspace.data_root, unbuilt_assets_dir, pipeline=None)
-    assert unconfigured.get("/api/v1/pipeline").status_code == 409
-    assert "could not be imported" not in capsys.readouterr().err

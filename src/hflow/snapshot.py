@@ -128,19 +128,8 @@ class DatasetSnapshotReport:
         return self.summary()
 
 
-def _marker_identifies_dataset_snapshot(format_marker: dict) -> bool:
-    """Whether ``format_marker`` claims to be a snapshot this version handles.
-
-    Two callers ask this and must never disagree: the exporter deciding
-    whether a destination is one of ours to replace, and the verifier
-    deciding whether a directory is one of ours to certify (#472). If the
-    verifier were the looser of the two, exit 0 would mean "some directory
-    with an integrity-shaped key matched".
-
-    Deliberately strict about the version's type. The writer records the
-    string ``"1"``, so a JSON number ``1`` is a different value and is
-    refused. Callers phrase their own message; only the predicate is shared.
-    """
+def _marker_identifies_dataset_snapshot(format_marker: dict[str, object]) -> bool:
+    """Overwrite and verification both require the exact wire version, including its type."""
     return (
         format_marker.get("format") == DATASET_SNAPSHOT_FORMAT_NAME
         and format_marker.get("format_version") == DATASET_SNAPSHOT_FORMAT_VERSION
@@ -149,24 +138,7 @@ def _marker_identifies_dataset_snapshot(format_marker: dict) -> bool:
 
 @dataclass(frozen=True)
 class FileIntegrityRecord:
-    """One receipt entry with known field types.
-
-    Receipt entries arrive from external JSON where every field could be
-    anything; this type is what they become once the boundary has checked
-    them. ``to_dict_for_hashing`` rebuilds exactly the dict shape the
-    exporter has always serialized, so the ``content_id`` digest stays
-    byte-identical with every snapshot ever exported (#489).
-
-    Typing the entries also fixed what the digest covers. Hashing raw dicts
-    made it depend on every key an entry happened to carry; it now depends on
-    these three fields, which are the ones that define a delivery. So an
-    entry with an extra key hashes the same, where it used to hash
-    differently. That is deliberate: a later format revision can add metadata
-    without invalidating the digest of every snapshot already exported. It
-    does mean a marker edited to add a field is not caught here, which costs
-    nothing, because this receipt travels unsigned inside the file it
-    describes and was never a tamper defence.
-    """
+    """Only these three fields enter the v1 digest. Additional metadata is ignored."""
 
     path: str
     size_bytes: int
@@ -180,15 +152,11 @@ class FileIntegrityRecord:
         }
 
 
-def _raw_integrity_receipt_entries(integrity: dict[str, object]) -> list[object]:
-    """Flatten ``integrity.tables`` / ``integrity.assets`` after shape checks.
-
-    Missing keys keep the exporter defaults (empty object / empty array).
-    A present JSON ``null`` or wrong container type is unreadable input
-    (exit 2), not a traceback: ``dict.get`` defaults do not apply when the
-    key exists with value ``null``, so ``.values()`` / iteration used to
-    raise ``AttributeError`` / ``TypeError`` through the CLI (#575).
-    """
+def _parse_integrity_receipt(integrity: object) -> list[FileIntegrityRecord]:
+    if not isinstance(integrity, dict):
+        raise ValueError(
+            f"format.json integrity must be a JSON object, got {type(integrity).__name__}"
+        )
     tables = integrity.get("tables", {})
     if not isinstance(tables, dict):
         raise ValueError(
@@ -199,17 +167,26 @@ def _raw_integrity_receipt_entries(integrity: dict[str, object]) -> list[object]
         raise ValueError(
             f"format.json integrity.assets must be a JSON array, got {type(assets).__name__}"
         )
-    return [*tables.values(), *assets]
+    receipt_records = [_parse_file_integrity_record(entry) for entry in (*tables.values(), *assets)]
+    # A missing file and its missing receipt entry evade every per-file check.
+    stored_content_id = integrity.get("content_id")
+    if not isinstance(stored_content_id, str) or not stored_content_id:
+        raise ValueError(
+            "format.json integrity receipt carries no usable content_id; "
+            "the delivered member set cannot be checked against the receipt"
+        )
+    recomputed_content_id = _inventory_content_id(receipt_records)
+    if recomputed_content_id != stored_content_id:
+        raise ValueError(
+            "format.json integrity receipt is internally inconsistent: recomputed "
+            f"inventory content_id {recomputed_content_id!r} != stored "
+            f"{stored_content_id!r}; the receipt no longer describes the delivered set"
+        )
+
+    return receipt_records
 
 
 def _parse_file_integrity_record(entry: object) -> FileIntegrityRecord:
-    """Check one raw marker entry at the boundary and type it.
-
-    Strict, no coercion: a receipt whose ``sha256`` arrived as a JSON number
-    used to fall through to a per-file comparison that can never succeed and
-    was reported as damaged bytes; the truth is that the receipt itself is
-    malformed, which is unreadable input (#489).
-    """
     if not isinstance(entry, dict):
         raise ValueError(
             f"integrity receipt entry must be a JSON object, got {type(entry).__name__}"
@@ -242,20 +219,7 @@ def _file_integrity_record(relative_path: str, absolute_path: Path) -> FileInteg
 
 
 def _inventory_content_id(entries: list[FileIntegrityRecord]) -> str:
-    """Full SHA-256 of the normalized integrity inventory.
-
-    Entries are sorted by ``path`` and serialized with stable separators so the
-    digest depends only on the delivered set, not write order. It catches
-    corruption and accidental loss: a truncated table, a partial transfer, a
-    member that never arrived. It is not a tamper defence, because it travels
-    unsigned inside the same ``format.json`` it describes, so anyone who edits
-    a table can recompute it.
-
-    This is a delivery receipt, not an episode identity. The field name
-    ``content_id`` matches prepared-manifest receipts (#389) but the value is
-    full-length like the per-file hashes and Croissant's SHA-256
-    recommendation.
-    """
+    """Canonicalize v1 inventory order and JSON whitespace before hashing."""
     normalized = sorted(entries, key=lambda record: record.path)
     payload = json.dumps(
         [record.to_dict_for_hashing() for record in normalized],
@@ -268,15 +232,6 @@ def _inventory_content_id(entries: list[FileIntegrityRecord]) -> str:
 def _build_snapshot_integrity_marker_fields(
     staging_directory: Path,
 ) -> dict[str, object]:
-    """Additive ``integrity`` block for ``format.json`` under format version 1.
-
-    Required Parquet tables and every regular file under ``assets/`` (copy mode)
-    get ``path`` / ``size_bytes`` / ``sha256``. ``content_id`` digests that
-    normalized inventory so ``verify_dataset_snapshot`` can detect a deleted
-    member even when every remaining file still matches. References mode leaves
-    ``assets`` empty: remote media are not fetched for hashing. Copy mode
-    re-reads each copied asset once after the copy to compute its hash.
-    """
     tables: dict[str, FileIntegrityRecord] = {}
     for table_name, file_name in _REQUIRED_TABLE_FILES.items():
         absolute_path = staging_directory / file_name
@@ -322,11 +277,11 @@ def _copy_query_to_parquet(
 
 def _register_selected_episode_ids(
     connection: duckdb.DuckDBPyConnection, manifest: Path | str | None
-) -> int:
+) -> None:
     if manifest is None:
         connection.execute(
             "CREATE TEMP TABLE snapshot_selected_episode_ids AS "
-            "SELECT episode_id FROM episodes_latest"
+            "SELECT DISTINCT episode_id FROM episodes_latest"
         )
     else:
         local_manifest = fetch_uri(manifest)
@@ -370,11 +325,6 @@ def _register_selected_episode_ids(
             "snapshot manifest selects episode IDs absent from the catalog; "
             f"first missing values: {examples}"
         )
-
-    (selected_episode_count,) = connection.execute(
-        "SELECT count(*) FROM snapshot_selected_episode_ids"
-    ).fetchone() or (0,)
-    return int(selected_episode_count)
 
 
 def _samples_snapshot_query(connection: duckdb.DuckDBPyConnection) -> str:
@@ -442,26 +392,6 @@ def _samples_snapshot_query(connection: duckdb.DuckDBPyConnection) -> str:
         LEFT JOIN snapshot_primary_media primary_media USING (episode_id)
         ORDER BY episodes.episode_id
     """
-
-
-def _register_latest_check_runs(connection: duckdb.DuckDBPyConnection) -> None:
-    connection.execute(
-        """
-        CREATE TEMP VIEW snapshot_check_runs_latest AS
-        SELECT * EXCLUDE (row_rank) FROM (
-            SELECT
-                check_runs.* EXCLUDE (recorded_at),
-                episodes.recorded_at,
-                row_number() OVER (
-                    PARTITION BY check_runs.episode_id, check_runs.check_name
-                    ORDER BY episodes.recorded_at DESC, check_runs.run_fingerprint DESC
-                ) AS row_rank
-            FROM check_runs
-            JOIN episodes_raw episodes USING (episode_id, run_fingerprint)
-            JOIN snapshot_selected_episode_ids selected USING (episode_id)
-        ) WHERE row_rank = 1
-        """
-    )
 
 
 def _media_kind_for_mime_type(mime_type: str | None) -> _SnapshotMediaKind:
@@ -831,12 +761,7 @@ _DatasetSnapshotDestination = (
     _NewDatasetSnapshotDestination | _ReplaceableDatasetSnapshotDestination
 )
 
-# The snapshot export renders the same status vocabulary as the curation views,
-# from the same builder, over its own selected-episode check-runs view.
-_SNAPSHOT_STATUS_CASE = episode_status_case_sql(
-    quarantined_column="episodes.quarantined",
-    check_runs_relation="snapshot_check_runs_latest",
-)
+_SNAPSHOT_STATUS_CASE = episode_status_case_sql(quarantined_column="episodes.quarantined")
 
 
 def _parse_dataset_snapshot_destination(
@@ -982,8 +907,7 @@ def export_dataset_snapshot(
             catalog_location = LocalStorageRoot(catalog_location.path.resolve(strict=True))
         connection = open_catalog_connection(catalog_location)
         try:
-            episode_count = _register_selected_episode_ids(connection, manifest)
-            _register_latest_check_runs(connection)
+            _register_selected_episode_ids(connection, manifest)
 
             measurement_count = _copy_query_to_parquet(
                 connection,
@@ -1016,23 +940,27 @@ def export_dataset_snapshot(
                         media_count, copied_media_count = _write_media_table(
                             connection, staging_directory, artifact_workspace
                         )
-            _copy_query_to_parquet(
+            episode_count = _copy_query_to_parquet(
                 connection,
                 _samples_snapshot_query(connection),
                 staging_directory / _SAMPLES_TABLE_FILE_NAME,
             )
             check_run_count = _copy_query_to_parquet(
                 connection,
-                "SELECT * FROM snapshot_check_runs_latest ORDER BY episode_id, check_name",
+                """
+                SELECT runs.*
+                FROM check_runs_latest runs
+                JOIN snapshot_selected_episode_ids selected USING (episode_id)
+                ORDER BY runs.episode_id, runs.check_name
+                """,
                 staging_directory / _CHECK_RUNS_TABLE_FILE_NAME,
             )
             tag_count = _copy_query_to_parquet(
                 connection,
                 """
-                SELECT tags.* EXCLUDE (recorded_at), latest.recorded_at
-                FROM tags
-                JOIN snapshot_check_runs_latest latest
-                  USING (episode_id, run_fingerprint, check_name)
+                SELECT tags.*
+                FROM tags_latest tags
+                JOIN snapshot_selected_episode_ids selected USING (episode_id)
                 ORDER BY tags.episode_id, tags.check_name, tags.tag
                 """,
                 staging_directory / _TAGS_TABLE_FILE_NAME,
@@ -1040,10 +968,9 @@ def export_dataset_snapshot(
             interval_count = _copy_query_to_parquet(
                 connection,
                 """
-                SELECT intervals.* EXCLUDE (recorded_at), latest.recorded_at
-                FROM intervals
-                JOIN snapshot_check_runs_latest latest
-                  USING (episode_id, run_fingerprint, check_name)
+                SELECT intervals.*
+                FROM intervals_latest intervals
+                JOIN snapshot_selected_episode_ids selected USING (episode_id)
                 ORDER BY intervals.episode_id, intervals.check_name,
                          intervals.start_ns, intervals.end_ns
                 """,
@@ -1092,43 +1019,13 @@ def verify_dataset_snapshot(
 ) -> "VerificationReport":
     """Check a delivered dataset snapshot against the receipt inside it.
 
-    Re-reads every table and copied asset named in the ``integrity`` block of
-    ``format.json`` and compares sizes and SHA-256 digests, resolving every
-    recorded path strictly relative to the handed snapshot directory. A
-    recorded path is never read as absolute, so a snapshot moved or copied
-    to another root verifies in place. Returns every finding in one report
-    instead of raising at the first mismatch, because a partial transfer
-    usually damages more than one file.
+    Resolve all receipt paths under this directory. Report every missing,
+    truncated or changed file and ignore extras. Check size before hashing.
+    A missing receipt leaves a legacy delivery unverifiable. A malformed or
+    inconsistent receipt or an escaping path raises instead.
 
-    Findings use the shared reason vocabulary from ``hflow.verification``
-    (#432 contract, #454 shape), each meaning something different:
-
-    - ``content-id-mismatch``: the sha256 of the file under this root does
-      not match the sha256 recorded in the receipt.
-    - ``missing``: named in the receipt, absent under this root.
-    - ``size-mismatch``: size differs first; the hash read is skipped.
-    - ``no-receipt``: a valid pre-#401 ``format.json`` with no
-      ``integrity`` key. That snapshot is unverifiable, not corrupt.
-
-    Unreadable input (a missing directory, a missing or unparsable
-    ``format.json``, or a receipt ``path`` that is absolute / contains ``..``
-    / carries a Windows drive letter) raises instead: that is not a finding
-    about a delivered snapshot, it is the wrong input entirely. Path
-    containment reuses :func:`hflow.storage._validated_relative_key` so the
-    verifier and storage roots share one answer to "is this key inside the
-    root", and the check runs before any file read (#469). The same exit-2
-    class applies to a receipt that is internally inconsistent with itself:
-    a missing or malformed ``content_id``, or a recomputed inventory hash
-    that disagrees with the stored one, means the receipt no longer
-    describes the delivered set (tampering or a truncated write).
-
-    Extra files under ``assets/`` that the receipt does not name are ignored:
-    the receipt covers what was exported, not everything a recipient may add.
-
-    This catches corruption, truncation, and partial transfer. It is not a
-    tamper defence: the receipt travels unsigned inside the same
-    ``format.json`` it describes, so anyone who can rewrite a table can
-    recompute the hashes to match.
+    The unsigned receipt detects accidental damage, not deliberate changes
+    to both the delivery and its receipt.
     """
     from hflow.verification import (
         REASON_CONTENT_ID_MISMATCH,
@@ -1156,11 +1053,6 @@ def verify_dataset_snapshot(
     if not isinstance(format_marker, dict):
         raise ValueError(f"format.json must be a JSON object, got {type(format_marker).__name__}")
 
-    # Format identity gate (#472), sharing the exporter's predicate so the two
-    # can never drift apart. Exit 0 then means "this is an HFlow snapshot and
-    # the receipt matched", never "some directory with an integrity-shaped key
-    # matched". The message names the values found and calls out the version's
-    # type, because a JSON number 1 is the easy mistake to make.
     found_format = format_marker.get("format")
     found_version = format_marker.get("format_version")
     if not _marker_identifies_dataset_snapshot(format_marker):
@@ -1174,7 +1066,6 @@ def verify_dataset_snapshot(
         )
 
     if "integrity" not in format_marker:
-        # A valid v1 snapshot from before #401: verifiable nothing, corrupt nothing.
         return VerificationReport(
             status=VerificationStatus.UNVERIFIABLE,
             findings=[
@@ -1188,52 +1079,7 @@ def verify_dataset_snapshot(
                 ),
             ],
         )
-    integrity = format_marker["integrity"]
-    # No exporter writes a non-object integrity, so a present one is a
-    # malformed receipt (exit 2), not a pre-#401 marker (exit 3) (#671).
-    if not isinstance(integrity, dict):
-        raise ValueError(
-            f"format.json integrity must be a JSON object, got {type(integrity).__name__}"
-        )
-
-    # Boundary parse (#489 / #575): receipt containers and entries arrive from
-    # external JSON with unknown types; they become typed records here or the
-    # verify refuses, naming the field. Refusal is exit 2 unreadable input,
-    # not a finding or a traceback: a receipt whose sha256 arrived as a
-    # number used to fall through to a per-file comparison that can never
-    # succeed and was reported as damaged bytes, and a null tables/assets
-    # container used to raise AttributeError/TypeError through the CLI.
-    receipt_records = [
-        _parse_file_integrity_record(entry) for entry in _raw_integrity_receipt_entries(integrity)
-    ]
-
-    # The deleted-member gate (#473): when a receipt entry and its file are
-    # both gone, the surviving entries are self-consistent and every per-file
-    # check passes; only the stored inventory hash, computed over the original
-    # set, differs from the hash of what remains. Recompute it exactly as the
-    # exporter did and refuse a receipt that no longer describes the delivered
-    # set. Internal inconsistency is unreadable input, not damage, so it
-    # raises to exit 2 like an unparsable marker rather than reporting
-    # findings.
-    stored_content_id = integrity.get("content_id")
-    if not isinstance(stored_content_id, str) or not stored_content_id:
-        raise ValueError(
-            "format.json integrity receipt carries no usable content_id; "
-            "the delivered member set cannot be checked against the receipt"
-        )
-    recomputed_content_id = _inventory_content_id(receipt_records)
-    if recomputed_content_id != stored_content_id:
-        raise ValueError(
-            "format.json integrity receipt is internally inconsistent: recomputed "
-            f"inventory content_id {recomputed_content_id!r} != stored "
-            f"{stored_content_id!r}; the receipt no longer describes the delivered set"
-        )
-
-    for record in receipt_records:
-        # Containment (#469): refuse before any read. Absolute paths discard
-        # the handed root under pathlib; ``..`` climbs out of it. Both are
-        # malformed receipts (exit 2), not damaged bytes. Reuse the storage
-        # key validator so this family has one implementation.
+    for record in _parse_integrity_receipt(format_marker["integrity"]):
         try:
             relative_path = _validated_relative_key(record.path)
         except ValueError as error:

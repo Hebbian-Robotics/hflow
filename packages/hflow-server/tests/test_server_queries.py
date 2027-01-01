@@ -14,10 +14,6 @@ def _created_query(api: TestClient, name: str, sql: str) -> dict:
     return response.json()
 
 
-def test_queries_start_empty(writable_api: TestClient) -> None:
-    assert writable_api.get("/api/v1/queries").json() == {"queries": []}
-
-
 def test_saved_query_registry_cap_refuses_the_first_entry_past_the_limit(
     writable_api: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -37,6 +33,7 @@ def test_saved_query_registry_cap_refuses_the_first_entry_past_the_limit(
 
 
 def test_create_list_update_delete_roundtrip(writable_api: TestClient) -> None:
+    assert writable_api.get("/api/v1/queries").json() == {"queries": []}
     created = _created_query(writable_api, "ok cut", "SELECT * FROM episodes")
     assert set(created) == {"id", "name", "sql", "updated_at"}
     assert created["name"] == "ok cut"
@@ -134,6 +131,7 @@ def test_the_body_cap_holds_without_a_declared_content_length(writable_api: Test
 
 
 def test_query_writes_are_403_when_read_only(read_only_api: TestClient) -> None:
+    assert read_only_api.get("/api/v1/config").json()["read_only"] is True
     assert read_only_api.get("/api/v1/queries").status_code == 200  # reading stays open
     refusals = [
         read_only_api.post("/api/v1/queries", json={"name": "x", "sql": "SELECT 1"}),

@@ -33,6 +33,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from hflow._field_guards import require_format_version
 from hflow.storage import StorageRoot, is_bucket_url, parse_storage_root
 
 PROJECT_CONFIG_FILE_NAME = "hflow.toml"
@@ -43,11 +44,6 @@ PROJECT_CONFIG_FILE_NAME = "hflow.toml"
 # command line.
 DEFAULT_PIPELINE_FILE_NAME = "pipeline.py"
 
-# Versions the FILE's shape, not the episode schema and not the catalog
-# layout -- hence ``config_version`` rather than the ``schema_version`` that
-# already means "episode format" in provenance, in the catalog, and in
-# staleness queries. Same convention as ``identity_version`` in
-# workspace.json and ``manifest_version`` in hflow-bundle.json.
 PROJECT_CONFIG_VERSION = 1
 
 _CONFIG_VERSION_KEY = "config_version"
@@ -123,13 +119,12 @@ def parse_project_config(
             f"invalid {PROJECT_CONFIG_FILE_NAME} at {source_description}: {error}"
         ) from error
 
-    config_version = parsed.get(_CONFIG_VERSION_KEY, PROJECT_CONFIG_VERSION)
-    if config_version != PROJECT_CONFIG_VERSION:
-        raise ValueError(
-            f"{PROJECT_CONFIG_FILE_NAME} at {source_description} has "
-            f"{_CONFIG_VERSION_KEY} {config_version!r}; this build reads version "
-            f"{PROJECT_CONFIG_VERSION!r}"
-        )
+    require_format_version(
+        parsed.get(_CONFIG_VERSION_KEY, PROJECT_CONFIG_VERSION),
+        _CONFIG_VERSION_KEY,
+        supported=PROJECT_CONFIG_VERSION,
+        source=f"{PROJECT_CONFIG_FILE_NAME} at {source_description}",
+    )
     unknown_keys = sorted(set(parsed) - _KNOWN_KEYS)
     if unknown_keys:
         # A typo in a settings file is silent by nature: the setting simply

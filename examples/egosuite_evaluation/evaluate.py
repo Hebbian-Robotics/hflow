@@ -351,10 +351,6 @@ def _resolved_mcap_paths(raw_paths: Sequence[Path]) -> tuple[Path, ...]:
     return deduplicated_paths
 
 
-def _source_episode_name(source_path: Path) -> str:
-    return source_path.stem
-
-
 def _source_uri_by_path(source_paths: Sequence[Path]) -> dict[Path, str]:
     identity_app = hflow.App(
         "egosuite-projected-hand-label-source-identity",
@@ -389,8 +385,11 @@ def select_episode_paths(
     )
 
 
+def _frame_sampling_rank(sample_seed: int, source_uri: str, frame_index: int) -> str:
+    return _sha256_text(f"{sample_seed}\0{source_uri}\0{frame_index}")
+
+
 def _selected_frame_indices(
-    source_path: Path,
     source_frame_count: int,
     *,
     source_uri: str,
@@ -412,7 +411,7 @@ def _selected_frame_indices(
         raise ValueError("sample seed must be nonnegative")
     ranked_frame_indices = sorted(
         eligible_frame_indices,
-        key=lambda frame_index: _sha256_text(f"{sample_seed}\0{source_uri}\0{frame_index}"),
+        key=lambda frame_index: _frame_sampling_rank(sample_seed, source_uri, frame_index),
     )
     return sorted(ranked_frame_indices[:samples_per_episode])
 
@@ -569,7 +568,7 @@ def _complete_projected_label(
     )
     return ProjectedHandFrameLabel(
         source_path=source_path,
-        source_episode=_source_episode_name(source_path),
+        source_episode=source_path.stem,
         camera_view=camera_view,
         frame_index=frame_index,
         left_in_frame_joint_count=projected_left_hand.in_frame_joint_count,
@@ -614,7 +613,6 @@ def load_projected_hand_labels(
             _topic_message_counts(episode),
         )
         selected_frame_indices = _selected_frame_indices(
-            source_path,
             source_frame_count,
             source_uri=source_uri,
             frame_stride=frame_stride,
@@ -702,8 +700,8 @@ def select_stratified_labels(
             label for label in all_labels if label.expected_hand_count == expected_hand_count
         ]
         matching_labels.sort(
-            key=lambda label: _sha256_text(
-                f"{sample_seed}\0{source_uri_by_path[label.source_path]}\0{label.frame_index}"
+            key=lambda label: _frame_sampling_rank(
+                sample_seed, source_uri_by_path[label.source_path], label.frame_index
             )
         )
         selected_frame_keys.update(
@@ -1034,6 +1032,10 @@ class RunMetadata:
             raise ValueError(f"could not read run metadata {metadata_path}: {error}") from error
         if not isinstance(document, dict):
             raise ValueError(f"{metadata_path} must contain a JSON object")
+        return cls.from_document(document, metadata_path)
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, object], metadata_path: Path) -> RunMetadata:
         context = str(metadata_path)
         return cls(
             label=_required_run_metadata_string(document, "label", context),
@@ -1099,26 +1101,12 @@ def _run_metadata_document(configuration: EvaluationConfiguration) -> dict[str, 
     }
 
 
-def _run_metadata(configuration: EvaluationConfiguration) -> RunMetadata:
-    document = _run_metadata_document(configuration)
-    return RunMetadata(
-        label=configuration.label,
-        fingerprint=str(document["fingerprint"]),
-        model=configuration.model,
-        camera_view=configuration.camera_view.value,
-        frame_stride=configuration.frame_stride,
-        episode_count=configuration.episode_count,
-        samples_per_episode=configuration.samples_per_episode,
-        samples_per_hand_count=configuration.samples_per_hand_count,
-        sample_seed=configuration.sample_seed,
-        document=document,
-    )
-
-
 def _prepare_output_directory(configuration: EvaluationConfiguration) -> RunMetadata:
     configuration.output_directory.mkdir(parents=True, exist_ok=True)
     metadata_path = configuration.output_directory / RUN_METADATA_FILE_NAME
-    current_metadata = _run_metadata(configuration)
+    current_metadata = RunMetadata.from_document(
+        _run_metadata_document(configuration), metadata_path
+    )
     if metadata_path.is_file():
         existing_metadata = RunMetadata.from_json_file(metadata_path)
         if existing_metadata.fingerprint != current_metadata.fingerprint:

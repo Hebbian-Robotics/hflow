@@ -20,7 +20,6 @@ from hflow._file_digest import sha256_hex_of_file
 from hflow.ffmpeg import ffmpeg_path, ffmpeg_version, media_input_was_rejected, run_media_command
 from hflow.format import (
     CANONICAL_VIDEO_SCHEMA_NAME,
-    GOP_SECONDS,
     METADATA_RECORD_EPISODE,
     NANOSECONDS_PER_SECOND,
 )
@@ -206,12 +205,7 @@ def _render_h264_access_units(
     through without a JPEG intermediate.
     """
     fps = config.image_hz if config.frame_count > 1 else 1.0
-    gop_seconds = (
-        transform_config.gop_seconds
-        if transform_config.gop_seconds is not None
-        else GOP_SECONDS[transform_config.gop_preset]
-    )
-    gop_frames = max(1, round(gop_seconds * fps))
+    gop_frames = transform_config.gop_frames(fps)
     x264_params = canonical_x264_parameters(gop_frames)
     annex_b_path = working_directory / "excerpt.h264"
     output_flags = [
@@ -397,11 +391,7 @@ def _import_inspected_video(
                     "ffmpeg_version": ffmpeg_version(),
                     "landing_format": "h264",
                     "crf": str(transform_config.crf),
-                    "gop_seconds": str(
-                        transform_config.gop_seconds
-                        if transform_config.gop_seconds is not None
-                        else GOP_SECONDS[transform_config.gop_preset]
-                    ),
+                    "gop_seconds": str(transform_config.effective_gop_seconds),
                     "maximum_encoded_bytes": str(config.maximum_encoded_bytes),
                 },
             )

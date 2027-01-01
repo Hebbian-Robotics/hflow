@@ -1,25 +1,10 @@
-"""Shared verification types for every ``hflow verify ...`` command.
-
-``VerificationReport`` is the common surface for delivery verifiers: a
-verifier reads the receipt a delivery carries, compares it to the bytes
-under the root being verified, and returns one report. Files nobody
-listed are ignored. The LeRobot import verifier
-(:func:`hflow.importers.lerobot_verify.verify_lerobot_import`, #454) and the
-dataset snapshot verifier (:func:`hflow.snapshot.verify_dataset_snapshot`,
-#428) both return this shape, so one CLI and one exit-code mapping cover
-every delivered artifact.
-
-Reasons use a closed string enum so callers can branch on a documented set of
-values.
-``exit_code_for`` maps a report to the verify-family exit codes: 0 clean,
-1 damaged, 3 unverifiable. Exit 2 (unreadable input) is raised as an
-exception before a report exists.
-"""
+"""Shared delivery verification outcomes for the CLI and Python callers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import assert_never
 
 
 class VerificationReason(StrEnum):
@@ -28,7 +13,6 @@ class VerificationReason(StrEnum):
     MISSING = "missing"
     SIZE_MISMATCH = "size-mismatch"
     CONTENT_ID_MISMATCH = "content-id-mismatch"
-    # #428: a readable snapshot format.json that carries no integrity receipt.
     NO_RECEIPT = "no-receipt"
 
 
@@ -76,15 +60,11 @@ class VerificationReport:
 
 
 def exit_code_for(report: VerificationReport) -> int:
-    """Map a readable verification outcome to the verify-family exit code.
-
-    ``0`` clean, ``1`` damaged, ``3`` unverifiable. Exit ``2`` (unreadable
-    input) is raised as an exception before a report exists.
-    """
+    """Unreadable inputs exit with code 2 before a report exists."""
     if report.status is VerificationStatus.OK:
         return 0
     if report.status is VerificationStatus.DAMAGED:
         return 1
     if report.status is VerificationStatus.UNVERIFIABLE:
         return 3
-    raise AssertionError(f"unhandled verification status {report.status!r}")
+    assert_never(report.status)

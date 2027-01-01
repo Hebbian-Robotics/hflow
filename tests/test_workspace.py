@@ -15,14 +15,10 @@ from hflow.workspace import WORKSPACE_IDENTITY_VERSION, Workspace
 
 class TestWorkspaceLayout:
     def test_workspace_owns_the_data_root_layout(self, tmp_path: Path) -> None:
-        workspace = Workspace.parse(tmp_path)
+        workspace = hflow.App("pipeline", data_root=tmp_path).workspace
         assert workspace.episodes_root == LocalStorageRoot(tmp_path / "episodes")
         assert workspace.catalog_root == LocalStorageRoot(tmp_path / "catalog")
         assert workspace.test_runs_root == LocalStorageRoot(tmp_path / "test-runs")
-
-    def test_app_routes_its_layout_through_the_workspace(self, tmp_path: Path) -> None:
-        app = hflow.App("pipeline", data_root=tmp_path)
-        assert app.workspace.catalog_root == LocalStorageRoot(tmp_path / "catalog")
 
 
 class TestWorkspaceIdentity:
@@ -34,8 +30,6 @@ class TestWorkspaceIdentity:
         assert first_identity.workspace_id
         assert (tmp_path / "workspace.json").is_file()
 
-        # A second initializer (a re-run, or another process) gets the SAME
-        # identity: the id must survive re-initialization, or it is not one.
         second_identity = Workspace.parse(tmp_path).ensure_identity()
         assert second_identity == first_identity
         assert Workspace.parse(tmp_path).identity() == first_identity
@@ -45,6 +39,21 @@ class TestWorkspaceIdentity:
         [
             pytest.param("not json at all", "invalid workspace identity", id="corrupt-json"),
             pytest.param("[]", "expected a JSON object", id="not-an-object"),
+            pytest.param(
+                '{"workspace_id": "foo", "created_at": "bar"}',
+                "identity_version",
+                id="missing-version",
+            ),
+            pytest.param(
+                '{"identity_version": true, "workspace_id": "foo", "created_at": "bar"}',
+                "identity_version",
+                id="boolean-version",
+            ),
+            pytest.param(
+                '{"identity_version": 1.0, "workspace_id": "foo", "created_at": "bar"}',
+                "identity_version",
+                id="float-version",
+            ),
             pytest.param(
                 json.dumps({"identity_version": 99, "workspace_id": "foo", "created_at": "bar"}),
                 f"has identity_version 99.*this build reads version {WORKSPACE_IDENTITY_VERSION}",

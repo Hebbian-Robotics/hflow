@@ -1,33 +1,4 @@
-"""Pinned ffmpeg/ffprobe management.
-
-Different ffmpeg versions genuinely produce different measurements -- the
-binary is a measuring instrument -- so the SDK never silently uses whatever is
-on PATH. ffprobe ships in the same release archive and must match the ffmpeg
-it probes for, so the pair is installed together and resolved by the same
-policy. Resolution order for ffmpeg:
-
-1. Explicit user override via ``HFLOW_FFMPEG`` (a deliberate choice;
-   used by tests and users with their own managed builds).
-2. The pinned static build, auto-downloaded once into the user cache dir and
-   sha256-verified (Linux x86_64/aarch64 from BtbN/FFmpeg-Builds dated
-   release assets; Windows runs the Linux path under WSL2). On Linux there is
-   deliberately NO PATH fallback: either the pinned build resolves or we raise
-   with instructions, so two Linux machines can never silently disagree.
-3. On platforms without a pinned build (macOS, native Windows), the PATH
-   binary, with a loud warning. Whatever is resolved, its version string is
-   recorded in every measurement identity (``provenance/v1``).
-
-ffprobe mirrors that order via ``HFLOW_FFPROBE``, with one exception:
-when the ffmpeg override is set but no ffprobe override is, the sibling
-``ffprobe`` next to the overridden ffmpeg wins (the user's build ships its own
-matching probe), falling back to PATH with the loud warning.
-
-Cache layout: ``<user cache>/hflow/ffmpeg/<release tag>-<machine>/``
-holds BOTH ``ffmpeg`` and ``ffprobe``; an install counts as complete only when
-both binaries are present. Older installs placed a lone ``ffmpeg`` in the same
-directory -- such incomplete directories are healed by re-extracting both
-binaries from a fresh verified download.
-"""
+"""Resolve a matching FFmpeg pair. Linux requires a verified pin unless overridden."""
 
 import logging
 import os
@@ -212,8 +183,7 @@ def _which_with_pinning_warning(binary_name: str, override_env_var: str) -> Path
 
 @lru_cache(maxsize=1)
 def ffmpeg_path() -> Path:
-    """Resolve the ffmpeg binary per the policy above."""
-    # (1) Explicit override always wins.
+    """Prefer HFLOW_FFMPEG, otherwise use the Linux pin or the platform PATH."""
     override = os.environ.get(FFMPEG_ENV_VAR)
     if override:
         # Preserve the selected directory across subprocess working directories.
@@ -222,10 +192,8 @@ def ffmpeg_path() -> Path:
         if not override_path.is_file():
             raise FfmpegNotFoundError(f"{FFMPEG_ENV_VAR}={override} does not exist")
         return override_path
-    # (2) Linux: the pinned build (auto-downloaded), never PATH.
     if platform.system() == "Linux":
         return _resolve_pinned_linux_install_dir() / "ffmpeg"
-    # (3) Non-Linux only: PATH fallback with a loud warning.
     path_binary = _which_with_pinning_warning("ffmpeg", FFMPEG_ENV_VAR)
     if path_binary is None:
         raise FfmpegNotFoundError(
@@ -237,8 +205,7 @@ def ffmpeg_path() -> Path:
 
 @lru_cache(maxsize=1)
 def ffprobe_path() -> Path:
-    """Resolve the ffprobe binary per the policy above."""
-    # (1) Explicit override always wins.
+    """Prefer HFLOW_FFPROBE, then a sibling of an explicit FFmpeg override."""
     override = os.environ.get(FFPROBE_ENV_VAR)
     if override:
         override_path = Path(override).absolute()
@@ -259,10 +226,8 @@ def ffprobe_path() -> Path:
                 f"({sibling_ffprobe}) or on PATH. Set {FFPROBE_ENV_VAR}=/path/to/ffprobe."
             )
         return path_binary
-    # (3) Linux: the pinned build (auto-downloaded), never PATH.
     if platform.system() == "Linux":
         return _resolve_pinned_linux_install_dir() / "ffprobe"
-    # (4) Non-Linux only: PATH fallback with a loud warning.
     path_binary = _which_with_pinning_warning("ffprobe", FFPROBE_ENV_VAR)
     if path_binary is None:
         raise FfprobeNotFoundError(
@@ -292,25 +257,12 @@ def _parse_major_version(version_line: str) -> int | None:
     return None
 
 
-def _filter_script_flag_for_major(major: int | None) -> str:
-    if major is not None and major < 7:
-        return "-filter_script:v"
-    return "-/filter:v"
-
-
 @lru_cache(maxsize=1)
 def ffmpeg_version() -> str:
     """First line of ``ffmpeg -version`` for the resolved binary."""
     return _first_version_line(ffmpeg_path())
 
 
-@lru_cache(maxsize=1)
-def _ffmpeg_major_version() -> int | None:
-    """Major version number of the resolved ffmpeg binary, or None if unparseable."""
-    return _parse_major_version(ffmpeg_version())
-
-
-@lru_cache(maxsize=1)
 def _ffmpeg_filter_script_flag() -> str:
     """Option flag for loading a video filtergraph from a file.
 
@@ -318,7 +270,8 @@ def _ffmpeg_filter_script_flag() -> str:
     which was removed in FFmpeg 9.0. Uses ``-/filter:v`` for FFmpeg >= 7.0 and unparseable
     git builds, and ``-filter_script:v`` for earlier versions.
     """
-    return _filter_script_flag_for_major(_ffmpeg_major_version())
+    major = _parse_major_version(ffmpeg_version())
+    return "-filter_script:v" if major is not None and major < 7 else "-/filter:v"
 
 
 @lru_cache(maxsize=1)

@@ -1,10 +1,4 @@
-"""Snapshot verification: the delivery checked against its receipt (#428).
-
-Every test drives the REAL pipeline: a catalog is built, a snapshot is
-exported through the public API, the delivery is damaged surgically, and
-verify_dataset_snapshot must report exactly the damage -- nothing more,
-nothing less.
-"""
+"""Verify portable snapshots and distinguish delivery damage from malformed receipts."""
 
 import copy
 import hashlib
@@ -105,56 +99,22 @@ def _rewrite_format_without_integrity(output_directory: Path) -> None:
     marker_path.write_text(json.dumps(marker, indent=2))
 
 
-@pytest.mark.parametrize("media_mode", ["references", "copy"])
-def test_clean_snapshot_verifies_clean(
-    tmp_path: Path, exported_snapshot: ExportedSnapshotCopier, media_mode: str
-) -> None:
-    output_directory, _ = exported_snapshot(tmp_path, media_mode)
-    report = verify_dataset_snapshot(output_directory)
-    assert report.ok
-    assert report.findings == []
-
-
-def test_bytes_changed_reports_content_mismatch_alone(
-    tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
-) -> None:
-    """Same size, different bytes: the receipt must call this a content
-    mismatch, not a size mismatch, and must not raise."""
-    output_directory, marker = exported_snapshot(tmp_path, "references")
-    table_path = output_directory / marker["integrity"]["tables"]["samples"]["path"]
-    _flip_middle_byte(table_path)  # same length, different content
-
-    report = verify_dataset_snapshot(output_directory)
-
-    assert not report.ok
-    assert [f.reason for f in report.findings] == ["content-id-mismatch"]
-    finding = report.findings[0]
-    assert finding.uri == marker["integrity"]["tables"]["samples"]["path"]
-    assert finding.detail
-
-
 def test_missing_file_reports_missing_alone(
     tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
 ) -> None:
     output_directory, marker = exported_snapshot(tmp_path, "references")
-    (output_directory / marker["integrity"]["tables"]["samples"]["path"]).unlink()
-
+    missing_file = marker["integrity"]["tables"]["measurements"]["path"]
+    (output_directory / missing_file).unlink()
     report = verify_dataset_snapshot(output_directory)
-
     assert not report.ok
-    assert [f.reason for f in report.findings] == ["missing"]
-    assert marker["integrity"]["tables"]["samples"]["path"] in report.findings[0].uri
+    assert [(finding.uri, finding.reason) for finding in report.findings] == [
+        (missing_file, "missing")
+    ]
 
 
 def test_removed_receipt_entry_and_file_raise_inventory_mismatch(
     tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
 ) -> None:
-    """#473's deleted-member case: when a receipt entry and its file are both
-    gone, the surviving entries agree with each other and every per-file
-    check passes; only the stored inventory content_id, computed over the
-    original set, can witness the loss. The marker is internally
-    inconsistent, so verify raises (CLI exit 2) instead of certifying."""
-
     def strip_measurements(output_directory: Path) -> None:
         entry = _edit_marker(
             output_directory, lambda marker: marker["integrity"]["tables"].pop("measurements")
@@ -167,27 +127,7 @@ def test_removed_receipt_entry_and_file_raise_inventory_mismatch(
     with pytest.raises(ValueError, match="content_id"):
         verify_dataset_snapshot(output_directory)
 
-    # A second delivery for the CLI path: the raise must map to exit 2, the
-    # unreadable-input code, not to a findings-based exit.
-    output_directory, _ = exported_snapshot(tmp_path / "cli", "references")
-    strip_measurements(output_directory)
     assert cli_main(["verify", "snapshot", str(output_directory)]) == 2
-
-
-def test_deleted_file_with_intact_receipt_reports_missing(
-    tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
-) -> None:
-    """Negative control for #473: delete the file but keep its receipt entry.
-    This is the ordinary ``missing`` path and must keep reporting DAMAGED
-    with or without the inventory gate; it exercises the per-file loop, not
-    the gate."""
-    output_directory, marker = exported_snapshot(tmp_path, "references")
-    (output_directory / marker["integrity"]["tables"]["measurements"]["path"]).unlink()
-
-    report = verify_dataset_snapshot(output_directory)
-
-    assert not report.ok
-    assert [f.reason for f in report.findings] == ["missing"]
 
 
 @pytest.mark.parametrize(
@@ -198,15 +138,6 @@ def test_deleted_file_with_intact_receipt_reports_missing(
 def test_receipt_without_a_usable_content_id_is_refused(
     tmp_path: Path, exported_snapshot: ExportedSnapshotCopier, replacement: object, label: str
 ) -> None:
-    """The other half of the #473 gate, which the mismatch test cannot reach.
-
-    A receipt whose ``content_id`` is missing or unusable cannot witness a
-    deleted member at all, so certifying it would be certifying that the
-    check ran. Deleting this branch left the whole suite green, so it needs
-    its own case. An ``integrity`` block with no ``content_id`` is not
-    something hflow writes (both arrived in #401), which is exactly why a
-    marker carrying one is unreadable input rather than damaged bytes.
-    """
     output_directory, _ = exported_snapshot(tmp_path, "references")
 
     def replace_content_id(marker: dict[str, Any]) -> None:
@@ -240,12 +171,6 @@ def test_null_or_wrong_type_integrity_containers_are_refused_at_the_boundary(
     replacement: object,
     match: str,
 ) -> None:
-    """#575: present-but-null (or wrong-type) tables/assets used to crash.
-
-    ``integrity.get("tables", {})`` does not apply when the key exists with
-    JSON ``null``, so verify raised AttributeError/TypeError through the CLI
-    instead of exit 2. Same family as #489's typed entry boundary.
-    """
     output_directory, _ = exported_snapshot(tmp_path, "references")
     _edit_marker(
         output_directory, lambda marker: marker["integrity"].__setitem__(field, replacement)
@@ -265,11 +190,6 @@ def test_null_or_wrong_type_integrity_containers_are_refused_at_the_boundary(
 def test_present_non_object_integrity_is_refused_not_reported_as_pre_401(
     tmp_path: Path, exported_snapshot: ExportedSnapshotCopier, replacement: object
 ) -> None:
-    """#671: only an absent ``integrity`` key is a pre-#401 marker (exit 3).
-
-    A present key holding anything but an object is a malformed receipt, so it
-    is unreadable input (exit 2) rather than an unverifiable legacy delivery.
-    """
     output_directory, _ = exported_snapshot(tmp_path, "references")
     _edit_marker(output_directory, lambda marker: marker.__setitem__("integrity", replacement))
 
@@ -396,18 +316,8 @@ def test_foreign_marker_is_refused_at_the_boundary(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("field", "value", "match"),
     [
-        # #472: version 1 is the only version there has ever been, and the
-        # comparison is deliberately identical to the writer, which records
-        # the version as a string. A future version raises, and so does a JSON
-        # number 1: an easy honest mistake, so the error says exactly why.
         pytest.param("format_version", "2", "format_version '2'", id="future-version"),
         pytest.param("format_version", 1, "JSON number 1 is refused", id="numeric-version"),
-        # The other half of the identity predicate.
-        # `test_foreign_marker_is_refused_at_the_boundary` uses a marker
-        # carrying neither field, so the version check alone refuses it and the
-        # format-name check is never the thing that fires. Dropping the name
-        # comparison from the predicate left the whole suite green. A marker
-        # claiming version 1 of somebody else's format is still not ours.
         pytest.param(
             "format",
             "someone-elses-dataset-snapshot",
@@ -425,15 +335,6 @@ def test_a_marker_that_is_not_our_format_version_1_is_refused(
     with pytest.raises(ValueError, match=match):
         verify_dataset_snapshot(output_directory)
     assert cli_main(["verify", "snapshot", str(output_directory)]) == 2
-
-
-def test_a_rewritten_marker_with_the_string_version_1_still_verifies(
-    tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
-) -> None:
-    """The control for the version refusals: the writer's own spelling passes."""
-    output_directory, _ = exported_snapshot(tmp_path, "references")
-    _edit_marker(output_directory, lambda marker: marker.__setitem__("format_version", "1"))
-    assert cli_main(["verify", "snapshot", str(output_directory)]) == 0
 
 
 def test_extra_files_under_assets_are_ignored(
@@ -517,49 +418,27 @@ def test_verify_is_read_only_against_the_delivery(tmp_path: Path) -> None:
     assert before == after, "verify rewrote at least one file under the delivery or catalog"
 
 
-def test_moved_root_verifies_from_the_new_root_alone(tmp_path: Path) -> None:
-    """Kingston's homework (#428): no absolute-path read may survive.
+def test_verification_reads_only_the_delivered_copy(tmp_path: Path) -> None:
+    original, marker = _export_two_episode_snapshot(tmp_path, "references")
+    delivery = tmp_path / "delivery"
+    shutil.copytree(original, delivery)
+    table_uri = marker["integrity"]["tables"]["samples"]["path"]
+    _flip_middle_byte(delivery / table_uri)
+    assert verify_dataset_snapshot(original).ok
+    assert not verify_dataset_snapshot(delivery).ok
 
-    Export to root A, copy the whole delivery to root B, delete A entirely.
-    Verify B clean; damage one file under B and verify B again. With A gone,
-    any read outside the handed root would fail or see nothing, so a clean
-    and then a damaged report can only come from B's own bytes.
-    """
-    root_a, marker = _export_two_episode_snapshot(tmp_path, "references")
-    root_b = tmp_path / "moved-delivery"
-    shutil.copytree(root_a, root_b)
-    shutil.rmtree(root_a)
+    shutil.rmtree(original)
+    damaged = verify_dataset_snapshot(delivery)
+    assert not damaged.ok
+    assert [(finding.uri, finding.reason) for finding in damaged.findings] == [
+        (table_uri, "content-id-mismatch")
+    ]
+    assert damaged.findings[0].detail
 
-    assert not root_a.exists()
-    clean_report = verify_dataset_snapshot(root_b)
-    assert clean_report.ok
-    assert clean_report.findings == []
-
-    table_path = root_b / marker["integrity"]["tables"]["samples"]["path"]
-    _flip_middle_byte(table_path)  # same length, different content
-
-    damaged_report = verify_dataset_snapshot(root_b)
-    assert not damaged_report.ok
-    assert [f.reason for f in damaged_report.findings] == ["content-id-mismatch"]
-    assert damaged_report.findings[0].uri == marker["integrity"]["tables"]["samples"]["path"]
-
-
-def test_damage_is_reported_from_the_verified_root_not_the_export_root(
-    tmp_path: Path,
-) -> None:
-    """Variant with both roots alive: a damaged copy B must be reported as
-    damaged, not masked by the still-clean original A. Verification reads
-    only the root it was handed."""
-    root_a, marker = _export_two_episode_snapshot(tmp_path, "references")
-    root_b = tmp_path / "damaged-delivery"
-    shutil.copytree(root_a, root_b)
-    table_path = root_b / marker["integrity"]["tables"]["samples"]["path"]
-    _flip_middle_byte(table_path)
-
-    assert verify_dataset_snapshot(root_a).ok
-    damaged_report = verify_dataset_snapshot(root_b)
-    assert not damaged_report.ok
-    assert [f.reason for f in damaged_report.findings] == ["content-id-mismatch"]
+    _flip_middle_byte(delivery / table_uri)
+    restored = verify_dataset_snapshot(delivery)
+    assert restored.ok
+    assert restored.findings == []
 
 
 _KNOWN_RECEIPT_ENTRIES: list[dict[str, str | int]] = [
@@ -586,71 +465,35 @@ _KNOWN_RECEIPT_ENTRIES: list[dict[str, str | int]] = [
 _GOLDEN_INVENTORY_CONTENT_ID = "b4cd6b846051175bbf1c57e5f5fcd5edee479b5cf2afd8294335c071561217bf"
 
 
-def test_inventory_digest_is_byte_identical_through_the_record_bridge() -> None:
-    """#489's hard constraint: typing the receipt entries must not move the
-    content_id hash by one byte. The old path hashes raw dicts straight from
-    the marker; the new path hashes records converted back through
-    ``to_dict_for_hashing``. Both must produce the same string and the same
-    digest, and the digest must equal the golden value."""
-    old_payload = json.dumps(
-        sorted(_KNOWN_RECEIPT_ENTRIES, key=lambda entry: str(entry["path"])),
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    records = [
-        hflow.snapshot._parse_file_integrity_record(entry) for entry in _KNOWN_RECEIPT_ENTRIES
-    ]
-    new_payload = json.dumps(
-        [record.to_dict_for_hashing() for record in sorted(records, key=lambda r: r.path)],
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-    assert new_payload == old_payload
-    assert hflow.snapshot._inventory_content_id(records) == _GOLDEN_INVENTORY_CONTENT_ID
+def test_v1_inventory_accepts_extra_metadata_without_changing_its_digest(tmp_path: Path) -> None:
+    samples, measurements, asset = _KNOWN_RECEIPT_ENTRIES
+    marker = {
+        "format": "hflow-dataset-snapshot",
+        "format_version": "1",
+        "integrity": {
+            "tables": {
+                "samples": {**samples, "note": "additional metadata"},
+                "measurements": measurements,
+            },
+            "assets": [asset],
+            "content_id": _GOLDEN_INVENTORY_CONTENT_ID,
+        },
+    }
+    (tmp_path / "format.json").write_text(json.dumps(marker))
+    report = verify_dataset_snapshot(tmp_path)
+    assert {(finding.uri, finding.reason) for finding in report.findings} == {
+        (entry["path"], "missing") for entry in _KNOWN_RECEIPT_ENTRIES
+    }
 
 
-def test_the_digest_covers_the_three_delivery_fields_and_nothing_else() -> None:
-    """Typing the entries narrowed what the digest is computed over, and that
-    is a decision rather than an accident.
-
-    Hashing raw dicts meant the digest depended on every key an entry
-    happened to carry. Hashing records means it depends on exactly ``path``,
-    ``size_bytes`` and ``sha256``, which are the three facts that define a
-    delivery. An entry carrying an extra key therefore hashes the same now
-    and used to hash differently.
-
-    The consequence to keep: additive metadata in a later format revision
-    cannot silently invalidate the digest of every snapshot already
-    exported. The consequence to know: a marker whose entries were edited to
-    add a field is no longer caught here. That is not a loss, because the
-    receipt travels unsigned inside the file it describes and was never a
-    tamper defence, and the guarantee the docs make (a deleted member stays
-    visible) is unaffected. Restoring raw-dict hashing to "tighten" this
-    would trade a real compatibility property for an imaginary one.
-    """
-    entries_with_an_extra_field = [
-        {**entry, "injected_field": "not written by hflow"} for entry in _KNOWN_RECEIPT_ENTRIES
-    ]
-    records = [
-        hflow.snapshot._parse_file_integrity_record(entry) for entry in entries_with_an_extra_field
-    ]
-
-    assert hflow.snapshot._inventory_content_id(records) == _GOLDEN_INVENTORY_CONTENT_ID
-
-    # And the deleted-member guarantee still holds over the narrowed digest.
-    assert hflow.snapshot._inventory_content_id(records[:-1]) != _GOLDEN_INVENTORY_CONTENT_ID
-
-
-def test_receipt_entry_with_numeric_sha256_is_refused_at_the_boundary() -> None:
-    """#489's silent bug: a receipt whose sha256 arrived as a JSON number
-    used to reach a per-file comparison that can never succeed and was
-    reported as damaged bytes. The boundary refuses it instead, naming the
-    field, because a malformed receipt is unreadable input."""
-    from hflow.snapshot import _parse_file_integrity_record
-
+def test_receipt_entry_with_numeric_sha256_is_refused_at_the_boundary(
+    tmp_path: Path, exported_snapshot: ExportedSnapshotCopier
+) -> None:
+    directory, marker = exported_snapshot(tmp_path, "references")
+    marker["integrity"]["tables"]["samples"]["sha256"] = 123
+    (directory / "format.json").write_text(json.dumps(marker))
     with pytest.raises(ValueError, match="sha256"):
-        _parse_file_integrity_record({"path": "samples.parquet", "size_bytes": 10, "sha256": 123})
+        verify_dataset_snapshot(directory)
 
 
 def _hand_built_snapshot_with_receipt_path(
@@ -693,15 +536,18 @@ def _hand_built_snapshot_with_receipt_path(
 
 
 def test_receipt_path_escaping_the_handed_directory_is_refused(tmp_path: Path) -> None:
-    """#469: relative ``..`` and absolute paths hash outside the root today;
-    both must raise before any read (exit 2), not report ok."""
     snap = tmp_path / "snap"
     outside = tmp_path / "outside"
     outside.mkdir()
     secret = outside / "secret.bin"
     secret.write_bytes(b"secret-bytes")
 
-    for escape_path in (f"../outside/{secret.name}", str(secret.resolve())):
+    (snap / "tables").mkdir(parents=True)
+    for escape_path in (
+        "../outside/secret.bin",
+        "tables/../../outside/secret.bin",
+        str(secret.resolve()),
+    ):
         _hand_built_snapshot_with_receipt_path(snap, receipt_path=escape_path)
         with pytest.raises(ValueError, match="must stay under the handed snapshot directory"):
             verify_dataset_snapshot(snap)
@@ -719,22 +565,3 @@ def test_receipted_symlink_resolving_outside_snapshot_is_refused(tmp_path: Path)
     with pytest.raises(ValueError, match="must resolve under the handed snapshot directory"):
         verify_dataset_snapshot(snapshot)
     assert cli_main(["verify", "snapshot", str(snapshot)]) == 2
-
-
-def test_normalized_parent_escape_through_an_existing_subdir_is_refused(
-    tmp_path: Path,
-) -> None:
-    """Kingston's third shape: ``tables/../../outside/...`` only looks like it
-    failed before because ``snap/tables/`` was missing. Create it and the bare
-    join escapes; containment must still refuse before the read."""
-    snap = tmp_path / "snap"
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (snap / "tables").mkdir(parents=True)
-    secret = outside / "secret.bin"
-    secret.write_bytes(b"secret-bytes")
-
-    _hand_built_snapshot_with_receipt_path(snap, receipt_path=f"tables/../../outside/{secret.name}")
-    with pytest.raises(ValueError, match="must stay under the handed snapshot directory"):
-        verify_dataset_snapshot(snap)
-    assert cli_main(["verify", "snapshot", str(snap)]) == 2

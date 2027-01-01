@@ -1,5 +1,6 @@
 """Verify actual selected footage and timing using small synthetic videos."""
 
+import base64
 import hashlib
 import json
 import subprocess
@@ -471,12 +472,18 @@ def test_playback_origin_handles_a_nonzero_container_start(
     assert [frame.timestamp_seconds for frame in samples.frames] == [Fraction(3, 10)]
 
 
-@pytest.mark.parametrize("limit", ["maximum_log_bytes", "maximum_frame_bytes"])
+@pytest.mark.parametrize(
+    ("limit", "expected_error"),
+    [
+        ("maximum_log_bytes", "output exceeded its limit"),
+        ("maximum_frame_bytes", "exceeded its frame byte limit"),
+    ],
+)
 def test_resource_failures_remove_partial_output(
-    color_video: Path, tmp_path: Path, limit: str
+    color_video: Path, tmp_path: Path, limit: str, expected_error: str
 ) -> None:
     output_directory = tmp_path / "samples"
-    with pytest.raises(SourceSamplingError):
+    with pytest.raises(SourceSamplingError, match=expected_error):
         sample_source_frames(
             color_video,
             output_directory,
@@ -600,8 +607,15 @@ def test_long_source_sampling_retains_the_frame_cap(tmp_path: Path, window: Sour
     assert samples.fallback_reason is KeyframeFallbackReason.TOO_FEW_KEYFRAMES
 
 
+@pytest.mark.parametrize(
+    ("sampling_arguments", "timestamps"),
+    [
+        ([], list(range(6))),
+        (["--mode", "nearest_keyframes", "--keyframe-positions", "0.25", "0.75"], [0, 2, 4]),
+    ],
+)
 def test_example_emits_complete_windows_with_readable_frame_paths(
-    color_video: Path, tmp_path: Path
+    color_video: Path, tmp_path: Path, sampling_arguments: list[str], timestamps: list[int]
 ) -> None:
     repository_root = Path(__file__).resolve().parents[1]
     completed = subprocess.run(
@@ -615,6 +629,7 @@ def test_example_emits_complete_windows_with_readable_frame_paths(
             "2500",
             "--maximum-frames",
             "4",
+            *sampling_arguments,
         ],
         check=True,
         capture_output=True,
@@ -628,25 +643,31 @@ def test_example_emits_complete_windows_with_readable_frame_paths(
         (4000, 6000),
     ]
     frames = [frame for record in records for frame in record["frames"]]
-    assert [frame["timestamp_seconds"] for frame in frames] == list(range(6))
+    assert [frame["timestamp_seconds"] for frame in frames] == timestamps
     assert all(cv2.imread(frame["path"]) is not None for frame in frames)
 
 
 def test_scoring_example_sends_every_window_to_the_endpoint_in_order(
     color_video: Path,
 ) -> None:
-    received_requests: list[dict[str, object]] = []
+    received_paths: list[str] = []
 
     class FakeChatCompletions(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            received_requests.append({"path": self.path, "body": request})
-            image_count = sum(
-                part["type"] == "image_url" for part in request["messages"][0]["content"]
-            )
-            body = json.dumps(
-                {"choices": [{"message": {"content": f"saw {image_count} frames"}}]}
-            ).encode()
+            received_paths.append(self.path)
+            colors = []
+            for part in request["messages"][0]["content"]:
+                if part["type"] != "image_url":
+                    continue
+                image = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
+                pixels = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if pixels is None:
+                    self.send_error(400, "Invalid frame")
+                    return
+                dominant_channel = pixels.mean(axis=(0, 1)).argmax()
+                colors.append(("blue", "green", "red")[dominant_channel])
+            body = json.dumps({"choices": [{"message": {"content": " ".join(colors)}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -694,9 +715,8 @@ def test_scoring_example_sends_every_window_to_the_endpoint_in_order(
         (4000, 6000),
     ]
     assert [record["frame_timestamps_seconds"] for record in records] == [[0, 1], [2, 3], [4, 5]]
-    assert [record["answer"] for record in records] == ["saw 2 frames"] * 3
-    assert all(request["path"] == "/v1/chat/completions" for request in received_requests)
-    assert len(received_requests) == 3
+    assert [record["answer"] for record in records] == ["red red", "green green", "blue blue"]
+    assert received_paths == ["/v1/chat/completions"] * 3
 
 
 @pytest.mark.parametrize("timestamp_offset", ["0", "5", "-1", "5.033333", "-3.033333"])

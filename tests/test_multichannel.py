@@ -195,6 +195,8 @@ def test_channel_selection_skips_an_unrelated_damaged_chunk(tmp_path: Path) -> N
         assert episode.timestamps(camera_id).tolist() == [1]
         assert episode.timestamps("/target").tolist() == [10, 11, 11]
         target = episode.channel("/target")
+        assert target.channel_id == target_id
+        assert target.topic == "/target"
         assert target.raw == [b"0", b"1", b"2"]
         assert target.timestamps.tolist() == [10, 11, 11]
         assert target.publish_times.tolist() == [9, 7, 6]

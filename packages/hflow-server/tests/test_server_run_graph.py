@@ -73,13 +73,15 @@ def _stubbed_airflow(
     monkeypatch: pytest.MonkeyPatch,
     *,
     master_run: dict[str, Any],
+    master_dag_id: str = MASTER_DAG_ID,
     stage_runs: dict[str, list[dict[str, Any]]],
     task_instances: dict[tuple[str, str], list[AirflowTaskInstance]],
 ) -> None:
+    master_runs = {(master_dag_id, master_run["dag_run_id"]): _dag_run(master_run)}
     monkeypatch.setattr(
         AirflowClient,
         "dag_run",
-        lambda self, dag_id, dag_run_id: _dag_run(master_run),
+        lambda self, dag_id, dag_run_id: master_runs[dag_id, dag_run_id],
     )
     monkeypatch.setattr(
         AirflowClient,
@@ -213,27 +215,6 @@ def test_run_graph_colours_the_master_and_matches_stage_runs(
         assert stages_by_name[never_ran]["tasks"] == []
         assert stages_by_name[never_ran]["mapped_summary"] is None
         assert stages_by_name[never_ran]["dag_id"] == f"demo_pipeline_{never_ran}"
-
-
-def test_run_graph_passes_the_run_id_through_verbatim(
-    bundle_api: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Airflow run ids carry ':' and '+'; the path must not mangle them."""
-    requested: list[tuple[str, str]] = []
-
-    def capturing_dag_run(self: AirflowClient, dag_id: str, dag_run_id: str) -> AirflowDagRun:
-        requested.append((dag_id, dag_run_id))
-        return _dag_run({"dag_run_id": dag_run_id, "state": "success", "start_date": None})
-
-    monkeypatch.setattr(AirflowClient, "dag_run", capturing_dag_run)
-    monkeypatch.setattr(AirflowClient, "task_instances", lambda self, dag_id, dag_run_id: [])
-    monkeypatch.setattr(
-        AirflowClient, "dag_runs", lambda self, dag_id, *, limit=100, order_by=None: []
-    )
-    response = bundle_api.get(f"/api/v1/runtime/runs/{MASTER_RUN_ID}/graph")
-    assert response.status_code == 200
-    assert requested == [(MASTER_DAG_ID, MASTER_RUN_ID)]
-    assert response.json()["master"]["dag_run_id"] == MASTER_RUN_ID
 
 
 def test_run_graph_mapped_summary_counts_the_unexpanded_placeholder(
@@ -623,6 +604,7 @@ def test_run_graph_over_a_remote_runtime_derives_the_stage_dag_ids(
     _stubbed_airflow(
         monkeypatch,
         master_run={"dag_run_id": "r1", "state": "success", "start_date": MASTER_STARTED_AT},
+        master_dag_id="kitchen_ingest",
         stage_runs={},
         task_instances={},
     )

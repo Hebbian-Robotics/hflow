@@ -32,14 +32,21 @@ from only one group. Within each group, interleave channels by ascending
 readers can skip unrelated groups. A query can touch several chunks in
 each selected group depending on message rate, window and chunk size.
 
-| Convention | Value |
+`TransformConfig.topic_groups` overrides group assignment per topic. The
+writer records each assignment in `provenance/v1` as `group/<topic>`.
+It multiplies each group's byte rate by the [preset read window](#gop-presets),
+clamps the result to the bounds below and records it as `chunk-target/<group>`.
+Setting `TransformConfig.chunk_size_bytes` pins one target for all groups and
+omits the derived targets. See the [layout measurements](./BENCHMARKS.md#real-footage-nuscenes-mini-scene).
+
+<!-- BEGIN GENERATED LAYOUT DEFAULTS -->
+| Default | Value |
 |---|---|
-| Default groups | `cameras` (topics whose schema is a camera schema; see below), `bulk` (non-camera topics averaging over 16 384 bytes per message: point clouds, occupancy grids), `state` (everything else) |
-| Group override | `TransformConfig.topic_groups` takes precedence over the defaults for each specified topic |
-| Resolved layout | Recorded per topic in `provenance/v1` as `group/<topic>` |
-| Target uncompressed chunk size | Per-group byte rate × read window, clamped to 800 KB–8 MB. `TransformConfig.chunk_size_bytes` sets a single target for all groups. See the [layout measurements](./BENCHMARKS.md#real-footage-nuscenes-mini-scene) |
-| Derived chunk targets | Recorded per group in `provenance/v1` as `chunk-target/<group>`, and only when derived (a pinned target is already in the config) |
-| Camera schemas | `foxglove.CompressedVideo`, `foxglove.CompressedImage`, `foxglove.RawImage`, `foxglove_msgs/msg/CompressedVideo`, `sensor_msgs/msg/CompressedImage`, `sensor_msgs/msg/Image` |
+| Camera group | `cameras` for `foxglove.CompressedImage`, `foxglove.CompressedVideo`, `foxglove.RawImage`, `foxglove_msgs/msg/CompressedVideo`, `sensor_msgs/msg/CompressedImage`, `sensor_msgs/msg/Image` |
+| Bulk group | `bulk` for non-camera topics averaging over 16,384 bytes per message |
+| Remaining topics | `state` |
+| Adaptive chunk target bounds | 800,000 to 8,000,000 uncompressed bytes |
+<!-- END GENERATED LAYOUT DEFAULTS -->
 
 Writer mechanics (implemented by the shared `hebbian-mcap` package; equivalent layouts are conforming as long as the rule above holds):
 
@@ -81,13 +88,16 @@ Pass-through video keeps the recorder's keyframe cadence and pixel format.
 
 ### GOP presets
 
-GOP length is a storage-versus-seek tradeoff determined by how training reads
-the video. The writer provides presets for common access patterns:
+Short intervals reduce seek costs for sparse training samples. Long intervals
+favor compression for contiguous sequences. Overriding `gop_seconds` leaves
+the preset's chunk read window unchanged.
 
-| Preset | Keyframe interval | Read pattern it serves |
+<!-- BEGIN GENERATED GOP PRESETS -->
+| Preset | Encoder keyframe interval | Chunk read window |
 |---|---|---|
-| `vla` | 1.0 s | Short sparse windows (a keyframe seek per sample, so keep it cheap) |
-| `world_model` | 6.0 s | Long contiguous sequences (keyframe cost amortizes, so favor compression) |
+| `vla` | 1.0 s | 1.0 s |
+| `world_model` | 6.0 s | 6.0 s |
+<!-- END GENERATED GOP PRESETS -->
 
 `gop_frames = max(1, round(gop_seconds × fps))`, with `fps` measured from the source stream (`1e9 / median(Δ log_time)`). The `gop_seconds` stamp records the configured target. For pass-through video, see [observed keyframe intervals](#provenancev1-what-produced-this-file).
 
@@ -156,7 +166,7 @@ outcome feature.
 | `schema_version` | This format's version: `"1"` |
 | `pipeline_version` | Content hash (12 hex chars, SHA-256 prefix) of the producing transform configuration; two files with equal `pipeline_version` were produced by identical configuration |
 | `ffmpeg_version` | FFmpeg version for transcoded video, otherwise `not-used` |
-| `gop_preset` | `vla` or `world_model` |
+| `gop_preset` | Selected [GOP preset](#gop-presets) |
 | `gop_seconds` | Encoder target in seconds. Applies to transcoded video only. |
 | `keyframe-interval/<topic>` | Keyframe interval measured off a pass-through video channel, `%g`-formatted seconds. Written per topic, only for channels the transform copied, and only when the channel carries at least two keyframes |
 | `source_uri` | Where the source recording came from (optional) |
@@ -262,7 +272,7 @@ automation. An `error` breaks the canonical convention (or the MCAP spec); a
 | `video-not-aud-delimited` | error | No AUD is present, or VCL data precedes the first AUD. |
 | `video-keyframe-missing-parameter-sets` | error | A keyframe does not carry both SPS and PPS. |
 | `video-stream-starts-mid-gop` | error | A video channel's first message is not a keyframe. |
-| `video-keyframe-cadence` | error | A structurally valid video channel's keyframes do not match the message-index grid derived from stamped `gop_seconds` and its measured frame rate, or that frame rate cannot be inferred from a populated multi-message channel. |
+| `video-keyframe-cadence` | error | Keyframes miss the grid defined by the recorded topic interval or encoder target, or the grid cannot be computed for a multi-message video channel. |
 | `read-failed` | error | Full message reading, CRC validation, or video decoding fails. |
 | `duplicate-metadata` | error | A canonical metadata record appears more than once. |
 | `channel-schema-missing` | error | A channel names a nonzero schema ID absent from the summary. |

@@ -1,15 +1,6 @@
-"""The workspace: one data root's layout and durable identity.
+"""Data-root layout and optional durable identity shared by the SDK and CLI.
 
-A single-tenant workspace holds episodes, the catalog, test runs and,
-for local roots, the rendered runtime bundle.
-
-- **Layout**. ``Workspace`` defines the paths shared by the SDK and CLI.
-- **Identity**: :meth:`Workspace.ensure_identity` mints a durable workspace
-  id into ``workspace.json`` at the data root (create-if-absent, so the
-  first writer wins and re-runs are no-ops). A path is not an identity -- a
-  workspace moved to a new bucket or mounted at a different vantage keeps
-  its id. Identity is opt-in: the open-source single-tenant flow never needs
-  it, so nothing writes the marker unless asked.
+A workspace keeps its identity when moved between paths or buckets.
 """
 
 import json
@@ -18,10 +9,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from hflow._field_guards import require_format_version
 from hflow.storage import StorageRoot, parse_storage_root
 
-# Layout facts, one owner each. These names are stored-data conventions:
-# changing any of them is a breaking layout change for existing data roots.
 EPISODES_DIRECTORY_NAME = "episodes"
 CATALOG_DIRECTORY_NAME = "catalog"
 TEST_RUNS_DIRECTORY_NAME = "test-runs"
@@ -30,8 +20,6 @@ MANIFESTS_DIRECTORY_NAME = "manifests"
 
 WORKSPACE_IDENTITY_FILE_NAME = "workspace.json"
 
-# Versions the marker's own shape (not the data-root layout): bump when the
-# JSON grows or changes meaning, so readers can refuse loudly.
 WORKSPACE_IDENTITY_VERSION = 1
 
 
@@ -51,7 +39,6 @@ class WorkspaceIdentity:
 
 
 def _parse_identity_payload(raw_payload: bytes, source_description: str) -> WorkspaceIdentity:
-    """Parse a ``workspace.json`` payload at the boundary, loudly."""
     try:
         parsed = json.loads(raw_payload)
     except json.JSONDecodeError as error:
@@ -60,12 +47,12 @@ def _parse_identity_payload(raw_payload: bytes, source_description: str) -> Work
         raise ValueError(
             f"invalid workspace identity at {source_description}: expected a JSON object"
         )
-    identity_version = parsed.get("identity_version")
-    if identity_version != WORKSPACE_IDENTITY_VERSION:
-        raise ValueError(
-            f"workspace identity at {source_description} has identity_version "
-            f"{identity_version!r}; this build reads version {WORKSPACE_IDENTITY_VERSION!r}"
-        )
+    require_format_version(
+        parsed.get("identity_version"),
+        "identity_version",
+        supported=WORKSPACE_IDENTITY_VERSION,
+        source=f"workspace identity at {source_description}",
+    )
     workspace_id = parsed.get("workspace_id")
     created_at = parsed.get("created_at")
     if not isinstance(workspace_id, str) or not workspace_id:
@@ -150,9 +137,6 @@ class Workspace:
         self.storage_root.write_bytes_if_absent(WORKSPACE_IDENTITY_FILE_NAME, candidate_payload)
         stored_identity = self.identity()
         if stored_identity is None:
-            # Not the recoverable "never minted" case identity() reports as
-            # None: the storage accepted the write and then lost it, which is
-            # an integrity failure, not a missing file.
             raise RuntimeError(
                 f"workspace identity vanished after initialization at {self.storage_root}"
             )

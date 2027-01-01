@@ -62,7 +62,7 @@ episode.
 
 | | HFlow's boundary |
 | --- | --- |
-| **Input** | Supported standard MCAP episodes directly; LeRobot Dataset v3 repositories through `hflow import lerobot` |
+| **Input** | Supported MCAP episodes directly, or import [local video](./docs/how-to/run-embedded-workers.md#import-a-video-before-processing) and [LeRobot Dataset v3](./docs/how-to/import-lerobot-v3.md) |
 | **Processing** | Your Python transforms, checks, labels, and enrichments |
 | **Execution** | In-process for development; generated Airflow 3 DAGs for scheduled runs |
 | **Durable output** | Canonical MCAP episodes, provenance, artifacts, and a Parquet catalog |
@@ -147,80 +147,38 @@ For the recommended first run on real egocentric footage, follow
 It runs HFlow's local deterministic quality baseline and two hosted semantic
 checks together. Contact us to get access to the hosted API.
 
-Use `uv run hflow --help` to see the CLI. When you are ready to schedule the
-same pipeline, continue with the [runtime guide](https://github.com/Hebbian-Robotics/hflow/blob/main/docs/RUNTIME.md). Developers
-and contributors should start with [CONTRIBUTING.md](https://github.com/Hebbian-Robotics/hflow/blob/main/CONTRIBUTING.md). Browse
-the [examples catalog](https://github.com/Hebbian-Robotics/hflow/blob/main/examples/README.md) for the egocentric-corpus and
-OpenAI vision paths.
-
-To import a LeRobot Dataset v3 episode into the same canonical MCAP boundary:
-
-```bash
-uv run hflow import lerobot \
-  --repo lerobot/pusht --revision main \
-  --camera observation.image --episode-index 0 \
-  --output-dir ./data/lerobot_pusht
-```
-
-The importer resolves `main` to an immutable source commit and records it as
-episode provenance. See the [LeRobot import guide](./docs/how-to/import-lerobot-v3.md)
-for the supported feature subset and a multi-camera example.
+Use `uv run hflow --help` to explore the CLI. To schedule the same pipeline,
+continue with the [runtime guide](./docs/RUNTIME.md).
 
 ## What it looks like
 
-This example wraps an existing joint check and adds a camera blackout gate
-for a robot teleoperation episode. The same step interface applies to
-egocentric video and other physical-AI recordings.
+The [quickstart pipeline](./examples/quickstart.py) wraps a NumPy joint
+velocity calculation and uses a critical camera check to quarantine episodes
+with too many black frames. After running the quickstart, try this from the
+repository root in `uv run python` to record the sample in the catalog.
 
 ```python
 import asyncio
-import hflow
-from hflow.asyncio_utils import run_blocking
-from hflow.checks import camera_frame_stats
-from your_existing_qc import check_joint_smoothness  # use your existing checks
+from examples.quickstart import app
 
-app = hflow.App("kitchen-pipeline")  # data root: $HFLOW_DATA_ROOT, hflow.toml, else ./data
-
-
-@app.check(version="1")
-async def joint_smoothness(ep: hflow.Episode) -> hflow.CheckResult:
-    channel = await run_blocking(ep.channel, "/joint_states")
-    joints = await run_blocking(channel.to_numpy)  # our line: extract
-    result = await run_blocking(check_joint_smoothness, joints, rate_hz=100)  # your line: unchanged
-    return hflow.CheckResult(measurements=result)  # our line: record
-
-
-@app.check(version="1", critical=True)
-async def camera_blackout(ep: hflow.Episode) -> hflow.CheckResult:
-    camera_topic = next(topic for topic in ep.cameras if "wrist_cam" in topic)
-    evidence = await camera_frame_stats(ep, cameras=[camera_topic])
-    black_frame_percent = evidence.measurements[f"{camera_topic}/black_frame_pct"]
-    assert isinstance(black_frame_percent, float)
-    return hflow.CheckResult(
-        measurements={"black_pct": black_frame_percent},
-        verdict=black_frame_percent < 50.0,  # percent; your threshold
-    )
-
-
-if __name__ == "__main__":
-    asyncio.run(app.test("episode_0001.mcap", record=True))  # include this run in the catalog
-    # Or call app.run() here to start the Compose runtime, then use `hflow ingest`.
+report = asyncio.run(app.test("data/sample/episode_0001.mcap", record=True))
+print(report.check("camera_blackout").status)
 ```
+
+See [how to adapt your existing checks](./docs/PORTING.md) for examples
+using arrays, video, frames and metadata.
 
 Every check, enrichment, and derived channel declares a version. HFlow stores
 that value exactly as written: keep it for behavior-preserving refactors, and
 bump it when old and new results should no longer be treated as comparable.
 
-Curation comes afterwards, via `hflow.curate(data_root / "catalog", sql, output="manifest.parquet")`
-or `hflow curate "<sql>"` on the command line, either way reporting coverage
-denominators alongside the manifest:
+You can apply a stricter threshold during [curation](./docs/CATALOG.md#query-from-python-or-the-cli)
+without decoding the video again. This writes a manifest of accepted episodes
+with fewer than 20% black frames and reports check coverage. Lower the
+threshold to 1% to see the synthetic episode drop out of the selection.
 
-```sql
-SELECT episode_id, uri FROM episodes
-WHERE task = 'fold_napkin'
-  AND status = 'ok'
-  AND black_pct < 1.0                      -- percent, user-owned threshold
-  AND pipeline_version = 'a41c9f27b3d8'    -- pin one reprocessing generation
+```bash
+uv run hflow curate "SELECT episode_id, uri, pipeline_version FROM episodes WHERE status = 'ok' AND black_pct < 20.0"
 ```
 
 ## Requirements

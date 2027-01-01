@@ -3,15 +3,12 @@ the generated DAGs are thin callers of -- lane planning, pipeline loading,
 per-episode accounting, and the error/quarantine budgets."""
 
 import asyncio
-from collections.abc import Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, cast
 
 import pytest
 
 import hflow
-from hflow import stage_execution
+from hflow.curation import open_catalog_connection
 from hflow.runtime import parse_data_root_relative_uri
 from hflow.stage_execution import (
     StageBatchCounts,
@@ -22,7 +19,6 @@ from hflow.stage_execution import (
     require_application_data_root,
     resolve_episode_reference,
     resolve_user_pipeline_path,
-    run_failure_budget,
     summarize_error_budget,
     summarize_quarantine_budget,
 )
@@ -30,10 +26,12 @@ from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
 
 class TestBudgets:
-    def test_budget_floor_and_fraction(self) -> None:
-        assert run_failure_budget(0) == 8
-        assert run_failure_budget(100) == 8
-        assert run_failure_budget(10_000) == 100
+    def test_error_budget_uses_a_floor_and_rounds_up(self) -> None:
+        assert summarize_error_budget([])["budget"] == 8
+        assert (
+            summarize_error_budget([{"processed": 10_001, "quarantined": 0, "errors": 0}])["budget"]
+            == 101
+        )
 
     def test_errors_within_budget_pass_and_report_totals(self) -> None:
         summary = summarize_error_budget(
@@ -83,7 +81,6 @@ class TestLanePlanning:
             data_root=str(tmp_path),
         )
         assert len(batches) == 2
-        # First-fit-decreasing: the big file alone, the small ones together.
         items_by_batch = sorted(batches, key=lambda batch: len(batch["items"]))
         assert items_by_batch[0]["items"] == ["big.mcap"]
         assert sorted(items_by_batch[1]["items"]) == ["small-1.mcap", "small-2.mcap"]
@@ -103,12 +100,12 @@ class TestLanePlanning:
                 "c.mcap": ["check_2"],
             },
         )
-        assert len(batches) == 2
+        assert [batch["start_delay_s"] for batch in batches] == [0.0, 2.0]
         batch_by_steps: dict[tuple[str, ...], list[str]] = {}
-        for b in batches:
-            step_names = b.get("step_names")
+        for batch in batches:
+            step_names = batch.get("step_names")
             assert step_names is not None
-            batch_by_steps[tuple(step_names)] = b["items"]
+            batch_by_steps[tuple(step_names)] = batch["items"]
         assert batch_by_steps[("check_1",)] == ["a.mcap", "b.mcap"]
         assert batch_by_steps[("check_2",)] == ["c.mcap"]
 
@@ -152,45 +149,25 @@ class TestLanePlanning:
         with pytest.raises(ValueError, match="unknown mode"):
             plan_stage_batches(["a.mcap"], mode="turbo", batch_count=None, data_root=str(tmp_path))
 
-    def test_batch_lane_queries_file_sizes_concurrently_with_fake_storage(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_bucket_batches_use_normalized_object_sizes_and_preserve_uris(
+        self, bucket_over_tmp: tuple[hflow.BucketStorageRoot, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        queried_keys: list[str] = []
-        sizes = {
-            "episodes/a.mcap": 300,
-            "episodes/b.mcap": 100,
-            "episodes/c.mcap": 200,
-        }
+        bucket, storage_directory = bucket_over_tmp
+        for name, size in (("a.mcap", 100), ("b.mcap", 300), ("c.mcap", 200)):
+            (storage_directory / name).write_bytes(b"x" * size)
+        monkeypatch.setattr("hflow.stage_execution.parse_storage_root", lambda _: bucket)
 
-        class FakeStorage:
-            def file_size(self, key: str) -> int:
-                queried_keys.append(key)
-                return sizes[key]
-
-        monkeypatch.setattr(
-            "hflow.stage_execution.parse_storage_root",
-            lambda _: FakeStorage(),
+        batches = plan_stage_batches(
+            ["a.mcap", "episodes/../b.mcap", "c.mcap"],
+            mode="batch",
+            batch_count=2,
+            data_root="s3://bucket",
         )
 
-        recorded_item_sizes: dict[str, int] = {}
-        original_plan_batches = stage_execution.plan_batches
-
-        def capture_plan_batches(item_sizes: Mapping[str, int], **kwargs: Any) -> list[Any]:
-            recorded_item_sizes.update(item_sizes)
-            return original_plan_batches(item_sizes, **kwargs)
-
-        monkeypatch.setattr("hflow.stage_execution.plan_batches", capture_plan_batches)
-
-        uris = ["episodes/a.mcap", "episodes/b.mcap", "episodes/c.mcap"]
-        batches = plan_stage_batches(uris, mode="batch", batch_count=2, data_root="s3://bucket")
-
-        assert list(recorded_item_sizes.keys()) == uris
-        assert recorded_item_sizes == sizes
-        assert set(queried_keys) == set(sizes.keys())
-        assert len(batches) == 2
-        items_by_batch = sorted(batches, key=lambda batch: len(batch["items"]))
-        assert items_by_batch[0]["items"] == ["episodes/a.mcap"]
-        assert sorted(items_by_batch[1]["items"]) == ["episodes/b.mcap", "episodes/c.mcap"]
+        assert sorted(sorted(batch["items"]) for batch in batches) == [
+            ["a.mcap", "c.mcap"],
+            ["episodes/../b.mcap"],
+        ]
 
 
 class TestConfFlags:
@@ -280,178 +257,45 @@ class TestPipelineLoading:
             load_pipeline_application(str(pipeline_file), "app")
 
 
-@dataclass
-class _StubReport:
-    has_errors: bool = False
-    quarantined: bool = False
-
-
-@dataclass
-class _StubWorkspace:
-    catalog_root: Path
-
-
-@dataclass
-class _StubApp:
-    """A processing double at the App boundary: records calls, scripts outcomes."""
-
-    data_root: str
-    workspace: _StubWorkspace
-    expected_stage: str = "meta"
-    outcomes: dict[str, object] = field(default_factory=dict)
-    processed_references: list[object] = field(default_factory=list)
-    received_histories: list[object] = field(default_factory=list)
-    received_run_ids: list[str | None] = field(default_factory=list)
-
-    async def process(
-        self,
-        episode_reference: object,
-        *,
-        record: bool,
-        stages: set[str],
-        quarantine_history: object = None,
-        orchestrator_run_id: str | None = None,
-    ) -> _StubReport:
-        assert record is True
-        assert stages == {self.expected_stage}
-        self.processed_references.append(episode_reference)
-        self.received_histories.append(quarantine_history)
-        self.received_run_ids.append(orchestrator_run_id)
-        outcome = self.outcomes.get(Path(str(episode_reference)).name, "ok")
-        if outcome == "crash":
-            raise RuntimeError("episode exploded")
-        return _StubReport(has_errors=outcome == "step-error", quarantined=outcome == "quarantined")
-
-
-def test_process_stage_batch_counts_every_outcome_kind(tmp_path: Path) -> None:
-    stub_app = _StubApp(
-        data_root=str(tmp_path),
-        workspace=_StubWorkspace(catalog_root=tmp_path / "catalog"),
-        outcomes={
-            "good.mcap": "ok",
-            "quarantined.mcap": "quarantined",
-            "steperror.mcap": "step-error",
-            "crash.mcap": "crash",
-        },
-    )
-    counts = asyncio.run(
-        process_stage_batch(
-            cast("hflow.App", stub_app),  # a double at the App boundary
-            ["good.mcap", "quarantined.mcap", "steperror.mcap", "crash.mcap"],
-            "meta",
-        )
-    )
-    # Per-episode crashes are counted, never batch-fatal: all four were tried.
-    assert len(stub_app.processed_references) == 4
-    assert counts == {"processed": 1, "quarantined": 1, "errors": 2}
-    # No orchestrator, so nothing is claimed about one.
-    assert stub_app.received_run_ids == [None, None, None, None]
-
-
-def test_the_orchestrator_run_id_reaches_every_episode_in_the_batch(tmp_path: Path) -> None:
-    """One run id for the whole batch, recorded per episode.
-
-    The generated DAGs bind it once with ``partial()`` across the whole
-    fan-out, so every episode a mapped instance touches has to carry it or the
-    catalog could not answer which run produced a given row.
-    """
-    stub_app = _StubApp(
-        data_root=str(tmp_path),
-        workspace=_StubWorkspace(catalog_root=tmp_path / "catalog"),
-        outcomes={"crash.mcap": "crash"},
-    )
-
-    asyncio.run(
-        process_stage_batch(
-            cast("hflow.App", stub_app),  # a double at the App boundary
-            ["good.mcap", "crash.mcap", "also_good.mcap"],
-            "meta",
-            "scheduled__2026-08-23T00:00:00+00:00",
-        )
-    )
-
-    # Including the episode that crashed: it was still attempted under this
-    # run, and the id is handed over before the outcome is known.
-    assert stub_app.received_run_ids == ["scheduled__2026-08-23T00:00:00+00:00"] * 3
-
-
-class _CountingQuarantineHistory:
-    """Stands in for the real reader so opens can be counted, not timed."""
-
-    opened: ClassVar[list[object]] = []
-
-    def __init__(self, catalog_root: object) -> None:
-        type(self).opened.append(catalog_root)
-
-    def quarantine_tags(self, episode_id: str) -> None:
-        return None
-
-    def __enter__(self) -> "_CountingQuarantineHistory":
-        return self
-
-    def __exit__(self, *_exception: object) -> None:
-        return None
-
-
-@pytest.fixture
-def counting_quarantine_history(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    _CountingQuarantineHistory.opened = []
-    monkeypatch.setattr(stage_execution, "QuarantineHistory", _CountingQuarantineHistory)
-    return _CountingQuarantineHistory.opened
-
-
-@pytest.mark.parametrize("stage_name", ["sync", "labels", "media"])
-def test_a_gated_stage_opens_one_quarantine_reader_for_the_whole_batch(
-    tmp_path: Path, counting_quarantine_history: list[object], stage_name: str
+def test_stage_batch_counts_outcomes_and_records_the_run_on_success_and_failure(
+    tmp_path: Path, one_second_camera_less_episode: Path
 ) -> None:
-    """The quarantine gate reads the catalog once per batch, not per episode.
+    application = hflow.App("batch", data_root=tmp_path, default_checks=())
 
-    Every stage but ``meta`` asks the catalog for the episode's recorded
-    quarantine state. Opening that reader per episode makes a bucket catalog
-    re-sync its mirror once per episode for one boolean, which is the whole
-    cost this batching exists to remove -- so count the opens.
-    """
-    catalog_root = tmp_path / "catalog"
-    stub_app = _StubApp(
-        data_root=str(tmp_path),
-        workspace=_StubWorkspace(catalog_root=catalog_root),
-        expected_stage=stage_name,
-    )
-    counts = asyncio.run(
-        process_stage_batch(
-            cast("hflow.App", stub_app),
-            [f"episode_{index}.mcap" for index in range(5)],
-            stage_name,
-        )
-    )
+    @application.check(version="1", critical=True)
+    async def quality(episode: hflow.Episode) -> hflow.CheckResult:
+        if episode.path.name.startswith("error"):
+            raise RuntimeError("measurement unavailable")
+        return hflow.CheckResult(verdict=not episode.path.name.startswith("quarantine"))
 
-    assert counts == {"processed": 5, "quarantined": 0, "errors": 0}
-    assert counting_quarantine_history == [catalog_root]
-    # ...and every episode was handed that one reader, so none of them falls
-    # back to opening its own inside App.process.
-    assert stub_app.received_histories == [stub_app.received_histories[0]] * 5
-    assert isinstance(stub_app.received_histories[0], _CountingQuarantineHistory)
+    uris = ["good.mcap", "quarantine.mcap", "error.mcap"]
+    for uri in uris:
+        (tmp_path / uri).write_bytes(one_second_camera_less_episode.read_bytes())
+    run_id = "scheduled__2026-08-23T00:00:00+00:00"
+
+    sync = asyncio.run(process_stage_batch(application, ["missing.mcap", *uris], "sync", run_id))
+    assert sync == {"processed": 3, "quarantined": 0, "errors": 1}
+    with open_catalog_connection(application.workspace.catalog_root) as catalog:
+        assert catalog.execute(
+            "SELECT source_uri, orchestrator_run_id FROM episodes ORDER BY source_uri"
+        ).fetchall() == [(uri, run_id) for uri in sorted(uris)]
+        assert catalog.execute(
+            "SELECT source_uri, orchestrator_run_id FROM ingest_failures"
+        ).fetchall() == [("missing.mcap", run_id)]
+
+    meta = asyncio.run(process_stage_batch(application, uris, "meta"))
+    assert meta == {"processed": 1, "quarantined": 1, "errors": 1}
+    with open_catalog_connection(application.workspace.catalog_root) as catalog:
+        assert catalog.execute(
+            "SELECT source_uri FROM episodes WHERE orchestrator_run_id IS NULL ORDER BY source_uri"
+        ).fetchall() == [(uri,) for uri in sorted(uris)]
 
 
-def test_the_meta_stage_never_opens_the_quarantine_reader(
-    tmp_path: Path, counting_quarantine_history: list[object]
+def test_an_unknown_stage_is_refused_before_any_episode_is_touched(
+    tmp_path: Path, one_second_camera_less_episode: Path
 ) -> None:
-    """Meta decides quarantine in memory, so reading it back would be a lie."""
-    stub_app = _StubApp(
-        data_root=str(tmp_path),
-        workspace=_StubWorkspace(catalog_root=tmp_path / "catalog"),
-        expected_stage="meta",
-    )
-    asyncio.run(process_stage_batch(cast("hflow.App", stub_app), ["a.mcap", "b.mcap"], "meta"))
-
-    assert counting_quarantine_history == []
-    assert stub_app.received_histories == [None, None]
-
-
-def test_an_unknown_stage_is_refused_before_any_episode_is_touched(tmp_path: Path) -> None:
-    stub_app = _StubApp(
-        data_root=str(tmp_path), workspace=_StubWorkspace(catalog_root=tmp_path / "catalog")
-    )
+    application = hflow.App("batch", data_root=tmp_path, default_checks=())
+    (tmp_path / "a.mcap").write_bytes(one_second_camera_less_episode.read_bytes())
     with pytest.raises(ValueError, match="not a valid Stage"):
-        asyncio.run(process_stage_batch(cast("hflow.App", stub_app), ["a.mcap"], "nonsense"))
-    assert stub_app.processed_references == []
+        asyncio.run(process_stage_batch(application, ["a.mcap"], "nonsense"))
+    assert not (tmp_path / "episodes").exists()

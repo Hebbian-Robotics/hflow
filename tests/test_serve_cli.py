@@ -17,7 +17,7 @@ import hflow_server
 import pytest
 from hflow_server import ServerSettings
 
-from hflow.cli import DEFAULT_SERVER_PORT, main
+from hflow.cli import main
 
 
 @pytest.fixture
@@ -88,7 +88,7 @@ def test_a_bare_ui_launch_uses_the_documented_defaults(
     """What `hflow serve` with no flags promises -- loopback above all."""
     assert main(["serve", "--data-root", str(tmp_path)]) == 0
     (settings,) = served_settings
-    assert (settings.host, settings.port) == ("127.0.0.1", DEFAULT_SERVER_PORT)
+    assert (settings.host, settings.port) == ("127.0.0.1", 4356)
     assert settings.open_browser is True
     assert settings.read_only is False
     assert settings.pipeline is None
