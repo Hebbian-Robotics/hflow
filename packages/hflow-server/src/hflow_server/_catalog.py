@@ -703,6 +703,9 @@ _UNIT_BY_KEY_SUFFIX: dict[str, str] = {
 
 def _measurement_unit(key: str) -> str | None:
     _, separator, suffix = key.rpartition("_")
+    # ``min`` is also short for "minimum", as in ``luma_avg_min``.
+    if suffix.lower() == "min" and "duration" not in key.lower():
+        return None
     return _UNIT_BY_KEY_SUFFIX.get(suffix.lower()) if separator else None
 
 
