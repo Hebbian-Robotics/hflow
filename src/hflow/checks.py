@@ -15,6 +15,7 @@ the per-check prefixes on otherwise-identical quantities
 rather than a shared ``message_count``.
 """
 
+import base64
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -1752,12 +1753,15 @@ def _encoded_frame_bytes(decoder: RawDecoder | None, payload: bytes) -> bytes:
         return payload
     try:
         frame = _message_field(decoder(payload), "data")
+        if isinstance(frame, str):
+            # JSON messages carry the frame as base64 text. The Protobuf JSON
+            # mapping allows both alphabets, with or without padding.
+            text = frame.rstrip("=").replace("-", "+").replace("_", "/")
+            return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
     except Exception:
         # Decoders raise their own error types on damaged messages. This check
         # still has to identify a damaged recording, so hash what was recorded.
         return payload
-    if isinstance(frame, str):  # JSON messages carry the frame as base64 text.
-        return frame.encode()
     return frame if isinstance(frame, bytes) else payload
 
 

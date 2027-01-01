@@ -1,8 +1,10 @@
 """Direct unit tests for the built-in checks (paths e2e only grazes)."""
 
 import asyncio
+import base64
 import hashlib
 import inspect
+import json
 import os
 import re
 from collections.abc import Callable
@@ -1017,6 +1019,56 @@ def test_media_digest_follows_frame_bytes_and_order_only(tmp_path: Path) -> None
     assert digest("changed", b"first", b"Second") != original
     assert digest("reordered", b"second", b"first") != original
     assert digest("resplit", b"firsts", b"econd") != original
+
+
+def _json_camera_digest(source: Path, *frames: str) -> object:
+    with source.open("wb") as stream:
+        writer = StockWriter(stream)
+        writer.start()
+        schema_id = writer.register_schema(
+            name="foxglove.CompressedVideo", encoding="jsonschema", data=b"{}"
+        )
+        channel_id = writer.register_channel(
+            topic="/cam", message_encoding="json", schema_id=schema_id
+        )
+        for index, frame in enumerate(frames):
+            message = {
+                "timestamp": {"sec": 1, "nsec": index},
+                "frame_id": "cam",
+                "data": frame,
+                "format": "h264",
+            }
+            writer.add_message(
+                channel_id, log_time=index, publish_time=index, data=json.dumps(message).encode()
+            )
+        writer.finish()
+    return _only_camera_digest(source)
+
+
+def test_media_digest_matches_the_same_frames_in_json_and_protobuf(tmp_path: Path) -> None:
+    # The second frame's base64 needs padding and differs between the standard
+    # and URL-safe alphabets.
+    frames = (b"abc", b"\xfb\xff\xfe\x00")
+    protobuf_source = tmp_path / "protobuf.mcap"
+    write_compressed_video_mcap(
+        protobuf_source, [("/cam", 10**9 + index, frame) for index, frame in enumerate(frames)]
+    )
+    expected = _only_camera_digest(protobuf_source)
+
+    standard = [base64.b64encode(frame).decode() for frame in frames]
+    url_safe = [base64.urlsafe_b64encode(frame).decode().rstrip("=") for frame in frames]
+    assert standard[1] != url_safe[1]
+    for name, texts in (("standard", standard), ("url_safe", url_safe)):
+        assert _json_camera_digest(tmp_path / f"{name}.mcap", *texts) == expected
+
+
+def test_media_digest_keeps_invalid_json_frames_apart(tmp_path: Path) -> None:
+    """Invalid base64 is not repaired into the digest of a frame it does not hold."""
+    texts = ("YWJj", "YW!Jj", "YW?Jj", "YWJjY")
+    digests = {
+        _json_camera_digest(tmp_path / f"{index}.mcap", text) for index, text in enumerate(texts)
+    }
+    assert len(digests) == len(texts)
 
 
 def test_media_digest_still_identifies_damaged_camera_messages(tmp_path: Path) -> None:
