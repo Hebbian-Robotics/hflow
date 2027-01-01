@@ -2499,7 +2499,6 @@ def test_crash_repaired_append_keeps_one_recorded_at_across_tables(
     # never landed; two dependents from the first attempt survive.
     (tmp_path / "catalog" / "episodes" / f"{stem}.parquet").unlink()
     (tmp_path / "catalog" / "intervals" / f"{stem}.parquet").unlink()
-  # a retry strictly later than the first attempt
 
     repaired = append_same_outcome()
     assert repaired.written is True

@@ -5,7 +5,6 @@ types under any pytest import mode without basename collisions against the
 repository's root test conftest.
 """
 
-
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -154,7 +153,6 @@ def _build_populated_workspace(
             check_rows=[joint_check_row(1.5), contact_sheet_row],
             orchestrator_run_id=SUPERSEDED_ORCHESTRATOR_RUN_ID,
         )
-        # Distinct recorded_at so "latest run" ordering stays deterministic.
 
         second_append = catalog.append_episode(
             canonical_path=canonical_file,
