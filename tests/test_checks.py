@@ -313,6 +313,31 @@ def test_timestamp_regularity_ignores_empty_camera_for_sync_offsets(
     assert not any("empty_cam" in key for key in result.measurements if key.startswith("sync/"))
 
 
+def test_timestamp_regularity_measures_the_period_between_bursts(tmp_path: Path) -> None:
+    """Samples delivered in bursts share a log time. The period is the time between
+    bursts, so only the missing burst is a gap."""
+    path = tmp_path / "bursts.mcap"
+    burst_times_ns = [1_000_000_000 + 10_000_000 * i for i in range(50) if i not in range(20, 25)]
+    with path.open("wb") as stream:
+        writer = StockWriter(stream, chunk_size=64 * 1024, compression=CompressionType.NONE)
+        writer.start()
+        imu = writer.register_channel(topic="/imu", schema_id=0, message_encoding="json")
+        for burst_ns in burst_times_ns:
+            for _ in range(4):
+                writer.add_message(
+                    channel_id=imu, log_time=burst_ns, publish_time=burst_ns, data=b"{}"
+                )
+        writer.finish()
+
+    with hflow.Episode(path) as episode:
+        result = asyncio.run(timestamp_regularity(episode))
+
+    assert [
+        (interval.label, interval.start_ns, interval.end_ns) for interval in result.intervals
+    ] == [("gap:/imu", 1_190_000_000, 1_250_000_000)]
+    assert result.measurements["/imu/max_gap_s"] == pytest.approx(0.06)
+
+
 def test_timestamp_regularity_ignores_empty_reference_for_sync_offsets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

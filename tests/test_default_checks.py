@@ -74,7 +74,7 @@ def test_a_pipeline_that_registers_nothing_still_records_evidence(
     assert len(DEFAULT_CHECKS) == len(measured)
     assert {run.check.name: run.check.version for run in report.checks} == {
         "episode_duration": "1",
-        "timestamp_regularity": "1",
+        "timestamp_regularity": "2",
         "camera_frame_stats": "4",
         "keyframe_interval": "2",
         "content_digest": "1",
