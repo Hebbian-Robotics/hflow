@@ -15,6 +15,7 @@ the per-check prefixes on otherwise-identical quantities
 rather than a shared ``message_count``.
 """
 
+import base64
 import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -54,8 +55,9 @@ from hflow._video_measurements import (
 )
 from hflow._video_measurements._frame_statistics import CameraFrameSummary
 from hflow.asyncio_utils import run_blocking
-from hflow.episode import Episode
-from hflow.format import PASSTHROUGH_VIDEO_SCHEMA_NAMES
+from hflow.episode import Episode, RawDecoder, _message_field
+from hflow.format import CAMERA_SCHEMA_NAMES, PASSTHROUGH_VIDEO_SCHEMA_NAMES
+from hflow.reader import TopicInfo
 from hflow.steps import (
     CheckFunction,
     CheckResult,
@@ -1724,10 +1726,12 @@ def _media_digest_keys(episode: Episode, *, cameras: Sequence[str] | None = None
 async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
     """Per-camera digest of the encoded footage alone, for redundancy hunts.
 
-    SHA-256 over one camera channel's length-framed payload bytes, deliberately
-    excluding log times -- so the same footage delivered twice identifies as the
-    same footage even when the second copy was re-stamped or arrived with
-    different telemetry around it. That is the case ``content_digest`` cannot
+    SHA-256 over the length-framed ``data`` field of each camera message,
+    deliberately excluding log times and the message's own timestamp and frame
+    id -- so the same footage delivered twice identifies as the same footage
+    even when the second copy was re-stamped or arrived with different
+    telemetry around it. A message whose frame bytes cannot be unpacked is
+    hashed whole. That is the case ``content_digest`` cannot
     see, because it hashes log times and every other channel too: use this to
     find redundant *footage*, that one to find redundant *recordings*.
 
@@ -1741,20 +1745,49 @@ async def media_digest(episode: Episode, *, cameras: Sequence[str] | None = None
 
     Redundant footage is then ``sum(copies - 1)`` over that result, and
     ``{topic}/media_bytes`` weights it by what the duplication costs to store.
-    Reads no pixels and runs no decode, so it is exact and cheap.
+    Unpacks each message but decodes no pixels, so it is exact and cheap.
     """
     return await run_blocking(_measure_media_digest, episode, cameras=cameras)
+
+
+def _camera_message_decoder(episode: Episode, info: TopicInfo) -> RawDecoder | None:
+    if info.schema_name not in CAMERA_SCHEMA_NAMES:
+        return None
+    return episode._decoder_for(info)
+
+
+def _encoded_frame_bytes(decoder: RawDecoder | None, payload: bytes) -> bytes:
+    """The frame inside one camera message, or the whole payload without one."""
+    if decoder is None:
+        return payload
+    try:
+        frame = _message_field(decoder(payload), "data")
+        if isinstance(frame, str):
+            # JSON messages carry the frame as base64 text. The Protobuf JSON
+            # mapping allows both alphabets, with or without padding.
+            text = frame.rstrip("=").replace("-", "+").replace("_", "/")
+            return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+    except Exception:
+        # Decoders raise their own error types on damaged messages. This check
+        # still has to identify a damaged recording, so hash what was recorded.
+        return payload
+    return frame if isinstance(frame, bytes) else payload
 
 
 def _measure_media_digest(episode: Episode, *, cameras: Sequence[str] | None = None) -> CheckResult:
     digests = {topic: hashlib.sha256() for topic in _resolve_selected_cameras(episode, cameras)}
     sizes: Counter[str] = Counter()
+    decoders: dict[int, RawDecoder | None] = {}
     for info, _, payloads in episode._iter_raw_batches(digests):
         topic = info.topic
         digest = digests[topic]
+        if info.channel_id not in decoders:
+            decoders[info.channel_id] = _camera_message_decoder(episode, info)
+        decoder = decoders[info.channel_id]
         for payload in payloads:
-            digest.update(len(payload).to_bytes(8, "big"))
-            digest.update(payload)
+            frame = _encoded_frame_bytes(decoder, payload)
+            digest.update(len(frame).to_bytes(8, "big"))
+            digest.update(frame)
             sizes[topic] += len(payload)
     measurements: dict[str, MeasurementValue] = {}
     for topic, digest in digests.items():
@@ -1935,7 +1968,8 @@ _DEFAULT_CHECK_DEFINITIONS: tuple[_AutomaticCheckDefinition, ...] = (
     _AutomaticCheckDefinition(camera_frame_stats, "4", _camera_frame_stats_keys),
     _AutomaticCheckDefinition(keyframe_interval, "2", _keyframe_interval_keys),
     _AutomaticCheckDefinition(content_digest, "1", _content_digest_keys),
-    _AutomaticCheckDefinition(media_digest, "1", _media_digest_keys),
+    # 2: hashes only the frame bytes, not the message timestamp and frame id.
+    _AutomaticCheckDefinition(media_digest, "2", _media_digest_keys),
 )
 
 # Pass `hflow.App(default_checks=...)` to change the set; registering one of
