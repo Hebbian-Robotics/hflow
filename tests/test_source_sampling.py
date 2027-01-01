@@ -113,6 +113,123 @@ def test_keyframes_at_bin_starts_are_found_when_decode_time_precedes_presentatio
     assert samples.actual_mode is SourceSamplingMode.KEYFRAMES
 
 
+@pytest.mark.parametrize(
+    "window",
+    [
+        pytest.param(SourceWindow(1500, 2500), id="crosses-a-keyframe"),
+        pytest.param(SourceWindow(2500, 3500), id="contains-no-keyframe"),
+    ],
+)
+def test_uniform_sampling_returns_the_same_frames_from_mp4_and_mpeg_ts(
+    color_video: Path, tmp_path: Path, window: SourceWindow
+) -> None:
+    # Keyframes are at 0, 2 and 4 s, so both windows start between keyframes.
+    # MPEG-TS has no index: a read from the window start decodes nothing until
+    # the next keyframe, and the frames before it were missing from the samples.
+    every_frame_in_the_window = [
+        Fraction(tenths, 10)
+        for tenths in range(window.start_millis // 100, window.end_millis // 100)
+    ]
+    assert _uniform_timestamps_from_mp4_and_mpeg_ts(
+        color_video, tmp_path, window, frame_interval_millis=100
+    ) == {".mp4": every_frame_in_the_window, ".ts": every_frame_in_the_window}
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        pytest.param(SourceWindow(400, 1400), id="keyframe-decoded-before-the-playback-origin"),
+        pytest.param(SourceWindow(2400, 3400), id="keyframe-decoded-after-the-playback-origin"),
+    ],
+)
+def test_uniform_sampling_reaches_a_keyframe_decoded_well_before_it_is_presented(
+    tmp_path: Path, window: SourceWindow
+) -> None:
+    # At 5 fps with a B-frame pyramid each keyframe (0, 2 and 4 s) is decoded
+    # 0.4 s before it is presented. In MPEG-TS a read from the keyframe's
+    # presentation time starts after it and loses the frames up to the next one.
+    source_path = tmp_path / "pyramid.mp4"
+    subprocess.run(
+        [
+            str(ffmpeg_path()),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=96x64:r=5:d=6",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-g",
+            "10",
+            "-keyint_min",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "3",
+            "-b_strategy",
+            "0",
+            "-x264-params",
+            "b-pyramid=normal",
+            "-pix_fmt",
+            "yuv420p",
+            str(source_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    every_frame_in_the_window = [
+        Fraction(fifths, 5)
+        for fifths in range(window.start_millis // 200, window.end_millis // 200)
+    ]
+    assert _uniform_timestamps_from_mp4_and_mpeg_ts(
+        source_path, tmp_path, window, frame_interval_millis=200
+    ) == {".mp4": every_frame_in_the_window, ".ts": every_frame_in_the_window}
+
+
+def _uniform_timestamps_from_mp4_and_mpeg_ts(
+    source_path: Path, tmp_path: Path, window: SourceWindow, *, frame_interval_millis: int
+) -> dict[str, list[Fraction]]:
+    transport_stream = tmp_path / "remuxed.ts"
+    subprocess.run(
+        [
+            str(ffmpeg_path()),
+            "-v",
+            "error",
+            "-i",
+            str(source_path),
+            "-c",
+            "copy",
+            str(transport_stream),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    return {
+        container_path.suffix: [
+            frame.timestamp_seconds
+            for frame in sample_source_frames(
+                container_path,
+                tmp_path / f"samples-{container_path.suffix[1:]}",
+                window=window,
+                settings=SourceFrameSampling(
+                    maximum_frames=window.duration_millis // frame_interval_millis,
+                    minimum_interval_millis=frame_interval_millis,
+                ),
+            ).frames
+        ]
+        for container_path in (source_path, transport_stream)
+    }
+
+
 @pytest.mark.parametrize("start_millis", [250, 251])
 def test_uniform_sampling_reports_actual_frames_instead_of_requested_ticks(
     color_video: Path, tmp_path: Path, start_millis: int
