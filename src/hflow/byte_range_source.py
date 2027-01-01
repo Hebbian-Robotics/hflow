@@ -8,11 +8,8 @@ that :func:`hflow.media.probe_video` and
 path. The caller owns storage, credentials, and object versions; nothing
 about them reaches FFmpeg's arguments.
 
-The server fetches fixed-size blocks from the reader only as FFmpeg consumes
-them, and caches every block it fetched until the ``with`` block exits, because
-each FFmpeg run re-reads the container's header. A reader failure is kept and
-re-raised by the consuming call as the original exception, so a storage or
-credential failure is never reported as unreadable media.
+A bounded LRU cache lets FFmpeg reuse blocks across probes and seeks. The
+consumer re-raises the original storage exception on a failed read.
 
 The URL's random path is its only access check, and FFmpeg receives the URL as
 a command-line argument. While the ``with`` block runs, any local process that
@@ -206,7 +203,7 @@ class LoopbackVideoSource:
 
     @property
     def bytes_fetched(self) -> int:
-        """Bytes read from the byte-range reader so far, each block counted once."""
+        """Total bytes fetched, including blocks read again after eviction."""
         return self._server.cache.bytes_fetched
 
     def raise_for_reader_failure(self) -> None:
@@ -229,7 +226,7 @@ def serve_byte_ranges(
     """Serve ``reader`` to FFmpeg on loopback until the ``with`` block exits.
 
     ``block_bytes`` is the upstream read size; ``maximum_cached_bytes`` bounds
-    the block cache, evicting the least recently used block first.
+    the cache, which always retains at least the most recent block.
     """
     require_positive_int(block_bytes, "block_bytes")
     require_positive_int(maximum_cached_bytes, "maximum_cached_bytes")

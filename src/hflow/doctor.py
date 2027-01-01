@@ -1,27 +1,10 @@
-"""The conformance doctor: docs/FORMAT.md as an executable tool.
-
-``hflow doctor <file>`` / :func:`diagnose` check a file against the
-canonical-episode convention, in the spirit of ``mcap doctor``: container
-integrity (CRC-validated read, summary section, chunk indexes, statistics),
-the metadata records and their required stamps, one channel per topic,
-chunk-group layout, per-topic time ordering, and every in-band video
-constraint (h264, one AUD-delimited access unit per message, SPS/PPS on
-keyframes, no B-frames, streams start on a keyframe, fixed GOP against the
-stamped interval).
-
-Findings, not exceptions: the doctor accumulates everything it can observe
-and reports levels. ``error`` breaks the convention; ``warning`` is legal but
-deviates from the defaults this project writes (e.g. custom topic-group
-assignments cannot be distinguished from accidental mixing by reading the
-file alone).
-"""
+"""Diagnose MCAP files against the canonical episode convention in docs/FORMAT.md."""
 
 import math
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Self
+from typing import BinaryIO, Self
 
 from hebbian_mcap import CompressedVideoCodec
 from mcap.reader import make_reader
@@ -36,6 +19,7 @@ from hflow.format import (
     PROVENANCE_KEY_OBSERVED_KEYFRAME_INTERVAL_PREFIX,
     PROVENANCE_KEY_PIPELINE_VERSION,
     PROVENANCE_KEY_SCHEMA_VERSION,
+    PROVENANCE_KEY_TOPIC_GROUP_PREFIX,
 )
 from hflow.storage import fetch_uri
 
@@ -167,7 +151,7 @@ class DiagnosticCode(StrEnum):
     VIDEO_KEYFRAME_CADENCE = (
         "video-keyframe-cadence",
         DiagnosticLevel.ERROR,
-        "A structurally valid video channel's keyframes do not match the message-index grid derived from stamped `gop_seconds` and its measured frame rate, or that frame rate cannot be inferred from a populated multi-message channel.",
+        "Keyframes miss the grid defined by the recorded topic interval or encoder target, or the grid cannot be computed for a multi-message video channel.",
     )
     READ_FAILED = (
         "read-failed",
@@ -245,7 +229,6 @@ def _check_video_payload(
     message_index: int,
     video_format: str,
     payload: bytes,
-    is_first_message: bool,
 ) -> bool | None:
     if video_format != "h264":
         collector.add(
@@ -257,13 +240,7 @@ def _check_video_payload(
         try:
             coding_scan = video_module.scan_picture_coding_types(payload)
         except ValueError:
-            # The scan fails closed on any unparseable slice header, but
-            # count_h264_pictures only needs first_mb_in_slice and can still
-            # succeed. Delegating to it keeps the doctor hot path to one walk
-            # while its own ValueError, caught below, keeps the finding text
-            # byte-identical for both count failure kinds. Its count also
-            # reproduces the pre-classification behavior exactly when the
-            # first_mb_in_slice field parses and slice_type does not.
+            # A readable first_mb_in_slice permits counting even when slice_type is malformed.
             picture_count = video_module.count_h264_pictures(payload)
             b_picture_count = None
         else:
@@ -275,10 +252,7 @@ def _check_video_payload(
             f"{topic} message {message_index}: {error}",
         )
         return None
-    if b_picture_count is None:
-        # The scan could not classify; no B-frame claim is possible.
-        pass
-    elif b_picture_count > 0:
+    if b_picture_count is not None and b_picture_count > 0:
         collector.add(
             DiagnosticCode.VIDEO_B_PICTURE,
             f"{topic} message {message_index}: {b_picture_count} B picture(s), "
@@ -312,7 +286,7 @@ def _check_video_payload(
             DiagnosticCode.VIDEO_KEYFRAME_MISSING_PARAMETER_SETS,
             f"{topic} message {message_index}: keyframe without SPS/PPS",
         )
-    if is_first_message and not unit.is_keyframe:
+    if message_index == 0 and not unit.is_keyframe:
         collector.add(
             DiagnosticCode.VIDEO_STREAM_STARTS_MID_GOP,
             f"{topic}: first message is not a keyframe; the stream is not decodable from the start",
@@ -321,14 +295,7 @@ def _check_video_payload(
 
 
 class VideoEncodingUnsupported(ValueError):
-    """The channel's message encoding or schema is outside the supported set.
-
-    A subclass of ``ValueError`` because every existing caller treats
-    resolution failure as a ``ValueError``; the distinct type lets the video
-    check report the true cause, an encoding outside the supported set, a
-    fact about the file paired with the reader, instead of wrapping it in a
-    corruption assertion. #460.
-    """
+    """The channel uses a schema or encoding unsupported by this reader."""
 
 
 def _resolve_video_codec(topic: str, channel: Channel, schema: Schema) -> CompressedVideoCodec:
@@ -344,7 +311,7 @@ def _resolve_video_codec(topic: str, channel: Channel, schema: Schema) -> Compre
         ) from error
 
 
-def _unreadable_message(stream: Any, error: Exception) -> str:
+def _unreadable_message(stream: BinaryIO, error: Exception) -> str:
     """Explain why a file could not be opened as MCAP.
 
     The reader's own message is blank for an empty file, and for a file cut off
@@ -448,11 +415,7 @@ def diagnose(path: Path | str) -> DoctorReport:
                 return None
             return parsed if math.isfinite(parsed) and parsed > 0 else None
 
-        # ``gop_seconds`` is the encoder's target, so it speaks only for channels
-        # the transform encoded. ``ffmpeg_version`` reads "not-used" when it
-        # encoded none: every video channel was then copied, and one left
-        # without a measured stamp below carries fewer than two keyframes,
-        # which states no cadence to check.
+        # With no encoder, a topic without a measured interval has no known cadence.
         stamped_gop_seconds: float | None = None
         if (
             provenance is not None
@@ -460,10 +423,6 @@ def diagnose(path: Path | str) -> DoctorReport:
             and provenance.get("ffmpeg_version") != FFMPEG_VERSION_NOT_USED
         ):
             stamped_gop_seconds = _positive_finite_seconds(provenance["gop_seconds"])
-        # A pass-through channel's cadence is whatever the upstream recorder
-        # produced, so the transform measures it and stamps it per topic
-        # (#376). Prefer it over ``gop_seconds``, which describes the encoder
-        # and therefore describes nothing on a channel that was copied.
         measured_interval_seconds_by_topic: dict[str, float] = {}
         for key, raw_value in (provenance or {}).items():
             if not key.startswith(PROVENANCE_KEY_OBSERVED_KEYFRAME_INTERVAL_PREFIX):
@@ -471,7 +430,7 @@ def diagnose(path: Path | str) -> DoctorReport:
             measured = _positive_finite_seconds(raw_value)
             if measured is not None:
                 measured_interval_seconds_by_topic[
-                    key[len(PROVENANCE_KEY_OBSERVED_KEYFRAME_INTERVAL_PREFIX) :]
+                    key.removeprefix(PROVENANCE_KEY_OBSERVED_KEYFRAME_INTERVAL_PREFIX)
                 ] = measured
 
         # Schema ID 0 is valid for schemaless channels. Exclude dangling references
@@ -488,12 +447,11 @@ def diagnose(path: Path | str) -> DoctorReport:
                 "the file; its messages are unreadable and its checks are skipped",
             )
 
-        group_by_topic = {}
-        if provenance:
-            for provenance_key, provenance_value in provenance.items():
-                if provenance_key.startswith("group/"):
-                    topic_name = provenance_key[len("group/") :]
-                    group_by_topic[topic_name] = provenance_value
+        group_by_topic = {
+            key.removeprefix(PROVENANCE_KEY_TOPIC_GROUP_PREFIX): group
+            for key, group in (provenance or {}).items()
+            if key.startswith(PROVENANCE_KEY_TOPIC_GROUP_PREFIX)
+        }
 
         if summary.statistics is None:
             collector.add(DiagnosticCode.NO_STATISTICS, "summary has no Statistics record")
@@ -597,27 +555,24 @@ def diagnose(path: Path | str) -> DoctorReport:
                 "semantics live there)",
             )
 
-        # Reading every chunk also validates its CRC.
-        def iter_all_messages() -> Iterator[tuple[int, int, bytes]]:
-            readable_topics = [
-                topic
-                for topic in topics_by_channel_id.values()
-                if topic not in set(topics_with_missing_schema)
-            ]
-            for _schema, channel, message in reader.iter_messages(
-                log_time_order=False, topics=readable_topics
-            ):
-                yield channel.id, message.log_time, message.data
+        video_check_skipped_topics = set(topics_with_missing_schema)
+        readable_topics = [
+            topic
+            for topic in topics_by_channel_id.values()
+            if topic not in video_check_skipped_topics
+        ]
 
         last_log_time_by_channel: dict[int, int] = {}
-        video_message_counts: dict[int, int] = {}
-        video_check_skipped_topics: set[str] = set(topics_with_missing_schema)
         video_log_times: dict[int, list[int]] = {}
         video_keyframes: dict[int, list[bool | None]] = {}
         try:
             video_codecs: dict[int, CompressedVideoCodec] = {}
 
-            for channel_id, log_time, payload in iter_all_messages():
+            for _schema, channel, message in reader.iter_messages(
+                log_time_order=False, topics=readable_topics
+            ):
+                channel_id = channel.id
+                log_time = message.log_time
                 previous = last_log_time_by_channel.get(channel_id)
                 if previous is not None and log_time < previous:
                     collector.add(
@@ -628,15 +583,9 @@ def diagnose(path: Path | str) -> DoctorReport:
                 last_log_time_by_channel[channel_id] = log_time
                 if channel_id in video_channel_ids:
                     if topics_by_channel_id[channel_id] in video_check_skipped_topics:
-                        # Already reported for this topic: its payloads cannot
-                        # be video-checked, but they are not damage and must
-                        # not read as such.
                         continue
-                    message_index = video_message_counts.get(channel_id, 0)
-                    video_message_counts[channel_id] = message_index + 1
                     codec = video_codecs.get(channel_id)
                     if codec is None:
-                        channel = summary.channels[channel_id]
                         schema = summary.schemas[channel.schema_id]
                         try:
                             codec = _resolve_video_codec(channel.topic, channel, schema)
@@ -649,17 +598,17 @@ def diagnose(path: Path | str) -> DoctorReport:
                             )
                             continue
                         video_codecs[channel_id] = codec
-                    decoded = codec.decode(payload)
+                    decoded = codec.decode(message.data)
+                    keyframes = video_keyframes.setdefault(channel_id, [])
                     is_keyframe = _check_video_payload(
                         collector,
                         topics_by_channel_id[channel_id],
-                        message_index,
+                        len(keyframes),
                         decoded.format,
                         decoded.data,
-                        is_first_message=message_index == 0,
                     )
                     video_log_times.setdefault(channel_id, []).append(log_time)
-                    video_keyframes.setdefault(channel_id, []).append(is_keyframe)
+                    keyframes.append(is_keyframe)
         except Exception as error:
             collector.add(
                 DiagnosticCode.READ_FAILED,
@@ -668,21 +617,13 @@ def diagnose(path: Path | str) -> DoctorReport:
         else:
             for channel_id in sorted(video_channel_ids):
                 topic = topics_by_channel_id[channel_id]
-                # The measured stamp wins: on a pass-through channel it is the
-                # only one describing these bytes. Neither present means the
-                # episode states no cadence to check against.
-                cadence_seconds = measured_interval_seconds_by_topic.get(topic)
-                if cadence_seconds is None:
-                    cadence_seconds = stamped_gop_seconds
+                cadence_seconds = measured_interval_seconds_by_topic.get(topic, stamped_gop_seconds)
                 if cadence_seconds is not None:
                     keyframes = video_keyframes.get(channel_id, [])
                     if not keyframes or any(is_keyframe is None for is_keyframe in keyframes):
                         continue
                     log_times = video_log_times[channel_id]
                     if len(log_times) < 2:
-                        # One message states no frame rate, so there is no grid
-                        # to compare against. Inventing fps=1.0 made the check
-                        # assert a cadence the episode never claimed.
                         continue
                     try:
                         fps = video_module.estimate_fps_from_log_times(log_times, topic=topic)

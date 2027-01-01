@@ -24,29 +24,11 @@ def test_default_listing_returns_every_episode(api: TestClient) -> None:
     assert payload["total"] == 4
     assert len(payload["rows"]) == 4
     column_names = {column["name"] for column in payload["columns"]}
-    assert {"episode_id", "task", "status", "recorded_at"} <= column_names
+    assert {"episode_id", "task", "status", "recorded_at", "max_velocity"} <= column_names
     assert all(set(column) == {"name", "type"} for column in payload["columns"])
-
-
-def test_measurement_keys_become_columns(api: TestClient) -> None:
-    payload = _episode_rows(api)
-    column_names = {column["name"] for column in payload["columns"]}
-    assert "max_velocity" in column_names  # pivoted from the measurements table
-
-
-def test_timestamps_are_iso_8601_strings(api: TestClient) -> None:
-    for row in _episode_rows(api)["rows"]:
-        assert isinstance(row["recorded_at"], str)
+    for row in payload["rows"]:
         assert datetime.fromisoformat(row["recorded_at"]).tzinfo is not None
-
-
-def test_timestamps_use_a_full_colon_utc_offset(api: TestClient) -> None:
-    # DuckDB's strftime %z renders the offset as "+00" (which JS Date.parse
-    # rejects and the frontend's offset regex misses); every timestamp must
-    # carry the full "+00:00" the rest of the stack assumes.
-    for row in _episode_rows(api)["rows"]:
-        assert row["recorded_at"].endswith("+00:00"), row["recorded_at"]
-        assert not row["recorded_at"].endswith("+00")  # sanity: not the bare form
+        assert row["recorded_at"].endswith("+00:00")
 
 
 def test_pagination_over_a_tied_sort_key_never_overlaps_or_drops(api: TestClient) -> None:
@@ -107,19 +89,7 @@ def test_orchestrator_run_filter_selects_what_that_run_recorded(api: TestClient)
 
 
 def test_a_superseded_run_no_longer_selects_the_episode_it_reprocessed(api: TestClient) -> None:
-    """Filters read the LATEST row per episode, and this one is no exception.
-
-    The same episode was recorded twice; a later run replaced what a query
-    sees, so the earlier run selects nothing. The filter answers "whose work
-    is the current answer", not "which runs ever touched this", and the
-    distinction matters enough to pin rather than leave to be discovered.
-    """
     payload = _episode_rows(api, orchestrator_run_id=SUPERSEDED_ORCHESTRATOR_RUN_ID)
-    assert payload["total"] == 0
-
-
-def test_an_unorchestrated_episode_matches_no_run_filter(api: TestClient) -> None:
-    payload = _episode_rows(api, orchestrator_run_id="never__ran")
     assert payload["total"] == 0
 
 
@@ -134,9 +104,13 @@ def test_invalid_status_value_is_a_422(api: TestClient) -> None:
     assert api.get("/api/v1/episodes", params={"status": "banana"}).status_code == 422
 
 
-def test_success_filter(api: TestClient) -> None:
-    assert _episode_rows(api, success="true")["total"] == 1
-    assert _episode_rows(api, success="false")["total"] == 1
+def test_success_filter(api: TestClient, populated_workspace: PopulatedWorkspace) -> None:
+    assert [row["episode_id"] for row in _episode_rows(api, success="true")["rows"]] == [
+        populated_workspace.ok_episode_id
+    ]
+    assert [row["episode_id"] for row in _episode_rows(api, success="false")["rows"]] == [
+        populated_workspace.quarantined_episode_id
+    ]
 
 
 def test_search_is_case_insensitive_substring(
@@ -153,7 +127,7 @@ def test_search_wildcards_are_literal(api: TestClient) -> None:
     # Un-escaped, "%" would match every row and "_" any character.
     assert _episode_rows(api, search="%")["total"] == 0
     assert _episode_rows(api, search="fold_napkin")["total"] == 2
-    assert _episode_rows(api, search="foldXnapkin")["total"] == 0
+    assert _episode_rows(api, search="fold_napk_n")["total"] == 0
 
 
 def test_filter_values_cannot_inject_sql(api: TestClient) -> None:
@@ -164,14 +138,11 @@ def test_filter_values_cannot_inject_sql(api: TestClient) -> None:
 
 
 def test_order_by_direction_flips_the_listing(api: TestClient) -> None:
-    ascending_ids = [
-        row["episode_id"] for row in _episode_rows(api, order_by="recorded_at", order="asc")["rows"]
-    ]
-    descending_ids = [
-        row["episode_id"]
-        for row in _episode_rows(api, order_by="recorded_at", order="desc")["rows"]
-    ]
-    assert ascending_ids == list(reversed(descending_ids))
+    ascending = _episode_rows(api, order_by="recorded_at", order="asc")["rows"]
+    descending = _episode_rows(api, order_by="recorded_at", order="desc")["rows"]
+    assert len(ascending) == 4
+    assert ascending == sorted(ascending, key=lambda row: row["recorded_at"])
+    assert descending == list(reversed(ascending))
 
 
 def test_order_by_any_view_column_including_measurements(api: TestClient) -> None:
@@ -211,20 +182,12 @@ def test_pagination_bounds_are_enforced(api: TestClient) -> None:
 def test_compiled_sql_is_returned_and_runnable(
     api: TestClient, populated_workspace: PopulatedWorkspace
 ) -> None:
-    payload = _episode_rows(api, task="fold_napkin", limit=2)
-    compiled_sql = payload["sql"]
-    assert "\"task\" IN ('fold_napkin')" in compiled_sql
-    assert "LIMIT 2" in compiled_sql
-    assert "?" not in compiled_sql  # fully rendered, copy-pastable
-    # The affordance is real: the displayed SQL runs against the same catalog.
-    # (Counted in SQL: materializing a TIMESTAMPTZ into Python needs pytz.)
-    connection = hflow.open_catalog_connection(populated_workspace.data_root / "catalog")
-    try:
-        replayed_count_row = connection.execute(f"SELECT count(*) FROM ({compiled_sql})").fetchone()
-    finally:
-        connection.close()
-    assert replayed_count_row is not None
-    assert int(replayed_count_row[0]) == len(payload["rows"])
+    payload = _episode_rows(api, task="fold_napkin", order_by="recorded_at", order="desc", limit=1)
+    assert payload["total"] == 2
+    with hflow.open_catalog_connection(populated_workspace.data_root / "catalog") as connection:
+        replayed = connection.execute(f"SELECT episode_id FROM ({payload['sql']})").fetchall()
+    assert replayed == [(populated_workspace.escaping_episode_id,)]
+    assert replayed == [(row["episode_id"],) for row in payload["rows"]]
 
 
 def test_listing_without_a_catalog_is_a_404(empty_workspace_api: TestClient) -> None:
@@ -257,4 +220,5 @@ def test_facets_counts_skip_null_buckets(api: TestClient) -> None:
 
 def test_facets_of_an_empty_catalog_are_empty_lists(empty_catalog_api: TestClient) -> None:
     facets = empty_catalog_api.get("/api/v1/episodes/facets").json()
+    assert facets
     assert all(entries == [] for entries in facets.values())

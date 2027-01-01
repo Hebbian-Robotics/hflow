@@ -1,38 +1,7 @@
-"""Which stages a recording still needs, asked of the catalog rather than redone.
+"""Plan against the episode identities established by sync.
 
-Re-ingesting a corpus used to redo every stage on every episode: the
-transcode, the ffmpeg decode the camera checks share, the contact sheets.
-``sync`` already stopped redoing the transcode when the source bytes, the
-pipeline version and the encoder all match what it last recorded (see
-:meth:`hflow.App.process`). This module does the same for the rest of the
-graph.
-
-It is one question, asked per episode and per step: **has this step already
-recorded an outcome against this exact episode content, at the version the
-step has now?** Neither identity is ordered. ``episode_id`` hashes the
-canonical bytes, so an episode the transform would now produce differently is
-a different id and nothing filed under the old one counts. ``check_version``
-is the pipeline author's explicit compatibility promise, so bumping it after a
-retuned threshold makes the old rows stop counting. A step is current or it is
-not.
-
-Two design decisions carry the correctness of the whole module.
-
-**The plan is computed after ``sync`` has run, never before.** Only then does
-``episodes_latest`` name the episode this run actually produced, so the
-outstanding-steps question is asked against the right content id. Planning
-first would read the PREVIOUS generation's id, and would skip ``meta`` for a
-recording whose source bytes had changed underneath it -- the one thing the
-catalog genuinely cannot see, since nothing in it hashes the source. That also
-removes any need to compare ``pipeline_version`` here: after sync, the episode
-the catalog names for a source IS this run's, by construction.
-
-**``sync`` itself is never planned away.** It is both the producer of the
-canonical file every later stage reads and its own cache, so leaving it in
-means the planner reasons only about whether WORK is current, never about
-whether a FILE still exists -- which the catalog cannot answer either. A run
-directory someone cleaned out costs one transcode, not a ``FileNotFoundError``
-in the middle of the meta stage.
+Sync owns canonical file reuse. Planning before it could pair a newly
+transformed recording with measurements from the previous source bytes.
 """
 
 import json
@@ -42,10 +11,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from hflow._sql_quoting import quote_sql_string
-from hflow.step_selection import (
-    RegisteredStepSelection,
-    registered_step_is_selected,
-)
+from hflow.step_selection import ProcessSelection
 from hflow.steps import RAN_STATUSES, SETTLED_STATUSES, Stage
 from hflow.uri import DataRootRelativeUri, parse_data_root_relative_uri
 
@@ -56,26 +22,9 @@ if TYPE_CHECKING:
 
 
 class StageSelection(StrEnum):
-    """Whether a direct run re-does work the catalog already records as current.
+    """Direct runs can force replay when recorded artifacts have been removed."""
 
-    A run's own vocabulary rather than a flag, because the two modes are
-    genuinely different requests and a caller should have to name which one it
-    means. It stays a direct-run type even though the scheduled lane now plans
-    too: what crosses the conf boundary there is one boolean per sub-DAG run
-    (``all_stages``), not a selection between named modes, and widening this
-    enum into conf vocabulary would oblige every rendered bundle to be
-    re-rendered whenever a member was added. :func:`outstanding_stage_uris` is
-    the scheduled lane's entry point and takes no selection at all -- the
-    caller decides whether to ask.
-    """
-
-    # Per episode, run only the stages whose steps the catalog does not already
-    # record as settled at their current versions.
     OUTSTANDING = "outstanding"
-    # Every stage of the profile on every episode, whatever the catalog says.
-    # The escape hatch for the one thing the catalog cannot see: an artifact
-    # deleted out from under a recorded step (a cleaned `media/` directory
-    # still has its `media/contact_sheet` rows).
     EVERY_STAGE = "every-stage"
 
 
@@ -90,34 +39,22 @@ class OutstandingStages:
 
     source_identity: str
     stages: frozenset[Stage]
-    # Named so a report can say WHY a stage is scheduled. Empty exactly when
-    # `stages` is: one fact, one owner, and the caller never has to reconcile
-    # a stage set against a step list that disagrees with it.
     outstanding_steps: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class NoCanonicalEpisode:
-    """Sync produced no episode for this recording, so no later stage can run.
-
-    Deliberately carries no stage set rather than an empty one. The two ways a
-    recording ends up running nothing -- up to date, and nothing to run against
-    -- are different enough that a report must not add them together, and a
-    single type with a ``stages`` field plus a flag would leave "failed sync,
-    but here are three stages to run" representable.
-    """
+    """A missing episode is distinct from one with no outstanding work."""
 
     source_identity: str
 
 
-# Which of the two a recording got is the whole output of planning.
 EpisodeStagePlan = OutstandingStages | NoCanonicalEpisode
 
 
 def _required_steps_by_stage(
     application: "App",
-    candidate_stages: Iterable[Stage],
-    step_selection: RegisteredStepSelection,
+    selection: ProcessSelection,
 ) -> dict[Stage, tuple[tuple[str, str], ...]]:
     """The ``(name, version)`` pairs each stage is responsible for recording.
 
@@ -127,35 +64,28 @@ def _required_steps_by_stage(
     """
     from hflow.app import MEDIA_CONTACT_SHEET_STEP_NAME, media_contact_sheet_step_version
 
-    candidates = frozenset(candidate_stages)
     by_stage: dict[Stage, tuple[tuple[str, str], ...]] = {
         Stage.META: tuple(
             sorted(
                 (registered.name, registered.version)
                 for registered in application.checks
-                if registered_step_is_selected(step_selection, registered.name)
+                if selection.includes(Stage.META, registered.name)
             )
         ),
         Stage.LABELS: tuple(
             sorted(
                 (registered.name, registered.version)
                 for registered in application.enrichments
-                if registered_step_is_selected(step_selection, registered.name)
+                if selection.includes(Stage.LABELS, registered.name)
             )
         ),
         Stage.MEDIA: (
             ((MEDIA_CONTACT_SHEET_STEP_NAME, media_contact_sheet_step_version()),)
-            if registered_step_is_selected(step_selection, MEDIA_CONTACT_SHEET_STEP_NAME)
+            if selection.includes(Stage.MEDIA, MEDIA_CONTACT_SHEET_STEP_NAME)
             else ()
         ),
     }
-    # Iterated in stage-graph order rather than the caller's, so a plan reads
-    # the same way twice regardless of what kind of collection it was handed.
-    return {
-        stage: by_stage[stage]
-        for stage in Stage
-        if stage in candidates and stage in by_stage and by_stage[stage]
-    }
+    return {stage: steps for stage, steps in by_stage.items() if steps}
 
 
 def _settled_step_names(
@@ -163,18 +93,9 @@ def _settled_step_names(
     episode_ids: Sequence[str],
     identity_pairs: Sequence[tuple[str, str]],
 ) -> dict[str, set[str]]:
-    """Per episode id, the step names settled at exactly the versions given.
+    """Match the latest step by episode, name and version across partial runs.
 
-    Filtering on ``check_version`` inside the query is what lets the result be
-    keyed by name alone downstream: a row that came back is a row at the
-    current version, so a name present is a step that needs no rerun.
-
-    Deliberately NOT joined on ``run_fingerprint``. A stage-profile run appends
-    check_runs rows only for the steps that ran, under a fresh fingerprint, so
-    matching this run's fingerprint would report every other stage's work as
-    missing after any partial pass -- and the planner would schedule the whole
-    graph forever. The pair ``(episode_id, check_version)`` is the identity
-    that matters; which run recorded it is provenance.
+    Restricting this to one run fingerprint would discard earlier stages.
     """
     if not episode_ids or not identity_pairs:
         return {}
@@ -250,50 +171,25 @@ def plan_outstanding_stages(
     candidate_stages: Iterable[Stage],
     *,
     step_names: Iterable[str] | None = None,
-    _registered_step_selection: RegisteredStepSelection | None = None,
 ) -> dict[str, EpisodeStagePlan]:
-    """Per source recording, which of ``candidate_stages`` still has work to do.
+    """Return outstanding work per catalog source identity after sync.
 
-    ``step_names`` optionally narrows the question to registered steps in the
-    candidate stages. Unselected steps neither schedule work nor count as
-    current; they remain available to a later plan.
-
-    **Call this only after ``sync`` has run in the same invocation.** Everything
-    below reads the catalog as this run's own output, and that is only true then.
-
-    ``source_identities`` are catalog ``source_uri`` values -- ask
-    :meth:`hflow.App.source_identity` for one rather than spelling it, or the
-    query looks for rows filed under another name and every episode reads as
-    outstanding.
-
-    A source with **no** episode in the catalog gets **no** stages, which is the
-    post-sync contract doing real work rather than a degenerate case. Sync
-    appends an episodes row for every recording it canonicalizes, so after it
-    has run, "no row" means it failed on that recording: there is no canonical
-    file for a later stage to open, and running one anyway earns a second
-    failure that says ``FileNotFoundError`` where the first already said
-    ``source-unreadable``. The real failure is counted and classified in
-    ``ingest_failures`` by the stage that hit it.
-
-    The automatic ``camera_frame_stats`` check lets the planner distinguish a
-    camera-less episode from one whose contact sheet has not been rendered: a
-    completed current-version check with no per-camera measurements means
-    ``media`` has no work. If that exact default check is not registered or its
-    result is missing, the planner preserves the safe fallback and schedules
-    ``media`` rather than risk omitting a contact sheet.
+    Unknown recordings have no canonical episode. Schedule media unless a
+    current camera check positively establishes that the episode has no cameras.
     """
+    return _plan_selected_stages(
+        application,
+        source_identities,
+        application._resolve_process_selection(candidate_stages, step_names),
+    )
+
+
+def _plan_selected_stages(
+    application: "App", source_identities: Sequence[str], selection: ProcessSelection
+) -> dict[str, EpisodeStagePlan]:
     from hflow.curation import open_catalog_connection
 
-    candidate_stage_set = frozenset(candidate_stages)
-    if _registered_step_selection is None:
-        step_selection = application._resolve_registered_step_selection(
-            step_names, candidate_stage_set
-        )
-    else:
-        if step_names is not None:
-            raise TypeError("step_names and _registered_step_selection cannot both be provided")
-        step_selection = _registered_step_selection
-    required_by_stage = _required_steps_by_stage(application, candidate_stage_set, step_selection)
+    required_by_stage = _required_steps_by_stage(application, selection)
     if not source_identities or not required_by_stage:
         # No stage among the candidates records anything, so every recording is
         # trivially up to date rather than un-runnable.
@@ -307,12 +203,6 @@ def plan_outstanding_stages(
     try:
         connection = open_catalog_connection(application.workspace.catalog_root)
     except FileNotFoundError:
-        # No catalog at all, so nothing was appended, so sync canonicalized
-        # nothing -- the same answer a per-source miss gets, for the same
-        # reason. A catalog that exists but cannot be READ (a format-version
-        # mismatch, which raises ValueError) is deliberately NOT caught: it
-        # would have failed this run's appends already, and swallowing it here
-        # would report every stage as up to date when nothing had run.
         return {source: NoCanonicalEpisode(source_identity=source) for source in source_identities}
     try:
         source_placeholders = ", ".join("?" for _ in source_identities)
@@ -346,9 +236,7 @@ def plan_outstanding_stages(
     finally:
         connection.close()
 
-    critical_check_names = {
-        registered.name for registered in application.checks if registered.critical
-    }
+    critical_check_names = {name for name, _version in critical_pairs}
 
     plans: dict[str, EpisodeStagePlan] = {}
     for source in source_identities:
@@ -358,18 +246,14 @@ def plan_outstanding_stages(
             continue
         settled = settled_by_episode.get(episode_id, set())
         is_quarantined, quarantine_tags = quarantine_info_by_episode.get(episode_id, (False, []))
-        quarantined_by_settled_gate = False
-        if is_quarantined and quarantine_tags:
-            quarantine_critical_check_names = [
-                tag.removeprefix("quarantined:")
-                for tag in quarantine_tags
-                if tag.startswith("quarantined:")
-                and tag.removeprefix("quarantined:") in critical_check_names
-            ]
-            if quarantine_critical_check_names and all(
-                name in settled for name in quarantine_critical_check_names
-            ):
-                quarantined_by_settled_gate = True
+        quarantine_gates = critical_check_names.intersection(
+            tag.removeprefix("quarantined:")
+            for tag in quarantine_tags
+            if tag.startswith("quarantined:")
+        )
+        quarantined_by_settled_gate = (
+            is_quarantined and bool(quarantine_gates) and quarantine_gates <= settled
+        )
 
         outstanding_stages: set[Stage] = set()
         outstanding_steps: list[str] = []
@@ -409,43 +293,11 @@ def outstanding_stage_uris(
     step_names: Iterable[str] | None = None,
     _stage_steps_by_uri: dict[str, tuple[str, ...]] | None = None,
 ) -> list[str]:
-    """Which of ``uris`` still owe ``stage`` work, in the order given.
+    """Filter scheduler URIs after sync while retaining order and unknown sources.
 
-    ``step_names`` asks the same question for a selected subset of that
-    stage's registered steps. The selection is validated before catalog I/O.
-
-    The same question :func:`plan_outstanding_stages` answers for a direct
-    run, asked for one stage and answered in the caller's own vocabulary:
-    conf ``uris`` are data-root-relative strings, and the catalog files rows
-    under ``source_uri``. Translating between the two is the whole reason this
-    is not a bare call at the call site -- computing the identity a second way
-    is how a planner ends up querying for rows filed under another name, which
-    reads as "everything is outstanding" and quietly does nothing.
-
-    **Call this only after ``sync`` has completed for the same recordings**,
-    for the reason in the module docstring: before then the catalog names the
-    PREVIOUS generation. The scheduled lane satisfies that by running inside a
-    stage sub-DAG, which the master triggers after the sync sub-DAG finished.
-    Triggering a stage sub-DAG directly, without a sync pass over recordings
-    whose bytes changed, is the one case where this reads a stale id -- the
-    same exposure the direct executor has, and what the escape hatch is for.
-
-    ``Stage.SYNC`` is refused rather than answered. It records no step rows and
-    is its own cache, so "outstanding" is not a question the catalog can answer
-    about it, and an empty answer would filter away the stage that produces the
-    canonical file every later stage reads.
-
-    A recording with no episode in the catalog is KEPT, which is the one place
-    this deliberately differs from :func:`plan_outstanding_stages`. That
-    function drops it, and can, because the direct executor ran sync in the
-    same invocation and therefore knows a missing row means sync failed. A
-    stage sub-DAG knows no such thing: a directly triggered ``meta`` pass over
-    a corpus that was never synced looks identical from the catalog, and
-    dropping it would turn the loud ``FileNotFoundError`` that ``hflow ingest
-    --profile metadata_backfill`` raises today into a silent skip. Filtering
-    exists to stop paying for work that is already done, not to suppress
-    failures, so a recording the catalog cannot vouch for is handed on and
-    fails exactly as it does now.
+    Direct runs know which recordings failed sync. A scheduled stage may have
+    been triggered independently, so a missing episode must reach processing
+    where the failure will be reported.
     """
     if stage is Stage.SYNC:
         message = "sync records no steps and is never planned away; it cannot be filtered"

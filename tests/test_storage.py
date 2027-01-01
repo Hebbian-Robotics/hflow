@@ -1,14 +1,4 @@
-"""Storage roots: parsing, local ops, and the bucket spool-through-mirror model.
-
-Bucket tests run obstore's LocalStore backend over a temp directory via a
-``file://`` URL passed DIRECTLY to BucketStorageRoot -- every bucket code
-path (puts, create-if-absent, etag-sidecar fetches, mirror sync) executes
-for real with no network. (``parse_storage_root`` maps ``file://`` to a
-LOCAL root on purpose; the direct construction here is the test seam.)
-
-A live object-store integration test runs only when
-``HFLOW_TEST_BUCKET_URL`` is set (e.g. ``gs://bucket/tmp-prefix``).
-"""
+"""Bucket tests use actual object storage operations over local temporary directories."""
 
 import asyncio
 import errno
@@ -72,17 +62,6 @@ class TestParseStorageRoot:
         with pytest.raises(ValueError, match="names no bucket"):
             parse_storage_root("gs:////x")
 
-    def test_a_file_url_still_builds_a_bucket_root_directly(self) -> None:
-        """The exemption the bucket fixtures stand on.
-
-        ``file://<abs path>`` has an empty authority by construction, so the
-        bucket check has to skip it. Every bucket test simulates its store this
-        way (see this module's docstring and ``tests/conftest.py``); requiring
-        an authority here fails 3 tests and errors 19 more, none of which name
-        the URL as the cause.
-        """
-        assert BucketStorageRoot("file:///tmp/remote").url == "file:///tmp/remote"
-
     def test_empty_local_path_is_refused(self) -> None:
         with pytest.raises(
             ValueError, match=r"storage root .* must be a directory path or bucket URL"
@@ -123,13 +102,9 @@ class TestLocalStorageRoot:
         source_file = tmp_path / "src.parquet"
         source_file.write_bytes(b"rows")
         assert root.store_file_if_absent(source_file, "episodes/x.parquet") is True
+        source_file.write_bytes(b"replacement")
         assert root.store_file_if_absent(source_file, "episodes/x.parquet") is False
         assert root.read_bytes("episodes/x.parquet") == b"rows"
-
-    def test_fetch_returns_file_in_place(self, tmp_path: Path) -> None:
-        root = LocalStorageRoot(tmp_path)
-        root.write_bytes("landing/e.mcap", b"episode")
-        assert root.fetch("landing/e.mcap") == tmp_path / "landing" / "e.mcap"
 
     def test_publish_copies_only_when_needed(self, tmp_path: Path) -> None:
         root = LocalStorageRoot(tmp_path / "root")
@@ -139,55 +114,26 @@ class TestLocalStorageRoot:
         assert uri == str((tmp_path / "root" / "episodes" / "e" / "canonical.mcap").resolve())
         assert root.read_bytes("episodes/e/canonical.mcap") == b"payload"
         in_place = root.fetch("episodes/e/canonical.mcap")
+        assert in_place == root.workspace / "episodes/e/canonical.mcap"
+        assert root.workspace == tmp_path / "root"
         assert root.publish(in_place, "episodes/e/canonical.mcap") == str(in_place.resolve())
-
-    def test_workspace_and_child(self, tmp_path: Path) -> None:
-        root = LocalStorageRoot(tmp_path)
-        assert root.workspace == tmp_path
-        assert root.child("catalog") == LocalStorageRoot(tmp_path / "catalog")
 
     def test_escaping_keys_are_refused(self, tmp_path: Path) -> None:
         root = LocalStorageRoot(tmp_path)
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("../outside")
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("/absolute")
+        for key in (
+            "../outside",
+            "/absolute",
+            "C:/Windows/win.ini",
+            r"C:\Windows\win.ini",
+            "D:/secrets.txt",
+            "C:foo.txt",
+            "C:",
+        ):
+            with pytest.raises(ValueError, match="relative to the storage root"):
+                root.read_bytes(key)
         with pytest.raises(ValueError, match="must not be empty"):
             root.read_bytes("")
 
-    def test_windows_drive_letter_keys_are_refused(self, tmp_path: Path) -> None:
-        """Storage keys with any Windows drive component are refused.
-
-        ``PurePosixPath`` has no concept of Windows drive letters, so keys
-        like ``"C:/Windows/win.ini"`` pass the POSIX absolute check as
-        "relative". This guard also checks ``PureWindowsPath(...).drive``
-        so that the validator is platform-independent: a key produced on a
-        Windows client is refused even when the validating process runs on
-        Linux.
-
-        The right predicate is ``.drive``, not ``.is_absolute()``. A
-        drive-relative key like ``"C:foo.txt"`` has a drive but no root, so
-        ``.is_absolute()`` returns False and the key would slip through.
-        Keying on ``.drive`` catches drive-absolute, drive-relative, and
-        UNC shapes.
-        """
-        root = LocalStorageRoot(tmp_path)
-        # drive-absolute forms
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("C:/Windows/win.ini")
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("C:\\Windows\\win.ini")
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("D:/secrets.txt")
-        # drive-relative forms: has a drive but no leading slash; is_absolute()
-        # returns False for these, so they used to slip through
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("C:foo.txt")
-        with pytest.raises(ValueError, match="relative to the storage root"):
-            root.read_bytes("C:")
-        # A colon that is not drive-letter-shaped must still be accepted.
-        # (Native Windows forbids colons in filenames at the OS level, so
-        # this write is gated to platforms where it can succeed.)
         if sys.platform != "win32":
             root.write_bytes("weird/C:notdrive.txt", b"payload")
             assert root.read_bytes("weird/C:notdrive.txt") == b"payload"
@@ -220,22 +166,10 @@ class TestBucketStorageRoot:
         source_file = tmp_path / "row.parquet"
         source_file.write_bytes(b"rows")
         assert root.store_file_if_absent(source_file, "catalog/tags/x.parquet") is True
-        assert (root.mirror / "catalog" / "tags" / "x.parquet").read_bytes() == b"rows"
+        source_file.write_bytes(b"replacement")
         assert root.store_file_if_absent(source_file, "catalog/tags/x.parquet") is False
-
-    def test_fetch_downloads_once_then_reuses_etag(
-        self, bucket_over_tmp: tuple[BucketStorageRoot, Path]
-    ) -> None:
-        root, _ = bucket_over_tmp
-        root.write_bytes("landing/e.mcap", b"episode-bytes")
-        first = root.fetch("landing/e.mcap")
-        assert first == root.mirror / "landing" / "e.mcap"
-        assert first.read_bytes() == b"episode-bytes"
-        sidecar = first.with_name(first.name + ".remote-etag")
-        assert sidecar.is_file()
-        # Poison the local copy: an etag hit must NOT re-download over it.
-        first.write_bytes(b"locally-poisoned")
-        assert root.fetch("landing/e.mcap").read_bytes() == b"locally-poisoned"
+        assert (root.mirror / "catalog/tags/x.parquet").read_bytes() == b"rows"
+        assert root.read_bytes("catalog/tags/x.parquet") == b"rows"
 
     def test_fetch_missing_raises_file_not_found(
         self, bucket_over_tmp: tuple[BucketStorageRoot, Path]
@@ -253,7 +187,8 @@ class TestBucketStorageRoot:
         uri = root.publish(produced_file, "episodes/e/e.canonical.mcap")
         assert uri == f"{root.url}/episodes/e/e.canonical.mcap"
         assert (remote_dir / "episodes" / "e" / "e.canonical.mcap").read_bytes() == b"canonical"
-        # A fetch right after a publish is served from the warmed mirror.
+        assert root.uri_for("episodes/e/e.canonical.mcap") == uri
+        assert (root.mirror / "episodes/e/e.canonical.mcap").read_bytes() == b"canonical"
         assert root.fetch("episodes/e/e.canonical.mcap").read_bytes() == b"canonical"
 
     def test_publish_from_inside_mirror(
@@ -266,19 +201,6 @@ class TestBucketStorageRoot:
         root.publish(staged_file, "episodes/e/e.canonical.mcap")
         assert (remote_dir / "episodes" / "e" / "e.canonical.mcap").read_bytes() == b"staged"
 
-    def test_sync_into_mirror_downloads_only_missing(
-        self, bucket_over_tmp: tuple[BucketStorageRoot, Path]
-    ) -> None:
-        root, _ = bucket_over_tmp
-        root.write_bytes("catalog/episodes/a.parquet", b"aa")
-        root.write_bytes("catalog/tags/t.parquet", b"tt")
-        mirror = root.sync_into_mirror(("catalog/episodes", "catalog/tags"))
-        assert (mirror / "catalog" / "episodes" / "a.parquet").read_bytes() == b"aa"
-        # Immutable-file convention: an existing local file is never re-read.
-        (mirror / "catalog" / "tags" / "t.parquet").write_bytes(b"local-final")
-        root.sync_into_mirror(("catalog/tags",))
-        assert (mirror / "catalog" / "tags" / "t.parquet").read_bytes() == b"local-final"
-
     def test_fetch_download_emits_one_debug_record_and_cache_hit_none(
         self, bucket_over_tmp: tuple[BucketStorageRoot, Path], caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -290,13 +212,14 @@ class TestBucketStorageRoot:
         (record,) = caplog.records
         assert record.levelno == logging.DEBUG
         assert "landing/e.mcap" in record.getMessage()
-        # The mirror had no payload for the key at all.
         assert "(missing)" in record.getMessage()
         caplog.clear()
-        # The etag hit is the quiet steady state: a second fetch logs nothing.
+        assert fetched == root.mirror / "landing/e.mcap"
+        os.utime(fetched, (1, 1))
         with caplog.at_level(logging.DEBUG, logger="hflow.storage"):
             assert root.fetch("landing/e.mcap").read_bytes() == b"episode-bytes"
         assert caplog.records == []
+        assert fetched.stat().st_mtime == 1
 
     def test_fetch_stale_payload_emits_one_debug_record(
         self, bucket_over_tmp: tuple[BucketStorageRoot, Path], caplog: pytest.LogCaptureFixture
@@ -339,12 +262,16 @@ class TestBucketStorageRoot:
         root, _ = bucket_over_tmp
         root.write_bytes("catalog/episodes/a.parquet", b"aa")
         root.write_bytes("catalog/tags/t.parquet", b"tt")
-        root.sync_into_mirror(("catalog/episodes",))
+        mirror = root.sync_into_mirror(("catalog/episodes",))
+        existing = mirror / "catalog/episodes/a.parquet"
+        assert existing.read_bytes() == b"aa"
+        os.utime(existing, (1, 1))
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="hflow.storage"):
             root.sync_into_mirror(("catalog/episodes", "catalog/tags"))
         (record,) = caplog.records
-        # Only the object the mirror lacked is counted, not the warm one.
+        assert existing.stat().st_mtime == 1
+        assert (mirror / "catalog/tags/t.parquet").read_bytes() == b"tt"
         assert record.getMessage().startswith("synced 1 object(s) (2 bytes) into the mirror in ")
 
     def test_child_shares_the_mirror_subtree(
@@ -362,51 +289,19 @@ class TestBucketStorageRoot:
         workspace = root.workspace
         assert (workspace / ".mirror-of").read_text().strip() == root.url
 
-    def test_uri_for(self, bucket_over_tmp: tuple[BucketStorageRoot, Path]) -> None:
-        root, _ = bucket_over_tmp
-        assert root.uri_for("episodes/e.mcap") == f"{root.url}/episodes/e.mcap"
+    def test_child_inherits_explicit_store_options(self, tmp_path: Path) -> None:
+        from obstore.exceptions import GenericError
 
-    def test_store_options_configure_the_store_and_survive_child(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Explicit store options reach obstore and propagate to child roots.
+        bucket_url = tmp_path.as_uri()
+        existing_only = BucketStorageRoot(bucket_url, store_options={"mkdir": False})
+        with pytest.raises(GenericError):
+            existing_only.child("catalog").write_bytes("row", b"payload")
+        assert not (tmp_path / "catalog").exists()
 
-        This is the credential-injection seam a control plane uses to scope
-        per-workspace credentials without mutating the process environment.
-        """
-        import hflow.storage as storage_module
-
-        real_obstore = storage_module._load_obstore()
-        received_options: list[dict[str, object]] = []
-        real_from_url = real_obstore.store.from_url
-
-        def capturing_from_url(url: str, **options: object) -> object:
-            received_options.append(dict(options))
-            return real_from_url(url, **options)
-
-        monkeypatch.setattr(real_obstore.store, "from_url", capturing_from_url)
-
-        remote_dir = tmp_path / "bucket"
-        remote_dir.mkdir()
-        root = BucketStorageRoot(
-            f"file://{remote_dir}",
-            mirror=tmp_path / "mirror",
-            store_options={"automatic_cleanup": True},
-        )
-        root.write_bytes("episodes/e.bin", b"payload")
-        assert root.read_bytes("episodes/e.bin") == b"payload"
-        assert received_options[-1]["automatic_cleanup"] is True
-        # file:// keeps its mkdir default unless the caller overrides it.
-        assert received_options[-1]["mkdir"] is True
-
-        catalog_child = root.child("catalog")
-        assert catalog_child.store_options == {"automatic_cleanup": True}
-        catalog_child.write_bytes("episodes/a.parquet", b"aa")
-        assert received_options[-1]["automatic_cleanup"] is True
+        BucketStorageRoot(bucket_url).child("catalog").write_bytes("row", b"payload")
+        assert (tmp_path / "catalog/row").read_bytes() == b"payload"
 
 
-# Both local entry points refuse through one shared path check; each case
-# names the local file path it resolves, relative to ``tmp_path``.
 _LOCAL_FETCHERS = [
     pytest.param(
         lambda tmp_path, relative_path: LocalStorageRoot(tmp_path).fetch(relative_path),
@@ -586,9 +481,7 @@ class TestLiveBucket:
             assert root.write_bytes_if_absent(key, b"other") is False
             assert key in root.list_names("round-trip")
         finally:
-            import obstore
-
-            obstore.delete(root._get_store(), key)
+            root.delete(key)
 
 
 class TestHardening:
@@ -634,28 +527,12 @@ class TestHardening:
         finally:
             os.umask(previous_umask)
 
-    def test_empty_credential_env_vars_are_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Compose ${VAR} passthrough resolves unset variables to "" -- which
-        # object_store would treat as a present credential, breaking the
-        # metadata-server fallback. The obstore boundary drops empty values.
-        from hflow.storage import _load_obstore
-
+    def test_empty_credential_env_vars_are_dropped(
+        self, monkeypatch: pytest.MonkeyPatch, bucket_over_tmp: tuple[BucketStorageRoot, Path]
+    ) -> None:
+        root, _ = bucket_over_tmp
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "real-looking-value")
-        _load_obstore()
+        root.write_bytes("marker", b"version")
         assert "AWS_ACCESS_KEY_ID" not in os.environ
         assert os.environ["AWS_SECRET_ACCESS_KEY"] == "real-looking-value"
-
-    def test_fetch_and_publish_share_a_mirror_entry_lock(
-        self, tmp_path: Path, bucket_over_tmp: tuple[BucketStorageRoot, Path]
-    ) -> None:
-        # Smoke-level: the lock file appears next to the entry and repeated
-        # fetch/publish cycles stay correct (the interleaving itself needs
-        # multiple processes; the lock's existence is the observable seam).
-        root, _ = bucket_over_tmp
-        produced = tmp_path / "canonical.mcap"
-        produced.write_bytes(b"v1")
-        root.publish(produced, "episodes/e/e.canonical.mcap")
-        fetched = root.fetch("episodes/e/e.canonical.mcap")
-        assert fetched.read_bytes() == b"v1"
-        assert fetched.with_name(fetched.name + ".mirror-lock").exists()

@@ -92,38 +92,31 @@ def fit_frame_motion(
     empty_evidence = MotionFitEvidence(attempted_track_count, 0, 0, None)
     if attempted_track_count < minimum_track_count:
         return UnmeasuredCameraMotion("insufficient_tracks", empty_evidence)
-    tracked_points, forward_status, _ = cv2.calcOpticalFlowPyrLK(
-        earlier_frame,
-        later_frame,
-        source_points,
-        None,
-        winSize=(settings.tracking_window_width_pixels, settings.tracking_window_height_pixels),
-        maxLevel=settings.maximum_pyramid_level,
-        criteria=(
-            cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS,
-            settings.tracking_maximum_iterations,
-            settings.tracking_convergence_epsilon_pixels,
-        ),
-        flags=0,
-        minEigThreshold=settings.tracking_minimum_eigenvalue,
-    )
+
+    def track_points(
+        source_frame: np.ndarray, target_frame: np.ndarray, points: np.ndarray
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        tracked, status, _ = cv2.calcOpticalFlowPyrLK(
+            source_frame,
+            target_frame,
+            points,
+            None,
+            winSize=(settings.tracking_window_width_pixels, settings.tracking_window_height_pixels),
+            maxLevel=settings.maximum_pyramid_level,
+            criteria=(
+                cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS,
+                settings.tracking_maximum_iterations,
+                settings.tracking_convergence_epsilon_pixels,
+            ),
+            flags=0,
+            minEigThreshold=settings.tracking_minimum_eigenvalue,
+        )
+        return tracked, status
+
+    tracked_points, forward_status = track_points(earlier_frame, later_frame, source_points)
     if tracked_points is None or forward_status is None:
         return UnmeasuredCameraMotion("insufficient_tracks", empty_evidence)
-    back_tracked_points, backward_status, _ = cv2.calcOpticalFlowPyrLK(
-        later_frame,
-        earlier_frame,
-        tracked_points,
-        None,
-        winSize=(settings.tracking_window_width_pixels, settings.tracking_window_height_pixels),
-        maxLevel=settings.maximum_pyramid_level,
-        criteria=(
-            cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS,
-            settings.tracking_maximum_iterations,
-            settings.tracking_convergence_epsilon_pixels,
-        ),
-        flags=0,
-        minEigThreshold=settings.tracking_minimum_eigenvalue,
-    )
+    back_tracked_points, backward_status = track_points(later_frame, earlier_frame, tracked_points)
     if back_tracked_points is None or backward_status is None:
         return UnmeasuredCameraMotion("insufficient_tracks", empty_evidence)
     retained_track_mask = (

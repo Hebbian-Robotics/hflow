@@ -178,9 +178,11 @@ def test_numpy_scalar_measurements_compare_like_python_numbers(
 
     app = hflow.App("numpy-gate", data_root=tmp_path / "data", default_checks=())
 
-    @app.check(version="1", critical=True, gate=_gate(threshold))
+    count_limit = hflow.Threshold("value", hflow.Comparison.AT_MOST, 2**53)
+
+    @app.check(version="1", critical=True, gate=_gate(count_limit))
     async def counts_frames(ep: hflow.Episode) -> hflow.CheckResult:
-        return hflow.CheckResult(measurements=cast(dict, {"value": np.int64(99)}))
+        return hflow.CheckResult(measurements=cast(dict, {"value": np.int64(2**53 + 1)}))
 
     report = asyncio.run(app.test(state_only_episode, verbose=False))
     assert report.checks[0].status is hflow.CheckStatus.FAILED
@@ -215,11 +217,16 @@ def test_every_key_and_any_key_aggregate_over_topic_prefixed_keys() -> None:
     assert evaluate_gate(_gate(any_key), measurements) == hflow.GateDecided(verdict=True)
 
 
-def test_comparisons_are_inclusive_at_the_threshold() -> None:
-    at_most = hflow.Threshold("v", hflow.Comparison.AT_MOST, 50.0)
-    at_least = hflow.Threshold("v", hflow.Comparison.AT_LEAST, 50.0)
-    assert evaluate_gate(_gate(at_most), {"v": 50.0}) == hflow.GateDecided(verdict=True)
-    assert evaluate_gate(_gate(at_least), {"v": 50.0}) == hflow.GateDecided(verdict=True)
+@pytest.mark.parametrize(
+    "limit", [50.0, 0, 2**53, 2**1024], ids=["float", "zero", "rounding", "overflow"]
+)
+def test_comparisons_are_exact_and_inclusive_at_the_threshold(limit: int | float) -> None:
+    at_most = _gate(hflow.Threshold("v", hflow.Comparison.AT_MOST, limit))
+    at_least = _gate(hflow.Threshold("v", hflow.Comparison.AT_LEAST, limit))
+    assert evaluate_gate(at_most, {"v": limit}) == hflow.GateDecided(verdict=True)
+    assert evaluate_gate(at_least, {"v": limit}) == hflow.GateDecided(verdict=True)
+    assert evaluate_gate(at_most, {"v": limit + 1}) == hflow.GateDecided(verdict=False)
+    assert evaluate_gate(at_least, {"v": limit - 1}) == hflow.GateDecided(verdict=False)
 
 
 def test_a_gate_can_only_tighten_a_checks_own_verdict(
@@ -302,6 +309,18 @@ def test_a_non_gate_argument_is_refused_at_registration() -> None:
     [
         pytest.param(lambda: hflow.Gate(accept_when=()), "holds no thresholds", id="empty-gate"),
         pytest.param(
+            lambda: hflow.Threshold("v", cast(hflow.Comparison, "below"), 1),
+            "Comparison",
+            id="unknown-comparison",
+        ),
+        pytest.param(
+            lambda: hflow.Threshold(
+                "v", hflow.Comparison.AT_MOST, 1, across=cast(hflow.Aggregation, "any")
+            ),
+            "Aggregation",
+            id="unknown-aggregation",
+        ),
+        pytest.param(
             lambda: hflow.Threshold("v", hflow.Comparison.AT_MOST, math.nan),
             "not NaN",
             id="nan-threshold",
@@ -331,12 +350,9 @@ def test_an_infinite_threshold_is_refused_at_construction(
         hflow.Threshold("v", comparison, value)
 
 
-def test_a_boolean_threshold_is_refused_but_an_integer_is_accepted() -> None:
+def test_a_boolean_threshold_is_refused() -> None:
     with pytest.raises(ValueError, match=r"threshold value.*not bool"):
         hflow.Threshold("v", hflow.Comparison.AT_MOST, True)
-
-    assert hflow.Threshold("v", hflow.Comparison.AT_MOST, 0).value == 0
-    assert hflow.Threshold("v", hflow.Comparison.AT_MOST, 2**1024).value == 2**1024
 
 
 def test_changing_gate_policy_does_not_change_cached_evidence(

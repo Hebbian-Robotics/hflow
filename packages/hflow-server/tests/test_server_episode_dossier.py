@@ -17,7 +17,7 @@ def _dossier(api: TestClient, episode_id: str) -> dict:
     return response.json()
 
 
-def test_dossier_has_every_contract_section(
+def test_ok_episode_status_and_identity(
     api: TestClient, populated_workspace: PopulatedWorkspace
 ) -> None:
     dossier = _dossier(api, populated_workspace.ok_episode_id)
@@ -32,11 +32,7 @@ def test_dossier_has_every_contract_section(
         "canonical_url",
     }
 
-
-def test_ok_episode_status_and_identity(
-    api: TestClient, populated_workspace: PopulatedWorkspace
-) -> None:
-    episode = _dossier(api, populated_workspace.ok_episode_id)["episode"]
+    episode = dossier["episode"]
     assert episode["episode_id"] == populated_workspace.ok_episode_id
     assert episode["status"] == "ok"
     assert episode["quarantine_tags"] == []
@@ -81,10 +77,11 @@ def test_check_runs_cover_every_recorded_run(
     assert newest_first == sorted(newest_first, reverse=True)
 
 
-def test_intervals_come_from_the_latest_run_with_check_version(
+def test_intervals_and_tags_come_from_the_latest_run(
     api: TestClient, populated_workspace: PopulatedWorkspace
 ) -> None:
-    intervals = _dossier(api, populated_workspace.ok_episode_id)["intervals"]
+    dossier = _dossier(api, populated_workspace.ok_episode_id)
+    intervals = dossier["intervals"]
     assert intervals == [
         {
             "label": "span",
@@ -95,11 +92,7 @@ def test_intervals_come_from_the_latest_run_with_check_version(
         }
     ]
 
-
-def test_tags_come_from_the_latest_run(
-    api: TestClient, populated_workspace: PopulatedWorkspace
-) -> None:
-    tags = _dossier(api, populated_workspace.ok_episode_id)["tags"]
+    tags = dossier["tags"]
     assert len(tags) == 1
     assert tags[0]["tag"] == "seen"
     assert tags[0]["check_name"] == "joint_check"
@@ -118,7 +111,9 @@ def test_media_entries_carry_serving_urls(
     api: TestClient, populated_workspace: PopulatedWorkspace
 ) -> None:
     episode_id = populated_workspace.ok_episode_id
-    media = _dossier(api, episode_id)["media"]
+    dossier = _dossier(api, episode_id)
+    assert dossier["canonical_url"] == f"/api/v1/episodes/{episode_id}/canonical"
+    media = dossier["media"]
     assert media == [
         {
             "name": "wrist_cam",
@@ -137,14 +132,6 @@ def test_unservable_media_urls_are_null(
     assert dossier["canonical_url"] is None  # the canonical file escapes the root too
 
 
-def test_canonical_url_present_for_contained_files(
-    api: TestClient, populated_workspace: PopulatedWorkspace
-) -> None:
-    episode_id = populated_workspace.ok_episode_id
-    dossier = _dossier(api, episode_id)
-    assert dossier["canonical_url"] == f"/api/v1/episodes/{episode_id}/canonical"
-
-
 def test_unknown_episode_is_a_404_with_detail(api: TestClient) -> None:
     response = api.get("/api/v1/episodes/definitely-not-an-id")
     assert response.status_code == 404
@@ -154,11 +141,6 @@ def test_unknown_episode_is_a_404_with_detail(api: TestClient) -> None:
 def test_dossier_reports_unverified_when_a_critical_check_crashed(
     tmp_path: Path, unbuilt_assets_dir: Path
 ) -> None:
-    """#164 item 7: the server renders the third status value.
-
-    Built on its own root rather than the shared populated workspace, so the
-    episode counts other tests pin stay as they are.
-    """
     data_root = tmp_path / "data"
     catalog_root = data_root / "catalog"
     episodes_directory = data_root / "episodes"

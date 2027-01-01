@@ -28,8 +28,6 @@ WORKER_MODULE_NAME = "sample_native_package.worker"
 
 _NATIVE_BUILD_TARGET = current_native_build_target()
 
-# build_cython_overlay refuses every target but CPython on Linux, so a test
-# that compiles an overlay cannot run anywhere else.
 requires_native_overlay_build = pytest.mark.skipif(
     _NATIVE_BUILD_TARGET.python_implementation != "cpython"
     or _NATIVE_BUILD_TARGET.operating_system != "linux",
@@ -154,11 +152,7 @@ def _package_source_digest(package_root: Path) -> str:
     return source_digest.hexdigest()
 
 
-# Compiling the overlay dominates these tests' runtime. The build reads only
-# the package's own files (not its location, and not the dist-info RECORD) and
-# leaves the package untouched, so an overlay built from identical sources is
-# byte-identical wherever it was built. Each test gets a fresh copy of one
-# pristine build per source digest and module selection, and may mutate it.
+# Only sources and module selection affect the expensive native build.
 _pristine_overlay_builds: dict[tuple[str, bool], tuple[Path, CythonOverlayManifest]] = {}
 
 
@@ -178,28 +172,17 @@ def build_example_overlay(
     overlay_directory: Path,
     *,
     worker_only: bool = True,
-    fresh_build: bool = False,
 ) -> CythonOverlayManifest:
-    """Build the example distribution's overlay into ``overlay_directory``.
-
-    ``worker_only`` compiles just ``sample_native_package.worker``; otherwise
-    every eligible module is compiled, which gives the manifest more than one
-    artifact. Unless ``fresh_build`` is set, the result is copied from a
-    cached build of the same sources rather than compiled again.
-    """
+    """Copy a pristine build of the worker or all eligible modules."""
     config = (
         CythonOverlayBuildConfig(package_root=package_root, module_names=(WORKER_MODULE_NAME,))
         if worker_only
         else CythonOverlayBuildConfig(package_root=package_root)
     )
-    if fresh_build:
-        return build_cython_overlay(config, overlay_directory)
     cache_key = (_package_source_digest(package_root), worker_only)
     pristine_directory, pristine_manifest = _pristine_overlay_builds.get(
         cache_key
     ) or _build_pristine_overlay(config, cache_key)
-    # copytree refuses an existing destination, as build_cython_overlay does,
-    # and keeps the build's read-only file modes.
     shutil.copytree(pristine_directory, overlay_directory)
     return pristine_manifest
 

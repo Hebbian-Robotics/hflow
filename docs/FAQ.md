@@ -34,11 +34,9 @@ in-band H.264. Other channels preserve their schema, encoding and payload
 bytes. Topic names and timestamps stay unchanged unless you map topics or
 align clocks.
 
-Recordings that are not MCAP get there in two ways: `hflow import lerobot`
-[imports a LeRobot Dataset v3 repository](./how-to/import-lerobot-v3.md), and
-any other format takes a [small converter](./how-to/write-a-converter.md) you
-write once. Human egocentric capture, UMI-style handheld grippers, robot
-teleoperation, and autonomous policy rollouts all fit the same episode shape.
+For other sources, [import a local video](./how-to/run-embedded-workers.md#import-a-video-before-processing),
+[import a LeRobot Dataset v3 repository](./how-to/import-lerobot-v3.md)
+or [write a converter](./how-to/write-a-converter.md).
 
 ## What data quality problems does HFlow detect?
 
@@ -63,13 +61,12 @@ where in the recording each problem occurred.
 
 ## What are the hosted checks, and does my data leave my machine?
 
-By default nothing leaves your infrastructure: the SDK, the catalog, and every
-built-in check run where you run them. The hosted checks are the exception and
-are opt-in. Contact us to get access to the hosted API. When you register a
-check with `HFlowHostedExecution(base_url=...)`, the SDK sends the sampled JPEG
-frames that check needs to that URL and records the answers in your catalog
-alongside every other check. Each hosted check version is frozen, so results stay comparable over time, and
-the service admits one request at a time per client.
+The default checks process recordings locally. HFlow may download
+[media tools](./ENVIRONMENT.md#runtime-configuration) on first use.
+Opting into [hosted checks](./tutorials/evaluate-an-egocentric-episode.md)
+with `HFlowHostedExecution(base_url=...)` sends sampled JPEG frames to that
+URL and records the answers in your catalog. Contact us for hosted API access.
+Custom steps can also send data to other services.
 
 ## What does a run produce?
 
@@ -99,11 +96,9 @@ runtime. `hflow up` packages the same pipeline as Airflow 3 DAGs, and
 
 ## Can I test one check on one episode?
 
-Yes. Call the check function directly with an `hflow.Episode` for the tightest
-function-level loop. This skips runner behavior such as registered gates,
-quarantine, and catalog recording. The [quality-check porting
-guide](./PORTING.md#test-one-check-directly) shows the pattern and when to
-follow it with `app.test(...)`.
+Yes. Use `await app.test(path, step_names={"camera_blackout"})` to run
+the registered check with its gate. To inspect just the function's output,
+[call it directly](./PORTING.md#test-one-check-directly) on a canonical episode.
 
 ## Do I have to rewrite my existing processing code?
 
@@ -140,16 +135,11 @@ between HFlow and each tool.
 
 ## Does HFlow train robotics models?
 
-No. HFlow ends at canonical, quality-tagged, version-stamped episodes and a
-curated manifest. Training loops, policy implementations, and model-specific
-dataloaders are outside this repository.
-
-HFlow can import a supported subset of LeRobot Dataset v3 into canonical MCAP
-with `hflow import lerobot`. The core pipeline does not run LeRobot training;
-HFlow's processing and curation boundaries remain MCAP and Parquet. A companion
-workflow ([`examples/lerobot/export.py`](../examples/README.md#exporting-a-curated-selection-back-to-lerobot-dataset-v3))
-can export curated catalog selections back into a loadable LeRobot Dataset v3
-repository.
+The SDK prepares episodes and manifests for training. Downstream code
+chooses models, data loaders and training loops. See the
+[Build AI fine-tuning example](../examples/build_ai_autoresearch/README.md)
+for one consumer, or [export a curated LeRobot Dataset v3 selection](../examples/README.md#exporting-a-curated-selection-back-to-lerobot-dataset-v3)
+for use with LeRobot.
 
 ## Where can HFlow store data?
 

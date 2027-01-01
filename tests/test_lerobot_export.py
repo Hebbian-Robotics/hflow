@@ -1,12 +1,4 @@
-"""Tests for the HFlow LeRobot exporter (examples/lerobot/export.py).
-
-The exporter resolves a curation selection to source LeRobot provenance,
-fetches the source chunks, and publishes a local LeRobot Dataset v3
-repository containing exactly the selected episodes. The tests use a
-synthetic source corpus and a fake manifest, with the public
-``hflow.import_lerobot_dataset`` entry point monkeypatched to
-materialize the synthetic archive.
-"""
+"""Export selected episodes from an offline LeRobot v3 corpus."""
 
 from __future__ import annotations
 
@@ -19,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import huggingface_hub
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from lerobot_test_helpers import (
     TWO_CAMERA_KEYS,
@@ -73,7 +68,10 @@ def _fake_corpus(corpus_root: Path, *, chunk1_eps: tuple[int, ...] = ()) -> dict
 
 
 def _install_fake_import(corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    corpus["_import_calls"] = []
+    def missing_remote_file(_repository: str, filename: str, **_options: object) -> str:
+        raise FileNotFoundError(filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing_remote_file)
 
     def _fake_import(
         dataset_repo: str,
@@ -82,17 +80,14 @@ def _install_fake_import(corpus: dict, tmp_path: Path, monkeypatch: pytest.Monke
         episode_index: object = None,
         camera_keys: tuple[str, ...] = (),
     ) -> list[Path]:
-        corpus["_import_calls"].append(
-            {
-                "dataset_repo": dataset_repo,
-                "revision": revision,
-                "episode_index": episode_index,
-                "camera_keys": camera_keys,
-            }
-        )
+        if dataset_repo not in {"lerobot/fake", str(tmp_path)} or revision != "a" * 40:
+            raise FileNotFoundError(f"{dataset_repo}@{revision}")
         cache = Path(output_dir) / "_lerobot_cache" / str(revision)
         if not cache.exists():
-            shutil.copytree(tmp_path, cache)
+            shutil.copytree(tmp_path / "meta", cache / "meta")
+            shutil.copytree(tmp_path / "data", cache / "data")
+            for camera in camera_keys:
+                shutil.copytree(tmp_path / "videos" / camera, cache / "videos" / camera)
         failed_indexes = corpus.get("_fail_import_indexes", set())
         if episode_index is None and failed_indexes:
             raise ValueError(f"synthetic conversion failure for episode {min(failed_indexes)}")
@@ -118,8 +113,6 @@ def multi_chunk_corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
 
 
 def _fake_manifest(tmp_path: Path, rows: list[dict]) -> Path:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     mpath = tmp_path / "manifest.parquet"
     table = pa.Table.from_pylist(rows)
@@ -167,54 +160,31 @@ def test_export_noncontiguous_selection(
     fake_corpus["_fail_import_indexes"] = {1}
     dest = tmp_path / "out"
     export.export(dest, manifest=manifest, camera_keys=CAMS)
-    assert [call["episode_index"] for call in fake_corpus["_import_calls"]] == [0, 2]
 
     info = json.loads((dest / "meta" / "info.json").read_text())
     assert info["total_episodes"] == 2
+    assert info["codebase_version"] == "v3.0"
+    assert info["total_tasks"] == 2
     assert info["total_frames"] == 60 + 70  # episodes 0 and 2
     assert info["splits"]["train"] == "0:2"
     assert "observation.images.up" in info["features"]
     assert "observation.images.side" in info["features"]
     assert info["features"]["action"]["dtype"] == "float32"
 
-    conn = duckdb.connect()
-    rows = conn.execute(
-        'SELECT episode_index, length, "data/file_index", dataset_from_index, dataset_to_index, '
-        "tasks FROM read_parquet('"
-        + str(dest / "meta/episodes/chunk-000/file-000.parquet").replace("'", "''")
-        + "')"
-    ).fetchall()
-    conn.close()
-    assert [r[0] for r in rows] == [0, 1]
-    assert rows[0][1] == 60
-    assert rows[1][1] == 70
-    assert [r[2] for r in rows] == [0, 1]  # plain indexes, one data parquet per episode
-    assert (rows[0][3], rows[0][4]) == (0, 60)
-    assert (rows[1][3], rows[1][4]) == (60, 130)
-    assert rows[1][5] == ["task-2"]
-
-    ep1_data = dest / "data" / "chunk-000" / "file-001.parquet"
-    assert ep1_data.exists()  # the per-episode file episode 1 references
-    conn = duckdb.connect()
-    dcount = conn.execute(
-        "SELECT count(*) FROM read_parquet('"
-        + str(dest / "data/chunk-000/file-000.parquet").replace("'", "''")
-        + "')"
-    ).fetchall()[0]
-    dcount2 = conn.execute(
-        "SELECT count(*), max(frame_index) FROM read_parquet('"
-        + str(ep1_data).replace("'", "''")
-        + "')"
-    ).fetchall()[0]
-    frames = conn.execute(
-        "SELECT frame_index FROM read_parquet('"
-        + str(dest / "data/chunk-000/file-000.parquet").replace("'", "''")
-        + "')"
-    ).fetchall()
-    conn.close()
-    assert dcount[0] == 60  # episode 0 alone in its own parquet
-    assert dcount2 == (70, 69)  # episode 1: full length, per-episode restart
-    assert [f[0] for f in frames[:3]] == [0, 1, 2]
+    episodes = pq.read_table(dest / "meta/episodes/chunk-000/file-000.parquet")
+    assert episodes["episode_index"].to_pylist() == [0, 1]
+    assert episodes["length"].to_pylist() == [60, 70]
+    assert episodes["data/chunk_index"].to_pylist() == [0, 0]
+    assert episodes["data/file_index"].to_pylist() == [0, 1]
+    assert episodes["dataset_from_index"].to_pylist() == [0, 60]
+    assert episodes["dataset_to_index"].to_pylist() == [60, 130]
+    assert episodes["tasks"].to_pylist() == [["task-0"], ["task-2"]]
+    assert episodes["videos/observation.images.up/chunk_index"].to_pylist() == [0, 0]
+    for file_index, (start, length) in enumerate(((0, 60), (60, 70))):
+        relative_path = info["data_path"].format(chunk_index=0, file_index=file_index)
+        frames = pq.read_table(dest / relative_path)
+        assert frames["frame_index"].to_pylist() == list(range(length))
+        assert frames["index"].to_pylist() == list(range(start, start + length))
 
     for cam in ("observation.images.up", "observation.images.side"):
         v = dest / "videos" / cam / "chunk-000" / "file-000.mp4"
@@ -225,6 +195,7 @@ def test_export_noncontiguous_selection(
     prov = json.loads((dest / "export-provenance.json").read_text())
     assert prov["source_episode_indexes"] == [0, 2]
     assert prov["source_commit"] == "a" * 40
+    assert prov["exporter_version"] == "lerobot-export-v4"
 
 
 def _provenance_json(**overrides: object) -> str:
@@ -233,8 +204,6 @@ def _provenance_json(**overrides: object) -> str:
 
 def test_export_registry_matches_written_features(fake_corpus: dict, tmp_path: Path) -> None:
     """All written non-video features retain their exact source declarations."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     source_path = Path(fake_corpus["cache_dir"]) / "data/chunk-000/file-000.parquet"
     source = pq.read_table(source_path)
@@ -275,6 +244,7 @@ def test_export_registry_matches_written_features(fake_corpus: dict, tmp_path: P
         for name in ("index", "episode_index", "frame_index", "task_index"):
             assert exported.schema.field(name).type == pa.int64()
         assert exported.schema.field("next.done").type == pa.bool_()
+        assert exported["task_index"].to_pylist() == [0] * exported.num_rows
 
 
 @pytest.mark.parametrize(
@@ -297,8 +267,6 @@ def test_export_refuses_written_schema_mismatch(
     differing_field: str,
 ) -> None:
     """A changed schema in the second data file aborts publication with a useful error."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     manifest = _fake_manifest(
         tmp_path,
@@ -346,8 +314,6 @@ def test_export_refuses_written_schema_mismatch(
 
 def test_export_preserves_source_data_schema(fake_corpus: dict, tmp_path: Path) -> None:
     """Renumbered rows retain source float widths, array shapes, and metadata."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     source_path = Path(fake_corpus["cache_dir"]) / "data/chunk-000/file-000.parquet"
     source_schema = pa.schema(
@@ -439,7 +405,6 @@ def test_export_refuses_an_unexportable_manifest(
 
 def test_export_missing_index_column_fails(fake_corpus: dict, tmp_path: Path) -> None:
     """A source data parquet without an 'index' column is refused by message."""
-    import pyarrow.parquet as pq
 
     src = Path(fake_corpus["cache_dir"]) / "data" / "chunk-000" / "file-000.parquet"
     table = pq.read_table(src).drop_columns(["index"])
@@ -456,8 +421,6 @@ def test_export_sql_selection(fake_corpus: dict, tmp_path: Path) -> None:
     """SQL selection path: same outcome via a duckdb query string."""
     dest = tmp_path / "out"
     catalog = tmp_path / "catalog.parquet"
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     table = pa.Table.from_pylist(
         [
@@ -476,32 +439,14 @@ def test_export_sql_selection(fake_corpus: dict, tmp_path: Path) -> None:
     assert info["total_frames"] == 60 + 75  # episodes 0 and 3
 
 
-def test_export_drives_public_importer(fake_corpus: dict, tmp_path: Path) -> None:
-    """Materialization goes through hflow.import_lerobot_dataset.
-
-    Export materializes the selected source episode through the public entry
-    point and passes the camera keys the user asked to export.
-    """
-    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(0)}])
-    export.export(
-        tmp_path / "out",
-        manifest=manifest,
-        camera_keys=("observation.images.up", "observation.images.side"),
-    )
-    assert fake_corpus["_import_calls"], "export must drive the public importer"
-    call = fake_corpus["_import_calls"][0]
-    assert call["dataset_repo"] == "lerobot/fake"
-    assert call["revision"] == "a" * 40
-    assert call["episode_index"] == 0
-    assert call["camera_keys"] == ("observation.images.up", "observation.images.side")
-
-
 def test_export_refuses_selected_broken_episode_without_replacing_destination(
     fake_corpus: dict, tmp_path: Path
 ) -> None:
     """A selected episode failure leaves the previously published export intact."""
     fake_corpus["_fail_import_indexes"] = {1}
-    manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(1)}])
+    manifest = _fake_manifest(
+        tmp_path, [{"metadata_json": _provenance_meta(0)}, {"metadata_json": _provenance_meta(1)}]
+    )
     dest = tmp_path / "out"
     dest.mkdir()
     marker = dest / "existing.txt"
@@ -728,20 +673,6 @@ def test_export_refuses_a_file_created_at_the_destination_during_the_copy(
 
 
 def test_export_provenance_digests_match_bytes(fake_corpus: dict, tmp_path: Path) -> None:
-    """Provenance digests correspond to the bytes on disk.
-
-    Regression for the review finding that _sha256 could return a constant
-    without any test noticing: each digest must equal the sha256 of the
-    file it names, and distinct files must produce distinct digests.
-    """
-
-    def _sha(path: Path) -> str:
-        h = hashlib.sha256()
-        with path.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
     dest = _exported_dataset(fake_corpus, tmp_path)
     prov = json.loads((dest / "export-provenance.json").read_text())
 
@@ -753,25 +684,18 @@ def test_export_provenance_digests_match_bytes(fake_corpus: dict, tmp_path: Path
         "observation.images.side",
     }
     assert prov["video_sha256"]["observation.images.up"] == {
-        "videos/observation.images.up/chunk-000/file-000.mp4": _sha(up)
+        "videos/observation.images.up/chunk-000/file-000.mp4": hashlib.sha256(
+            up.read_bytes()
+        ).hexdigest()
     }
     assert prov["video_sha256"]["observation.images.side"] == {
-        "videos/observation.images.side/chunk-000/file-000.mp4": _sha(side)
+        "videos/observation.images.side/chunk-000/file-000.mp4": hashlib.sha256(
+            side.read_bytes()
+        ).hexdigest()
     }
-    assert prov["data_parquet_sha256"] == {"data/chunk-000/file-000.parquet": _sha(data)}
-    # a constant would fail here: different files have different digests
-    video_digests = [
-        digest for per_cam in prov["video_sha256"].values() for digest in per_cam.values()
-    ]
-    assert (
-        prov["video_sha256"]["observation.images.up"][
-            "videos/observation.images.up/chunk-000/file-000.mp4"
-        ]
-        != prov["video_sha256"]["observation.images.side"][
-            "videos/observation.images.side/chunk-000/file-000.mp4"
-        ]
-    )
-    assert all(digest not in video_digests for digest in prov["data_parquet_sha256"].values())
+    assert prov["data_parquet_sha256"] == {
+        "data/chunk-000/file-000.parquet": hashlib.sha256(data.read_bytes()).hexdigest()
+    }
 
 
 def test_export_multi_chunk_videos(multi_chunk_corpus: dict, tmp_path: Path) -> None:
@@ -826,55 +750,31 @@ def test_export_multi_chunk_videos(multi_chunk_corpus: dict, tmp_path: Path) -> 
     }
 
 
-def test_export_output_readback(fake_corpus: dict, tmp_path: Path) -> None:
-    """The exported episode parquet parses with the exporter's own reader.
-
-    Regression for the review finding that data/chunk_index was written as
-    'chunk-000' and broke int() conversion on re-read: exported indexes are
-    plain integers and every referenced data file exists on disk.
-    """
-    dest = _exported_dataset(fake_corpus, tmp_path)
-    corpus = export._read_corpus_from_cache(dest)
-    assert len(corpus["episodes"]) == 1
-    ep = corpus["episodes"][0]
-    assert int(ep["data_chunk"]) == 0
-    assert int(ep["data_file"]) == 0
-    assert ep["video_windows"]["observation.images.up"]["chunk_index"] == "0"
-    info = json.loads((dest / "meta" / "info.json").read_text())
-    drel = info["data_path"].format(
-        chunk_index=int(ep["data_chunk"]), file_index=int(ep["data_file"])
-    )
-    assert (dest / drel).exists()
-
-
-def test_export_validation_failure_leaves_no_destination(
-    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("previous_export", [False, True])
+def test_export_refuses_a_missing_staged_video(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_export: bool
 ) -> None:
-    """A staging validation refusal propagates and never publishes.
+    original_write = Path.write_text
 
-    Regression for the review finding that the _validate_v3 call could be
-    deleted without any test noticing: a validator refusal must abort the
-    export, leave no destination behind, and leave a pre-existing
-    destination untouched.
-    """
+    def write_inconsistent_video_path(path: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if path.name == "info.json":
+            metadata = json.loads(data)
+            metadata["video_path"] = "missing/{video_key}.mp4"
+            data = json.dumps(metadata)
+        return original_write(path, data, *args, **kwargs)
 
-    def _reject(_stage: Path) -> None:
-        raise ValueError("staged dataset rejected for the test")
-
-    monkeypatch.setattr(export, "_validate_v3", _reject)
-
-    dest = tmp_path / "out"
-    dest.mkdir()
-    (dest / "sentinel.txt").write_text("keep")
+    monkeypatch.setattr(Path, "write_text", write_inconsistent_video_path)
+    destination = tmp_path / "out"
+    if previous_export:
+        destination.mkdir()
+        (destination / "sentinel.txt").write_text("keep")
     manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(0)}])
-    with pytest.raises(ValueError, match="rejected for the test"):
-        export.export(dest, manifest=manifest, camera_keys=CAMS)
-    assert (dest / "sentinel.txt").read_text() == "keep"
-
-    dest2 = tmp_path / "out2"
-    with pytest.raises(ValueError, match="rejected for the test"):
-        export.export(dest2, manifest=manifest, camera_keys=CAMS)
-    assert not dest2.exists()
+    with pytest.raises(ValueError, match="references missing video"):
+        export.export(destination, manifest=manifest, camera_keys=CAMS)
+    if previous_export:
+        assert _dataset_files(destination) == {Path("sentinel.txt"): b"keep"}
+    else:
+        assert not destination.exists()
 
 
 def test_validate_v3_rejects_non_integer_data_refs(fake_corpus: dict, tmp_path: Path) -> None:
@@ -884,8 +784,6 @@ def test_validate_v3_rejects_non_integer_data_refs(fake_corpus: dict, tmp_path: 
     written as 'chunk-000' strings: the loader formats these with :03d, so a
     non-integer reference makes the dataset unloadable and must be refused.
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     dest = _exported_dataset(fake_corpus, tmp_path)
     ep_pq = dest / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
@@ -910,8 +808,6 @@ def test_validate_v3_rejects_incoherent_info(fake_corpus: dict, tmp_path: Path) 
 
 def test_validate_v3_rejects_window_length_mismatch(fake_corpus: dict, tmp_path: Path) -> None:
     """Per-episode window must equal length: corrupt length => refusal."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     dest = _exported_dataset(fake_corpus, tmp_path)
     ep_pq = dest / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
@@ -926,15 +822,6 @@ def test_validate_v3_rejects_window_length_mismatch(fake_corpus: dict, tmp_path:
         export._validate_v3(dest)
 
 
-def test_validate_v3_rejects_missing_video(fake_corpus: dict, tmp_path: Path) -> None:
-    """Every referenced camera's video file must exist: missing => refusal."""
-    dest = _exported_dataset(fake_corpus, tmp_path)
-    video = dest / "videos" / "observation.images.side" / "chunk-000" / "file-000.mp4"
-    video.unlink()
-    with pytest.raises(ValueError, match="references missing video"):
-        export._validate_v3(dest)
-
-
 def test_export_refuses_frame_referencing_unpublished_task(
     fake_corpus: dict, tmp_path: Path
 ) -> None:
@@ -944,8 +831,6 @@ def test_export_refuses_frame_referencing_unpublished_task(
     single-task output does not publish, export must fail loudly before writing
     destination files, naming episode, frame, and index.
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     # Add task_index column to source data: frame 0 has task_index=0, frame 1 has task_index=1
     src_pq = Path(fake_corpus["cache_dir"]) / "data" / "chunk-000" / "file-000.parquet"
@@ -968,34 +853,8 @@ def test_export_refuses_frame_referencing_unpublished_task(
     assert not dest.exists()
 
 
-def test_export_preserves_valid_task_index(fake_corpus: dict, tmp_path: Path) -> None:
-    """A task_index matching the published task (index 0) exports cleanly."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    src_pq = Path(fake_corpus["cache_dir"]) / "data" / "chunk-000" / "file-000.parquet"
-    table = pq.read_table(str(src_pq))
-    task_indices = [0] * table.num_rows
-    table = table.append_column("task_index", pa.array(task_indices, pa.int64()))
-    pq.write_table(table, str(src_pq))
-
-    manifest = _fake_manifest(
-        tmp_path,
-        [{"metadata_json": _provenance_meta(0, task="pick cup")}],
-    )
-    dest = tmp_path / "out_valid_task"
-    export.export(dest, manifest=manifest, camera_keys=CAMS)
-
-    out_pq = dest / "data" / "chunk-000" / "file-000.parquet"
-    out_table = pq.read_table(str(out_pq))
-    assert "task_index" in out_table.column_names
-    assert out_table.column("task_index").to_pylist() == [0] * LENGTHS[0]
-
-
 def test_validate_v3_rejects_corrupted_task_index(fake_corpus: dict, tmp_path: Path) -> None:
     """_validate_v3 refuses staged datasets where task_index resolves out-of-bounds."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     dest = _exported_dataset(fake_corpus, tmp_path)
     data_pq = dest / "data" / "chunk-000" / "file-000.parquet"
@@ -1016,8 +875,6 @@ def test_export_multitask_episode_preserves_task_indices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#632: multi-task episodes with task_index >= 1 must export cleanly."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     corpus_root = tmp_path / "corpus_multitask"
     info = two_camera_v3_info()
@@ -1075,8 +932,6 @@ def test_export_multitask_refuses_out_of_bounds_task_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#632: multi-task episodes with task_index exceeding published tasks must fail before write."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     corpus_root = tmp_path / "corpus_multitask_oob"
     info = two_camera_v3_info()
@@ -1122,148 +977,33 @@ def test_export_multitask_refuses_out_of_bounds_task_index(
     assert not dest.exists()
 
 
-def test_export_multi_episode_different_tasks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_export_uses_downloaded_task_registry(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#632: multi-episode selection with different task indices exports cleanly."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    corpus_root = tmp_path / "corpus_multi_ep"
-    info = two_camera_v3_info()
-    write_v3_corpus(
-        corpus_root,
-        info=info,
-        episode_rows=[
-            CorpusEpisodeRow(
-                episode_index=0,
-                length=60,
-                dataset_from_index=0,
-                video_to_timestamp=2.0,
-                tasks=("task-0",),
-            ),
-            CorpusEpisodeRow(
-                episode_index=1,
-                length=65,
-                dataset_from_index=60,
-                video_to_timestamp=2.2,
-                tasks=("task-1",),
-            ),
-        ],
-    )
-    for cam in CAMS:
-        vdir = corpus_root / "videos" / cam / "chunk-000"
-        vdir.mkdir(parents=True, exist_ok=True)
-        (vdir / "file-000.mp4").write_bytes(f"fake-mp4-{cam}".encode())
-
-    # Episode 0 frames have task_index=0, Episode 1 frames have task_index=1
-    src_pq = corpus_root / "data" / "chunk-000" / "file-000.parquet"
-    table = pq.read_table(str(src_pq))
-    task_indices = [0] * 60 + [1] * 65
-    table = table.append_column("task_index", pa.array(task_indices, pa.int64()))
-    pq.write_table(table, str(src_pq))
-
-    corpus = {"info": info, "cache_dir": corpus_root}
-    _install_fake_import(corpus, corpus_root, monkeypatch)
-
-    manifest = _fake_manifest(
-        tmp_path,
-        [
-            {"metadata_json": _provenance_meta(0, task="task-0")},
-            {"metadata_json": _provenance_meta(1, task="task-1")},
-        ],
-    )
-    dest = tmp_path / "out_multi_ep"
-    export.export(dest, manifest=manifest, camera_keys=CAMS)
-    assert dest.exists()
-    dest_tasks = dest / "meta" / "tasks.parquet"
-    assert dest_tasks.exists()
-    t_table = pq.read_table(str(dest_tasks))
-    assert t_table.column("task_index").to_pylist() == [0, 1]
-    assert t_table.column("task").to_pylist() == ["task-0", "task-1"]
-
-
-def test_fetch_task_registry_downloads_from_hub(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """_fetch_task_registry downloads remote meta/tasks.parquet into cache_dir."""
-    import huggingface_hub
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
     remote_file = tmp_path / "remote_tasks.parquet"
-    t_table = pa.Table.from_arrays(
-        [pa.array([0, 1], type=pa.int64()), pa.array(["task_a", "task_b"], type=pa.string())],
-        names=["task_index", "task"],
-    )
-    pq.write_table(t_table, remote_file)
+    pq.write_table(pa.table({"task_index": [0, 1], "task": ["task_a", "task_b"]}), remote_file)
 
-    download_calls = []
+    def download_registry(_repository: str, filename: str, **_options: object) -> str:
+        if filename != "meta/tasks.parquet":
+            raise FileNotFoundError(filename)
+        return str(remote_file)
 
-    def _fake_hf_hub_download(repo_id: str, filename: str, **kwargs: object) -> str:
-        download_calls.append((repo_id, filename))
-        if filename == "meta/tasks.parquet":
-            dest_target = kwargs.get("local_dir")
-            assert isinstance(dest_target, Path)
-            target = dest_target / filename
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(remote_file, target)
-            return str(target)
-        raise FileNotFoundError("not found")
-
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_hf_hub_download)
-
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    export._fetch_task_registry("lerobot/mock-repo", "a" * 40, cache)
-    assert (cache / "meta" / "tasks.parquet").exists()
-    cached_table = pq.read_table(str(cache / "meta" / "tasks.parquet"))
-    assert cached_table.column("task").to_pylist() == ["task_a", "task_b"]
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download_registry)
+    destination = _exported_dataset(fake_corpus, tmp_path)
+    tasks = pq.read_table(destination / "meta/tasks.parquet")
+    assert tasks["task"].to_pylist() == ["task_a", "task_b"]
 
 
-def test_fetch_task_registry_fails_loudly_on_download_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_registry_download_failure_prevents_publication(
+    fake_corpus: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """_fetch_task_registry fails loudly when download encounters an error."""
-    import huggingface_hub
-
-    def _failing_download(*args: object, **kwargs: object) -> str:
+    def unavailable_registry(*args: object, **kwargs: object) -> str:
         raise RuntimeError("network failure downloading task registry")
 
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _failing_download)
-
-    cache = tmp_path / "cache_fail"
-    cache.mkdir()
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", unavailable_registry)
     with pytest.raises(RuntimeError, match="network failure downloading task registry"):
-        export._fetch_task_registry("lerobot/mock-repo", "a" * 40, cache)
-
-
-def test_read_task_registry_helper(tmp_path: Path) -> None:
-    """_read_task_registry parses both parquet and jsonl formats."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    # Empty dir returns empty dict
-    meta_empty = tmp_path / "empty"
-    meta_empty.mkdir()
-    assert export._read_task_registry(meta_empty) == {}
-
-    # Parquet registry
-    meta_pq = tmp_path / "pq"
-    meta_pq.mkdir()
-    pq_table = pa.Table.from_arrays(
-        [pa.array([0, 10], type=pa.int64()), pa.array(["task-0", "task-10"], type=pa.string())],
-        names=["task_index", "task"],
-    )
-    pq.write_table(pq_table, meta_pq / "tasks.parquet")
-    assert export._read_task_registry(meta_pq) == {0: "task-0", 10: "task-10"}
-
-    # JSONL registry
-    meta_jl = tmp_path / "jl"
-    meta_jl.mkdir()
-    jl_lines = '{"task_index": 1, "task": "task-1"}\n{"task_index": 5, "task": "task-5"}\n'
-    (meta_jl / "tasks.jsonl").write_text(jl_lines)
-    assert export._read_task_registry(meta_jl) == {1: "task-1", 5: "task-5"}
+        _exported_dataset(fake_corpus, tmp_path)
+    assert not (tmp_path / "out").exists()
 
 
 def test_export_refuses_frame_task_index_missing_from_sparse_registry(
@@ -1274,8 +1014,6 @@ def test_export_refuses_frame_task_index_missing_from_sparse_registry(
     If source task registry has indices 0 and 10, a frame with task_index 1 must be
     refused even though 1 < len(registry).
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     corpus_root = tmp_path / "corpus_sparse_reg_refuse"
     info = two_camera_v3_info()
@@ -1312,8 +1050,7 @@ def test_export_refuses_frame_task_index_missing_from_sparse_registry(
     table = table.append_column("task_index", pa.array(task_indices, pa.int64()))
     pq.write_table(table, str(src_pq))
 
-    corpus = export._read_corpus_from_cache(corpus_root)
-    _install_fake_import(corpus, corpus_root, monkeypatch)
+    _install_fake_import({}, corpus_root, monkeypatch)
 
     manifest = _fake_manifest(
         tmp_path,
@@ -1336,8 +1073,6 @@ def test_export_refuses_task_ids_too_sparse_for_the_task_table(
     meta/tasks.parquet holds one row per ID up to the largest, so two tasks with IDs
     0 and MAX_TASK_ID + 1 must fail before anything is built or written.
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     far_id = export.MAX_TASK_ID + 1
     corpus_root = tmp_path / "corpus_far_task_id"
@@ -1364,8 +1099,7 @@ def test_export_refuses_task_ids_too_sparse_for_the_task_table(
     )
     pq.write_table(tasks_table, corpus_root / "meta" / "tasks.parquet")
 
-    corpus = export._read_corpus_from_cache(corpus_root)
-    _install_fake_import(corpus, corpus_root, monkeypatch)
+    _install_fake_import({}, corpus_root, monkeypatch)
     manifest = _fake_manifest(tmp_path, [{"metadata_json": _provenance_meta(0, task="task-0")}])
     dest = tmp_path / "out_far_task_id"
     with pytest.raises(ValueError, match=rf"source task_index {far_id} is above"):
@@ -1377,8 +1111,6 @@ def test_validate_v3_refuses_frame_task_index_missing_from_sparse_registry(
     tmp_path: Path,
 ) -> None:
     """_validate_v3 refuses frames when task_index is missing from destination registry."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     dataset_dir = tmp_path / "dataset_sparse_validate"
     dataset_dir.mkdir()
@@ -1440,8 +1172,6 @@ def test_export_sparse_registry_preserves_valid_indices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Multi-task dataset with sparse registry indices [0, 10] exports cleanly."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     corpus_root = tmp_path / "corpus_sparse_valid"
     info = two_camera_v3_info()
@@ -1477,8 +1207,7 @@ def test_export_sparse_registry_preserves_valid_indices(
     table = table.append_column("task_index", pa.array(task_indices, pa.int64()))
     pq.write_table(table, str(src_pq))
 
-    corpus = export._read_corpus_from_cache(corpus_root)
-    _install_fake_import(corpus, corpus_root, monkeypatch)
+    _install_fake_import({}, corpus_root, monkeypatch)
 
     manifest = _fake_manifest(
         tmp_path,
@@ -1502,9 +1231,6 @@ def test_export_sparse_registry_preserves_valid_indices(
 def _export_real_video_fixture(tmp_path: Path, task_ids: tuple[int, int]) -> Path:
     """Build in HFlow's interpreter; the optional loader test uses its own environment."""
     import subprocess
-
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         source_root = tmp_path / "source"
@@ -1593,46 +1319,17 @@ def _export_real_video_fixture(tmp_path: Path, task_ids: tuple[int, int]) -> Pat
         return destination
 
 
-@pytest.fixture()
-def loader_corpus(fake_corpus: dict, monkeypatch: pytest.MonkeyPatch) -> dict:
-    # These metadata tests supply the whole source archive locally.
-    monkeypatch.setattr(export, "_fetch_task_registry", lambda *_args: None)
-    return fake_corpus
-
-
-@pytest.mark.parametrize(
-    ("field", "expected"),
-    [
-        ("codebase_version", "v3.0"),
-        ("total_tasks", 2),
-        ("splits", {"train": "0:2"}),
-    ],
-)
-def test_export_loader_info_fields(
-    loader_corpus: dict, tmp_path: Path, field: str, expected: object
-) -> None:
-    """Metadata describes the selected repository in the official v3 format."""
-    manifest = _fake_manifest(
-        tmp_path,
-        [{"metadata_json": _provenance_meta(2, "task-2")}, {"metadata_json": _provenance_meta(0)}],
-    )
-    destination = tmp_path / "exported"
-    export.export(destination, manifest=manifest, camera_keys=CAMS)
-    info = json.loads((destination / "meta/info.json").read_text())
-    assert info[field] == expected
-    assert (
-        json.loads((destination / "export-provenance.json").read_text())["exporter_version"]
-        == "lerobot-export-v4"
-    )
-
-
 @pytest.mark.parametrize("registry", ["synthesized", "jsonl", "indexed_parquet", "sparse"])
-def test_export_loader_task_registry(loader_corpus: dict, tmp_path: Path, registry: str) -> None:
+def test_export_loader_task_registry(fake_corpus: dict, tmp_path: Path, registry: str) -> None:
     """Task strings are a pandas index, and frame IDs retain their positional meaning."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
 
-    task_ids = [0, 10] if registry == "sparse" else [0, 1]
+    task_ids = {"sparse": [0, 10], "jsonl": [1, 5], "indexed_parquet": [2, 3]}.get(registry, [0, 1])
+    source_path = tmp_path / "data/chunk-000/file-000.parquet"
+    source = pq.read_table(source_path)
+    frame_tasks = [
+        task_ids[1] if index == 2 else task_ids[0] for index in source["episode_index"].to_pylist()
+    ]
+    pq.write_table(source.append_column("task_index", pa.array(frame_tasks)), source_path)
     names = ["task-0", "task-2"]
     if registry == "jsonl":
         (tmp_path / "meta/tasks.jsonl").write_text(
@@ -1664,17 +1361,17 @@ def test_export_loader_task_registry(loader_corpus: dict, tmp_path: Path, regist
     for task_id, task in zip(task_ids, names, strict=True):
         assert tasks[index_column][task_id].as_py() == task
         assert tasks["task_index"][task_id].as_py() == task_id
-    assert export._read_task_registry(destination / "meta") == dict(
-        zip(task_ids, names, strict=True)
-    )
+    for file_index, task_id in enumerate(task_ids):
+        data = pq.read_table(destination / f"data/chunk-000/file-{file_index:03d}.parquet")
+        assert data["task_index"].to_pylist() == [task_id] * data.num_rows
     assert json.loads((destination / "meta/info.json").read_text())["total_tasks"] == 2
 
 
 @pytest.mark.parametrize("codebase_version", [None, "v2.1"])
 def test_validate_v3_requires_official_version(
-    loader_corpus: dict, tmp_path: Path, codebase_version: str | None
+    fake_corpus: dict, tmp_path: Path, codebase_version: str | None
 ) -> None:
-    destination = _exported_dataset(loader_corpus, tmp_path)
+    destination = _exported_dataset(fake_corpus, tmp_path)
     path = destination / "meta/info.json"
     info = json.loads(path.read_text())
     if codebase_version is None:

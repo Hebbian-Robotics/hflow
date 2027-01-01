@@ -152,7 +152,6 @@ def test_egocentric_h264_lands_once_and_faults_survive_transform(
     landing_schemas, landing_payloads = _video_payloads(landing_path)
     canonical_schemas, canonical_payloads = _video_payloads(canonical_path)
     assert set(landing_schemas) == {"foxglove.CompressedVideo"}
-    assert "sensor_msgs/msg/CompressedImage" not in landing_schemas
     assert set(canonical_schemas) == {"foxglove.CompressedVideo"}
     assert canonical_payloads == landing_payloads
 
@@ -253,61 +252,18 @@ def _episode_provenance(landing_path: Path) -> dict[str, str]:
         return episode.metadata_records["episode/v1"]
 
 
-def test_two_shards_coexist_in_one_output_root(tmp_path: Path, moving_hevc_video: Path) -> None:
-    """#519: two factories' shards into one output root must coexist. With the
-    old hardcoded ids the second prepare silently overwrote the first."""
-    source_root = tmp_path / "source"
-    output_root = tmp_path / "corpus"
-    shard_specs = [
-        ("factory002_worker001_00000", "factory_002", "worker_001"),
-        ("factory012_worker003_00000", "factory_012", "worker_003"),
-    ]
-    for index, (stem, factory_id, worker_id) in enumerate(shard_specs):
-        tar_path = source_root / "huggingface" / f"shard{index}.tar"
-        tar_path.parent.mkdir(parents=True, exist_ok=True)
-        member, member_sha, archive_sha = _write_shard_tar(
-            tar_path, stem, moving_hevc_video, factory_id, worker_id
-        )
-        manifest_path = tmp_path / f"manifest-{index}.json"
-        manifest_path.write_text(
-            _manifest_json(
-                f"shard{index}.tar", archive_sha, member, member_sha, f"{factory_id} task"
-            ),
-            encoding="utf-8",
-        )
-        PREPARE.prepare_corpus(manifest_path, source_root, output_root)
-
-    landing_paths = sorted((output_root / "landing").glob("*.mcap"))
-    assert len(landing_paths) == len({p.name for p in landing_paths}) == 2, landing_paths
-    for landing_path in (output_root / "landing").glob("*.mcap"):
-        with Episode(landing_path) as episode:
-            metadata = episode.metadata_records["episode/v1"]
-        expected_operator = {
-            "factory002_worker001_00000": "factory_002_worker_001",
-            "factory012_worker003_00000": "factory_012_worker_003",
-        }[metadata["source_member"].rsplit(".", 1)[0]]
-        assert metadata["operator"] == expected_operator, metadata["operator"]
-        assert (
-            metadata["factory"]
-            == expected_operator.split("_")[0] + "_" + expected_operator.split("_")[1]
-        )
-
-
 def test_same_member_stem_from_two_shards_never_collides(
     tmp_path: Path, moving_hevc_video: Path
 ) -> None:
-    """The digest in the episode id is load-bearing: source basenames are not
-    identities, so two different shards whose members share one stem must land
-    as two episodes instead of the second overwriting the first."""
     source_root = tmp_path / "source"
     output_root = tmp_path / "corpus"
     shared_stem = "factory002_worker001_00000"
-    shard_factories = ["factory_002", "factory_012"]
-    for index, factory_id in enumerate(shard_factories):
+    identities = [("factory_002", "worker_001"), ("factory_012", "worker_003")]
+    for index, (factory_id, worker_id) in enumerate(identities):
         tar_path = source_root / "huggingface" / f"shard{index}.tar"
         tar_path.parent.mkdir(parents=True, exist_ok=True)
         member, member_sha, archive_sha = _write_shard_tar(
-            tar_path, shared_stem, moving_hevc_video, factory_id, "worker_001"
+            tar_path, shared_stem, moving_hevc_video, factory_id, worker_id
         )
         manifest_path = tmp_path / f"manifest-{index}.json"
         manifest_path.write_text(
@@ -320,12 +276,10 @@ def test_same_member_stem_from_two_shards_never_collides(
 
     landing_paths = sorted((output_root / "landing").glob("*.mcap"))
     assert len(landing_paths) == 2, [path.name for path in landing_paths]
-    assert len({path.name for path in landing_paths}) == len(landing_paths)
-    observed = {
-        landing_path.name: _episode_provenance(landing_path)["factory"]
-        for landing_path in landing_paths
-    }
-    assert set(observed.values()) == set(shard_factories), observed
+    metadata = [_episode_provenance(path) for path in landing_paths]
+    assert {
+        (episode["factory"], episode["operator"], episode["source_member"]) for episode in metadata
+    } == {(factory, f"{factory}_{worker}", f"{shared_stem}.mp4") for factory, worker in identities}
 
 
 @pytest.mark.parametrize(
@@ -424,7 +378,6 @@ def test_sidecar_fields_map_to_episode_metadata_and_intrinsics_attached(
     assert len(report) == 1
     landing_path = report[0]
 
-    # Verify landing MCAP
     with Episode(landing_path) as episode:
         metadata = episode.metadata_records["episode/v1"]
         assert metadata["factory"] == "factory_051"
@@ -442,7 +395,6 @@ def test_sidecar_fields_map_to_episode_metadata_and_intrinsics_attached(
         assert attachments[0].media_type == "application/json"
         assert json.loads(attachments[0].data.decode("utf-8")) == intrinsics
 
-    # Verify canonical MCAP preserves metadata and attachment
     canonical_path = tmp_path / "canonical.mcap"
     write_canonical_episode(landing_path, canonical_path, TransformConfig())
 
@@ -523,20 +475,6 @@ def test_convert_webdataset_tar_converts_clips_with_sidecars_and_intrinsics(
             assert episode.cameras[0] == "/head_camera/compressed"
 
 
-def test_convert_webdataset_tar_missing_sidecar_fails(
-    tmp_path: Path, moving_hevc_video: Path
-) -> None:
-    """Missing sidecar in WebDataset tar fails with descriptive error."""
-    tar_path = tmp_path / "broken.tar"
-    output_dir = tmp_path / "converted"
-    _write_tar(tar_path, {"clip.mp4": moving_hevc_video.read_bytes()})
-
-    with pytest.raises(
-        RuntimeError, match=_exactly("missing sidecar for source video 'clip.mp4' in broken.tar")
-    ):
-        CONVERT.convert_webdataset_tar(tar_path, output_dir)
-
-
 def test_convert_webdataset_tar_preserves_distinct_operator(
     tmp_path: Path, moving_hevc_video: Path
 ) -> None:
@@ -583,10 +521,8 @@ def test_convert_webdataset_tar_staged_validation_leaves_no_partial_mcap(
     _write_tar(
         tar_path,
         {
-            # First clip has valid sidecar
             "clip1.mp4": video_bytes,
             "clip1.json": json.dumps({"factory_id": "f1", "worker_id": "w1"}).encode("utf-8"),
-            # Second clip is missing sidecar
             "clip2.mp4": video_bytes,
         },
     )
@@ -597,7 +533,6 @@ def test_convert_webdataset_tar_staged_validation_leaves_no_partial_mcap(
     ):
         CONVERT.convert_webdataset_tar(tar_path, output_dir)
 
-    # Assert no partial MCAPs were written to output_dir
     assert list(output_dir.glob("*.mcap")) == []
 
 

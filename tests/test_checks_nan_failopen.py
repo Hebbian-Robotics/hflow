@@ -1,14 +1,4 @@
-"""#546: unmeasurable joint steps must fail CLOSED.
-
-``_joint_motion_profile`` yields NaN velocity where a step has a duplicate
-timestamp or a NaN position. A NaN comparison is False, so the old code
-counted those steps as compliant and not-idle while their duration stayed in
-the percentage denominators: a stream whose every step duplicates its
-timestamp reported 0.0 violations, and an all-NaN channel reported
-``idle_fraction = 0.0``. These tests pin the measurable-mask discipline:
-metrics over measurable steps only, counts and refusal when nothing is
-measurable, and no NaN ever leaving a check.
-"""
+"""State checks on missing values, irregular clocks and non-finite samples."""
 
 from __future__ import annotations
 
@@ -238,3 +228,80 @@ def test_empty_position_vectors_withhold_motion_measurements(
 
     assert result.measurements == {f"{TOPIC}/{sample_count_key}": 4}
     assert result.intervals == []
+
+
+def test_backward_clock_keeps_both_frozen_runs(tmp_path: Path) -> None:
+    with _joint_states_episode(tmp_path / "frozen.mcap", [0, 1, 2, 3], [1, 1, 2, 2]) as episode:
+        episode.channel(TOPIC).timestamps[:] = [2, 1, 3, 4]
+        result = asyncio.run(action_integrity(episode))
+    assert result.measurements[f"{TOPIC}/frozen_run_count"] == 2
+    assert [(span.start_ns, span.end_ns, span.label) for span in result.intervals] == [
+        (1, 2, f"frozen:{TOPIC}"),
+        (3, 4, f"frozen:{TOPIC}"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("times_s", "expected_threshold"),
+    [
+        ([0, 1, 2, 3, 4], 4.965204437),
+        ([0, 10, 11, 12, 13], 1.0),
+    ],
+)
+def test_trajectory_change_threshold_weights_curvature_by_duration(
+    tmp_path: Path, times_s: list[int], expected_threshold: float
+) -> None:
+    # Changes in velocity are 1, 2 and 100. A longer first step puts the median at 1.
+    with _joint_states_episode(
+        tmp_path / "turn.mcap", [time * NS_PER_S for time in times_s], [0, 0, 1, 4, 107]
+    ) as episode:
+        result = asyncio.run(trajectory_segments(episode))
+    assert result.measurements[f"{TOPIC}/trajectory_change_threshold"] == pytest.approx(
+        expected_threshold
+    )
+
+
+def test_trajectories_ignore_steps_behind_the_last_accepted_time(tmp_path: Path) -> None:
+    with _joint_states_episode(
+        tmp_path / "backward.mcap", list(range(6)), [1, 2, 4, 30, 40, 5]
+    ) as episode:
+        episode.channel(TOPIC).timestamps[:] = [time * NS_PER_S for time in (1, 2, 4, 3, 4, 5)]
+        segments = asyncio.run(trajectory_segments(episode))
+        metrics = asyncio.run(trajectory_metrics(episode))
+    assert segments.measurements[f"{TOPIC}/segment_sample_count"] == 4
+    assert metrics.measurements[f"{TOPIC}/trajectory_sample_count"] == 4
+    assert metrics.measurements[f"{TOPIC}/trajectory_span_s"] == 4.0
+    assert metrics.measurements[f"{TOPIC}/peak_velocity"] == 1.0
+    assert metrics.measurements[f"{TOPIC}/mean_velocity"] == 1.0
+
+
+def test_trajectories_report_only_raw_counts_if_clock_never_recovers(tmp_path: Path) -> None:
+    with _joint_states_episode(
+        tmp_path / "retrograde.mcap", list(range(6)), [1, 2, 5, 1, 7, 3]
+    ) as episode:
+        episode.channel(TOPIC).timestamps[:] = [10, 1, 2, 3, 4, 5]
+        segments = asyncio.run(trajectory_segments(episode))
+        metrics = asyncio.run(trajectory_metrics(episode))
+    assert segments.measurements == {f"{TOPIC}/segment_sample_count": 6}
+    assert metrics.measurements == {f"{TOPIC}/trajectory_sample_count": 6}
+
+
+def test_trajectory_metrics_weights_by_window_overlap(tmp_path: Path) -> None:
+    # The last half-second covers 0.2, 0.2 and 0.1 seconds at speeds 1, 10 and 100.
+    with _joint_states_episode(
+        tmp_path / "overlap.mcap",
+        [0, 1_700_000_000, 1_900_000_000, 2_000_000_000],
+        [0, 1.7, 3.7, 13.7],
+    ) as episode:
+        result = asyncio.run(trajectory_metrics(episode, final_pose_window_s=0.5))
+    assert result.measurements[f"{TOPIC}/final_pose_speed"] == pytest.approx(24.4)
+
+
+def test_trajectory_metrics_omits_speed_for_unmeasurable_final_window(tmp_path: Path) -> None:
+    with _joint_states_episode(
+        tmp_path / "invalid-final.mcap", [0, 1_400_000_000, 2_000_000_000], [0, 1.4, float("nan")]
+    ) as episode:
+        result = asyncio.run(trajectory_metrics(episode, final_pose_window_s=0.5))
+    assert result.measurements[f"{TOPIC}/mean_velocity"] == pytest.approx(1)
+    assert f"{TOPIC}/final_pose_speed" not in result.measurements
+    assert f"{TOPIC}/final_pose_unsettled_ratio" not in result.measurements

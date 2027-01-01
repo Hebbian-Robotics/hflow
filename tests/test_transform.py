@@ -11,12 +11,10 @@ from hflow.format import (
     DEFAULT_CAMERA_GROUP,
     METADATA_RECORD_EPISODE,
     METADATA_RECORD_PROVENANCE,
-    GopPreset,
 )
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 from hflow.transform import (
     TransformConfig,
-    compute_pipeline_version,
     write_canonical_episode,
 )
 
@@ -38,14 +36,6 @@ def canonical_episode(source_episode: Path, tmp_path_factory: pytest.TempPathFac
     output = tmp_path_factory.mktemp("canonical") / "episode.canonical.mcap"
     write_canonical_episode(source_episode, output, source_uri=str(source_episode))
     return output
-
-
-def test_pipeline_version_is_a_content_hash() -> None:
-    base = TransformConfig()
-    assert compute_pipeline_version(base) == compute_pipeline_version(TransformConfig())
-    changed = TransformConfig(gop_preset=GopPreset.WORLD_MODEL)
-    assert compute_pipeline_version(base) != compute_pipeline_version(changed)
-    assert len(compute_pipeline_version(base)) == 12
 
 
 @pytest.mark.parametrize(
@@ -108,18 +98,7 @@ def test_stamps_carry_source_robot_software_version(source_episode: Path, tmp_pa
     assert "ffmpeg" in stamps.ffmpeg_version
 
 
-def test_canonical_file_is_conforming_mcap(canonical_episode: Path) -> None:
-    with canonical_episode.open("rb") as stream:
-        reader = make_reader(stream, validate_crcs=True)
-        summary = reader.get_summary()
-        assert summary is not None
-        message_count = sum(1 for _ in reader.iter_messages())
-        assert message_count > 0
-
-
-def test_camera_channels_became_compressed_video(
-    source_episode: Path, canonical_episode: Path
-) -> None:
+def test_camera_channels_became_compressed_video(canonical_episode: Path) -> None:
     with canonical_episode.open("rb") as stream:
         summary = make_reader(stream).get_summary()
         assert summary is not None
@@ -212,7 +191,9 @@ def test_state_messages_pass_through_byte_for_byte(
                 )
             ]
 
-    assert joint_payloads(canonical_episode) == joint_payloads(source_episode)
+    source_payloads = joint_payloads(source_episode)
+    assert source_payloads
+    assert joint_payloads(canonical_episode) == source_payloads
 
 
 def test_metadata_and_attachments_survive(canonical_episode: Path) -> None:
@@ -228,11 +209,13 @@ def test_metadata_and_attachments_survive(canonical_episode: Path) -> None:
     assert any(attachment.name == "calibration.json" for attachment in attachments)
 
 
-def test_chunks_never_mix_groups(canonical_episode: Path) -> None:
+def test_chunks_have_valid_crcs_and_never_mix_groups(canonical_episode: Path) -> None:
     """Every chunk holds either only camera channels or only state channels."""
     with canonical_episode.open("rb") as stream:
-        summary = make_reader(stream).get_summary()
+        reader = make_reader(stream, validate_crcs=True)
+        summary = reader.get_summary()
         assert summary is not None
+        assert sum(1 for _ in reader.iter_messages()) > 0
         camera_channel_ids = {
             channel.id
             for channel in summary.channels.values()

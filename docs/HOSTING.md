@@ -14,12 +14,9 @@ remotely accessible workspaces, not a requirement to persist stateless jobs.
 
 ## The workspace
 
-A workspace is one data root plus everything the engine derives from it:
-episodes, the Parquet catalog, test runs, and (for local roots) the rendered
-runtime bundle. `hflow.workspace.Workspace` is the layout's one owner in
-code, and `Workspace.ensure_identity()` mints a durable `workspace.json`
-identity marker (create-if-absent) so a workspace keeps its id when its
-storage moves -- a path is not an identity.
+[`Workspace`](../src/hflow/workspace.py) defines the layout under a data
+root. `Workspace.ensure_identity()` creates `workspace.json` only when
+absent. Preserve that marker when you move a workspace to keep its ID.
 
 Two rules a hosted workspace must follow:
 
@@ -36,16 +33,13 @@ Two rules a hosted workspace must follow:
 
 ## What crosses the control boundary
 
-| artifact | producer | contents |
-|---|---|---|
-| Pipeline manifest (`hflow manifest`, `App.manifest()`) | pipeline author's environment | step names, explicit versions, gate flags, resource requirements, pipeline/schema versions -- what a service displays, diffs, and validates without holding the code. Producing it imports (executes) the pipeline declarations, so treat the result as the author's claims. |
-| Bundle manifest (`hflow-bundle.json`) | `hflow up` / `hflow deploy` | the rendered bundle as data: manifest version, kind, hflow version, DAG ids, data root, pipeline filename, app variable, requirements flag, task queue, venv interpreter path, and explicitly forwarded environment-variable names. The provisioning/upload contract. |
-| Trigger conf | any REST caller | `{"uris": [...], "profile": ..., "mode": "batch"\|"online", "batch_count": ..., "step_names": [...]}` on Airflow's `dagRuns` endpoint -- already the wire shape a control plane calls. |
-| Run states | Airflow REST | `hflow status --airflow-url ...` (and `hflow.runtime.describe_remote_status`) report health, registration, and recent run states with no local files. |
-| Catalog facts | curation | manifests, coverage reports, and stale lists carry URIs (pointers) and measurements -- not media. |
-
-Episode bytes move only between the customer's collection systems and the
-workspace's own bucket.
+| Artifact | How to use it |
+|---|---|
+| [Pipeline manifest](../src/hflow/manifest.py) | Run `hflow manifest` or `App.manifest()` in the author's environment. Producing the manifest executes pipeline declarations. Treat the registered steps, versions and gates as the author's claims. |
+| [Bundle manifest](../src/hflow/runtime/_bundle.py) | Provision from `hflow-bundle.json`, emitted by `hflow up` and `hflow deploy`. It lists the runtime configuration and the names of forwarded environment variables. |
+| [Trigger configuration](../src/hflow/runtime/_client.py) | Call `AirflowClient.ingest()` to build and submit the Airflow DAG run. Supply a stable `dag_run_id` for retries. |
+| Run states | Use `hflow status --airflow-url ...` or `hflow.runtime.describe_remote_status` for health, registration and recent runs without local files. |
+| [Catalog facts](./CATALOG.md) | Exchange URIs, measurement values, coverage reports and stale lists. Media stays in the workspace. |
 
 ## Driving a workspace remotely
 
@@ -77,17 +71,12 @@ in the bundle manifest and generated `DEPLOY.md`.
 
 ## Run semantics live in the library
 
-`hflow.stage_execution` owns the lane planning (batch vs online), the
-pipeline-loading contract, the per-episode accounting loop, and the
-error/quarantine budgets (`max(8, ceil(1% of total))`, all-errors always
-fails). The generated Airflow DAGs are thin callers -- so any other
-execution backend (a hosted executor, a different scheduler, a plain worker
-loop around `app.process()`) reuses the same semantics instead of copying
-generated code. `App.process_many()` adds bounded in-process concurrency and
-ordered reports around that same episode engine; it does not apply the stage
-runner's error budgets or add retries. Bundles pin `hflow==<renderer's version>`,
-so rendered DAGs
-and the library they call cannot skew inside one bundle.
+Use [`hflow.stage_execution`](../src/hflow/stage_execution.py) for the
+same batch planning, pipeline loading, per-episode accounting and
+[budget gates](./RUNTIME.md#the-five-ingest-dags-a-master-and-four-stage-sub-dags)
+as the generated DAGs. Bundles pin HFlow to the renderer's version.
+`App.process_many()` provides bounded in-process concurrency and ordered
+reports without stage budgets or retries.
 
 Hosted executors can limit a stage invocation to registered steps without
 forking those semantics:
@@ -111,17 +100,16 @@ unselected gates. The built-in Airflow bundle exposes the same operation
 through repeatable `hflow ingest --step NAME` flags and the SDK's
 `AirflowClient.ingest(..., step_names=...)` argument.
 
-Routing seams for shared or multi-pool schedulers, all rendered per bundle:
+Configure shared schedulers through the [runtime bundle](../src/hflow/runtime/_bundle.py).
 
-- `dag_id` prefixes namespace pipelines on a shared scheduler
-  (`acme__kitchen_ingest` prefixes every sub-DAG id and UI tag).
+- Assign each pipeline a unique `dag_id`. For example, the master
+  `acme__kitchen_ingest` produces the stage DAG `acme__kitchen_sync`.
 - `task_queue` stamps every stage task with an Airflow queue, so a
   workspace's tasks route to its own worker pool. LocalExecutor ignores it.
-- `xcom_objectstorage_url` replaces the single-host `file://` XCom store
-  with a bucket URL. Note the failure mode without it: payloads under the
-  4 KB threshold ride the metadata DB and *work* across machines, so a
-  multi-machine executor with the file store breaks only on the first
-  above-threshold batch plan -- in production, not in the demo.
+- Set `xcom_objectstorage_url` to a shared bucket for multi-host execution.
+  Small payloads travel through the metadata database. The default
+  `file://` store can therefore appear to work until workers on different
+  hosts need to share a larger batch plan.
 - `api_bind_host` widens the api-server bind past loopback for a data plane
   fronted by its own gateway; the Postgres password is generated per bundle.
 
@@ -132,16 +120,9 @@ is trusted: the two-venv split is *dependency* isolation, not a security
 boundary. Today, task processes can reach the runtime's ambient environment
 -- including the workspace's storage credentials -- and have unrestricted
 network egress (the documented enrichment pattern requires egress). The
-generated-code path treats user-influenced strings as untrusted (identifier
-validation, repr-literal injection), and tenant SQL has a dedicated posture:
-`open_catalog_connection(..., constrained=True)` /
-`curate(..., constrained=True)` lock DuckDB's file access to the catalog and
-the manifest destination, disable extension auto-loading, and lock the
-configuration -- use it for any curation surface that executes SQL the
-operator did not write. The library also applies the single-SELECT statement
-gate on every `curate()` path that runs tenant SQL, including report-only
-`output=None` / CLI `--dry-run`; file locking alone does not refuse
-DESCRIBE/SHOW/PIVOT.
+generated-code path validates identifiers and quotes user-supplied literals.
+For tenant SQL, use [constrained curation](./CATALOG.md#query-from-python-or-the-cli).
+The default DuckDB connection allows local file access.
 
 Consequences for a hosted deployment:
 
@@ -149,8 +130,8 @@ Consequences for a hosted deployment:
   separate compute, separate bucket (or rigorously scoped per-prefix
   credentials), separate Airflow -- not anything inside the engine.
 - Per-workspace isolation does **not** contain a supply-chain compromise
-  *within* a workspace: customer `requirements.txt` installs run arbitrary
-  code at provision time, task processes hold the workspace's storage
+  *within* a workspace. Customer `requirements.txt` installs run arbitrary
+  code as root at provision time, task processes hold the workspace's storage
   credentials, and egress is open -- one malicious dependency can exfiltrate
   that workspace's corpus. Mitigations (dependency lockfiles/scanning,
   short-lived scoped storage credentials, an egress policy) are the
@@ -174,20 +155,11 @@ Consequences for a hosted deployment:
   durable HFlow catalog.
 - **No tenant-facing log or metrics API.** Observability is Airflow's own
   UI and task logs on the workspace.
-- **The workspace server (`hflow serve`) authenticates nobody.** It is a local
-  developer tool bound to `127.0.0.1`, deliberately without a login; it is
-  not a tenant-facing surface, and serving it to anyone but the workspace's
-  own operator means putting an authenticating proxy in front of it. Signing
-  people in and scoping them to a workspace is the control plane's job --
-  per-user identity and revocable sessions, which no shared launch secret
-  could stand in for.
-- **Task processes share the runtime's environment**, including the
-  workspace's storage credentials, and the venv build runs as root at
-  provision time -- isolation between principals must come from your
-  infrastructure (one workspace per trust domain), not from the engine.
-- **A workspace's Airflow stack idles at several GB of RAM** across five
-  long-running services (the compose file defines seven; two are one-shot
-  init containers).
+- **The [workspace server](./SERVE.md#trust-posture) is unauthenticated.**
+  Enforce per-user identity and workspace access at your gateway and block
+  direct access to the server.
+- **Budget for idle services.** The [Airflow stack](./RUNTIME.md#runtime-overhead)
+  consumes several GB of RAM even between runs.
 - **Reprocessing after upgrades.** `pipeline_version` incorporates
   `hflow.behavior.TRANSFORM_BEHAVIOR_VERSION`. A package release alone
   leaves this identity unchanged. After a behavior version change, use

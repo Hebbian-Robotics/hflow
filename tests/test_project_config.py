@@ -27,16 +27,6 @@ class TestFindingTheFile:
     def test_no_file_anywhere_is_an_outcome_not_a_failure(self, tmp_path: Path) -> None:
         assert isinstance(find_project_config(tmp_path), NoProjectConfig)
 
-    def test_found_from_a_subdirectory(self, tmp_path: Path) -> None:
-        _write_config(tmp_path, 'data_root = "./data"\n')
-        working_directory = tmp_path / "notebooks" / "scratch"
-        working_directory.mkdir(parents=True)
-
-        found = find_project_config(working_directory)
-
-        assert isinstance(found, ProjectConfig)
-        assert found.config_file == tmp_path / PROJECT_CONFIG_FILE_NAME
-
     def test_the_nearest_file_wins(self, tmp_path: Path) -> None:
         _write_config(tmp_path, 'data_root = "./outer"\n')
         inner = tmp_path / "inner"
@@ -51,12 +41,6 @@ class TestFindingTheFile:
 
 class TestParsing:
     def test_relative_paths_resolve_against_the_file_not_the_caller(self, tmp_path: Path) -> None:
-        """The whole point of the ancestor walk: one project, one answer.
-
-        Resolved against the working directory instead, running a command
-        from a subdirectory would address a different workspace than running
-        it from the project root.
-        """
         _write_config(tmp_path, 'data_root = "./data"\npipeline = "src/pipeline.py"\n')
         deep = tmp_path / "a" / "b"
         deep.mkdir(parents=True)
@@ -64,6 +48,7 @@ class TestParsing:
         found = find_project_config(deep)
 
         assert isinstance(found, ProjectConfig)
+        assert found.config_file == tmp_path / PROJECT_CONFIG_FILE_NAME
         assert found.storage_root == LocalStorageRoot(tmp_path / "data")
         assert found.pipeline_file == tmp_path / "src" / "pipeline.py"
 
@@ -89,10 +74,10 @@ class TestParsing:
             pytest.param(
                 "data_root = [unclosed\n", PROJECT_CONFIG_FILE_NAME, id="malformed-toml-names-file"
             ),
-            # A typo in a settings file is silent by nature: the setting never
-            # takes effect and the user concludes the feature does not work.
             pytest.param('data_roots = "./data"\n', r"unknown key 'data_roots'", id="unknown-key"),
             pytest.param("config_version = 99\n", "config_version 99", id="future-config-version"),
+            pytest.param("config_version = true\n", "config_version", id="boolean-version"),
+            pytest.param("config_version = 1.0\n", "config_version", id="float-version"),
             pytest.param(
                 "data_root = 3\n",
                 "'data_root' must be a non-empty string",
@@ -116,8 +101,6 @@ class TestCliPrecedence:
         _write_config(tmp_path, 'data_root = "./workspace"\n')
         monkeypatch.chdir(tmp_path)
 
-        # No --catalog: the default has to come from hflow.toml, and the
-        # command fails on a catalog that is not there rather than on ./data.
         assert cli_main(["curate", "SELECT 1"]) == 2
         assert str(tmp_path / "workspace" / "catalog") in capsys.readouterr().err
 
@@ -202,15 +185,6 @@ class TestCliPrecedence:
     def test_the_pipeline_and_the_cli_address_one_workspace(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The whole point of the file, and the case every other test here
-        misses: they all configure `./data`, which is byte-identical to the
-        built-in default, so they pass whether or not anything reads the file.
-
-        A pipeline written the way the docs now teach -- `hflow.App("name")`,
-        no `data_root=` -- has to land in the workspace `hflow.toml` names, or
-        `hflow ingest` writes one corpus while `hflow curate` reads another and
-        both report success against paths the user never configured.
-        """
         monkeypatch.delenv("HFLOW_DATA_ROOT", raising=False)
         _write_config(tmp_path, 'data_root = "./corpus"\n')
         (tmp_path / "pipeline.py").write_text("import hflow\n\napp = hflow.App('demo')\n")

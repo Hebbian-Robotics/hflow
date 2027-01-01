@@ -118,21 +118,6 @@ class CameraMotionMeasurements:
 CameraMotionResult = CameraMotionMeasurements | InsufficientVideoFrames
 
 
-def _fit_frame_pair(
-    cv2: ModuleType, earlier_frame: np.ndarray, later_frame: np.ndarray
-) -> tuple[float, float, float, float]:
-    """Keep the v1 aggregate adapter's acceptance policy and tuple contract."""
-    result = fit_frame_motion(cv2, earlier_frame, later_frame, minimum_track_count=12)
-    if isinstance(result, UnmeasuredCameraMotion):
-        raise ValueError(result.reason)
-    return (
-        result.transform.rotation_degrees,
-        result.transform.horizontal_translation_pixels,
-        result.transform.vertical_translation_pixels,
-        result.evidence.inlier_ratio,
-    )
-
-
 def _high_pass_filter(angular_rates: np.ndarray, frames_per_second: float) -> np.ndarray:
     """Return the part of a signed rate series above the shake boundary."""
     moving_average_window = max(1, round(frames_per_second / _SHAKE_HIGH_PASS_HZ))
@@ -190,23 +175,24 @@ def measure_camera_motion(
                 previous_frame = frame
                 degrees_per_pixel = settings.horizontal_field_of_view_degrees / frame.shape[1]
                 continue
-            try:
-                rotation_degrees, horizontal_pixels, vertical_pixels, inlier_ratio = (
-                    _fit_frame_pair(cv2, previous_frame, frame)
-                )
-            except ValueError:
+            motion = fit_frame_motion(cv2, previous_frame, frame, minimum_track_count=12)
+            if isinstance(motion, UnmeasuredCameraMotion):
                 measurable_pairs.append(False)
                 signed_angular_rate_axes.append((0.0, 0.0, 0.0))
             else:
                 measurable_pairs.append(True)
                 signed_angular_rate_axes.append(
                     (
-                        rotation_degrees * settings.frames_per_second,
-                        horizontal_pixels * degrees_per_pixel * settings.frames_per_second,
-                        vertical_pixels * degrees_per_pixel * settings.frames_per_second,
+                        motion.transform.rotation_degrees * settings.frames_per_second,
+                        motion.transform.horizontal_translation_pixels
+                        * degrees_per_pixel
+                        * settings.frames_per_second,
+                        motion.transform.vertical_translation_pixels
+                        * degrees_per_pixel
+                        * settings.frames_per_second,
                     )
                 )
-                inlier_ratios.append(inlier_ratio)
+                inlier_ratios.append(motion.evidence.inlier_ratio)
             previous_frame = frame
 
     if not measurable_pairs:

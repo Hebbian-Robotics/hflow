@@ -1,163 +1,60 @@
-"""Canonical episode format constants.
+"""Wire identifiers and layout defaults for the convention in docs/FORMAT.md.
 
-Every identifier in this module is written into MCAP files and must therefore
-be neutral and format-versioned: it never embeds the project name, and
-a breaking change to a record's contents bumps the
-``/v1`` suffix rather than mutating the meaning of existing files.
-
-The canonical episode convention (see docs/ARCHITECTURE.md, "The episode
-container"):
-
-- Camera streams carry H.264 in ``foxglove.CompressedVideo`` (protobuf)
-  or ``foxglove_msgs/msg/CompressedVideo`` (ROS 2 CDR). Each message
-  contains one Annex B access unit, with SPS/PPS on every keyframe
-  and no B-frames.
-- Each chunk belongs to one topic group. The defaults separate ``cameras``,
-  ``bulk`` (large non-camera messages) and ``state``.
-- Episode semantics and version stamps live in MCAP Metadata records named
-  ``episode/v1`` and ``provenance/v1``; calibration/URDF files in Attachments.
+Breaking changes to a record require a new version suffix.
 """
 
 from enum import StrEnum
 
 EPISODE_FORMAT_VERSION = "1"
-
-# Episode semantics: task, operator, success, embodiment,
-# robot_software_version, plus any user-supplied keys. All values are strings.
 METADATA_RECORD_EPISODE = "episode/v1"
-
-# What produced this file: schema_version, pipeline_version (content hash of
-# the producing step configuration), ffmpeg_version, gop_preset, gop_seconds,
-# source_uri. All values are strings.
 METADATA_RECORD_PROVENANCE = "provenance/v1"
+DERIVED_SCHEMA_NAME = "derived/v1"
+CATALOG_FORMAT_VERSION = "1"
 
-PROVENANCE_KEY_SCHEMA_VERSION = "schema_version"
-PROVENANCE_KEY_PIPELINE_VERSION = "pipeline_version"
-EPISODE_KEY_ROBOT_SOFTWARE_VERSION = "robot_software_version"
+# Keep release numbers out of content-addressed episode bytes.
+CANONICAL_LIBRARY_IDENTIFIER = "hflow"
 
-# Stamped as ``ffmpeg_version`` when the transform did no video work. The
-# provenance record must stay honest -- ffmpeg was not an instrument for such
-# a file -- and resolving a version anyway would force the pinned-build
-# download for camera-less episodes.
-FFMPEG_VERSION_NOT_USED = "not-used"
-
-# Log times, publish times, and every resampling grid are nanoseconds since
-# the epoch, so the conversion factor is shared rather than re-spelled.
-NANOSECONDS_PER_SECOND = 1_000_000_000
-
-# Version of the grid-resampling alignment policy (``hflow.resample``).
-# Multi-rate alignment is where format converters silently diverge
-# (docs/ARCHITECTURE.md, "Transform"), so the policy is explicit and
-# versioned: bump this when the grid or selection semantics change.
-# Annotated as ``str`` rather than inferred as a literal, for the same reason
-# TRANSFORM_BEHAVIOR_VERSION is: the whole point is that it changes.
+# Bump when grid or selection semantics change for derived channels.
 RESAMPLE_POLICY_VERSION: str = "2"
 
-# ``provenance/v1`` keys written when derived channels are present:
-# ``derived/<topic>`` holds each derived channel's author-declared version, and
-# ``resample_policy_version`` names the alignment semantics they used.
+EPISODE_KEY_ROBOT_SOFTWARE_VERSION = "robot_software_version"
+PROVENANCE_KEY_SCHEMA_VERSION = "schema_version"
+PROVENANCE_KEY_PIPELINE_VERSION = "pipeline_version"
 PROVENANCE_KEY_RESAMPLE_POLICY_VERSION = "resample_policy_version"
 PROVENANCE_KEY_DERIVED_PREFIX = "derived/"
-
-# Which group each topic's channels were written into. Recorded because the
-# assignment is now partly DATA-derived (see DEFAULT_BULK_GROUP): group names
-# appear nowhere in the MCAP itself, so without this the resolved layout of a
-# published episode could only be guessed at from chunk membership, and
-# `hflow doctor`'s chunk-mixes-video-and-state finding could not be checked
-# against what the transform intended.
 PROVENANCE_KEY_TOPIC_GROUP_PREFIX = "group/"
-
-# The chunk target each group was written at, recorded ONLY when the adaptive
-# policy derived it. A configured target can be read back off the transform
-# config; a derived one is a fact about this episode's own byte rates and
-# exists nowhere else.
 PROVENANCE_KEY_CHUNK_TARGET_PREFIX = "chunk-target/"
-
-# The keyframe interval MEASURED off each pass-through video channel, in
-# seconds. ``gop_seconds`` is what the encoder was told to use, which is a
-# fact only about channels the transform actually encoded: pass-through video
-# is copied byte for byte, so its cadence is whatever the upstream recorder
-# produced and the configured value describes nothing. Stamping the measured
-# interval keeps FORMAT.md's "keyframe interval actually used" true for both
-# paths, and gives `hflow doctor` a cadence to check against that the episode
-# really has. Per topic because channels are independent and one episode can
-# mix encoded and pass-through video. Irregular cadence is NOT smoothed away
-# here: the stamp is the median interval, and the spread is a doctor finding
-# (see #376), because a single number cannot state a distribution honestly.
+# Pass-through video has its own cadence independent of the configured encoder.
 PROVENANCE_KEY_OBSERVED_KEYFRAME_INTERVAL_PREFIX = "keyframe-interval/"
+FFMPEG_VERSION_NOT_USED = "not-used"
 
-# Schema record name for derived channels (JSON messages on a grid). Neutral
-# and format-versioned like every stored identifier in this module.
-DERIVED_SCHEMA_NAME = "derived/v1"
-
-# Version of the on-disk catalog layout (Parquet tables under the data root).
-# Written to a marker file at the catalog root; bump on breaking layout change.
-CATALOG_FORMAT_VERSION = "1"
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 DEFAULT_CAMERA_GROUP = "cameras"
 DEFAULT_STATE_GROUP = "state"
-
-# Bulk modalities (lidar and radar point clouds, occupancy grids) get their
-# own group instead of sharing chunks with proprio-sized telemetry. Grouping
-# is a READ-PATTERN decision, not a schema one: a training sample co-reads
-# cameras and small state channels, and never the point clouds, so mixing
-# them makes every state read drag bulk bytes along. docs/BENCHMARKS.md
-# measured exactly that on real footage -- an `/imu` scan pulled 230 MB
-# through the reader because `/imu` shared chunks with lidar, against 4 MB
-# once the bulk channels moved out.
 DEFAULT_BULK_GROUP = "bulk"
-
-# Mean payload bytes at or below which a non-camera channel counts as
-# proprio-like telemetry that samples co-read. Above it, the channel is bulk.
-# The threshold the benchmark's read-pattern mode used to produce the numbers
-# in docs/BENCHMARKS.md.
 BULK_MESSAGE_BYTES = 16_384
 
-# Flat target for callers that use a single chunk size. The default
-# transform derives a separate target for each group.
-DEFAULT_CHUNK_SIZE_BYTES = 800_000
-
-# Schema names that identify a topic as a camera stream for default group
-# assignment and for ``Episode.cameras``.
-CAMERA_SCHEMA_NAMES = frozenset(
-    {
-        "foxglove.CompressedVideo",
-        "foxglove.CompressedImage",
-        "foxglove.RawImage",
-        "foxglove_msgs/msg/CompressedVideo",
-        "sensor_msgs/msg/CompressedImage",
-        "sensor_msgs/msg/Image",
-    }
-)
-
-# Written to the MCAP header of every canonical episode. It carries no version,
-# so a dependency or HFlow release that serializes the same way writes the same
-# bytes and leaves episode identities alone.
-CANONICAL_LIBRARY_IDENTIFIER = "hflow"
-
 CANONICAL_VIDEO_SCHEMA_NAME = "foxglove.CompressedVideo"
-
-# The transform and doctor recognize both schemas. Pass-through keeps the
-# source encoding. Transcoded images use the protobuf schema above.
 PASSTHROUGH_VIDEO_SCHEMA_NAMES = frozenset(
     {CANONICAL_VIDEO_SCHEMA_NAME, "foxglove_msgs/msg/CompressedVideo"}
+)
+TRANSCODABLE_IMAGE_SCHEMAS = frozenset(
+    {"sensor_msgs/msg/CompressedImage", "foxglove.CompressedImage"}
+)
+RAW_IMAGE_SCHEMAS = frozenset({"sensor_msgs/msg/Image", "foxglove.RawImage"})
+CAMERA_SCHEMA_NAMES = (
+    PASSTHROUGH_VIDEO_SCHEMA_NAMES | TRANSCODABLE_IMAGE_SCHEMAS | RAW_IMAGE_SCHEMAS
 )
 
 
 class GopPreset(StrEnum):
-    """GOP-length preset keyed to how the data will be read.
-
-    GOP length is a training hyperparameter: VLA-style training samples short
-    sparse windows (pays a keyframe
-    seek per sample, wants short GOPs); world-model training reads long
-    contiguous sequences (amortizes keyframes, wants long GOPs).
-    """
+    """Short sparse windows for VLA training, long contiguous sequences for world models."""
 
     VLA = "vla"
     WORLD_MODEL = "world_model"
 
 
-# Default keyframe intervals in seconds. Writers may override the preset.
 GOP_SECONDS: dict[GopPreset, float] = {
     GopPreset.VLA: 1.0,
     GopPreset.WORLD_MODEL: 6.0,
@@ -170,7 +67,7 @@ READ_WINDOW_SECONDS: dict[GopPreset, float] = {
     GopPreset.WORLD_MODEL: 6.0,
 }
 
-# Clamp uncompressed chunk targets to the range measured in docs/BENCHMARKS.md.
+DEFAULT_CHUNK_SIZE_BYTES = 800_000
 MINIMUM_DERIVED_CHUNK_SIZE_BYTES = DEFAULT_CHUNK_SIZE_BYTES
 MAXIMUM_DERIVED_CHUNK_SIZE_BYTES = 8_000_000
 

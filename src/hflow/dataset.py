@@ -1,25 +1,4 @@
-"""The default dataset: the corpus a pipeline would stand behind, as a query.
-
-``hflow curate`` takes any SQL, which is the right primitive and the wrong
-default. Writing the everyday cut by hand means pasting explicit step versions
-into a WHERE clause and remembering four separate rules -- current generation,
-current transform, not quarantined, checks actually ran -- and getting any one
-of them wrong yields a dataset that looks fine and is not.
-
-So the rules live here, once, and :func:`default_dataset_sql` writes them
-down. Nothing is hidden: the emitted SQL is recorded verbatim beside the
-manifest, so a dataset can always be explained, audited, and edited into a
-sharper one.
-
-The artifact is a pair, both immutable and never overwritten:
-
-- ``manifests/<slug>-<utc timestamp>.parquet`` -- the episode selection, the
-  same shape ``hflow curate`` writes and ``hflow export snapshot --manifest``
-  reads, and the same layout the workspace server already pins into.
-- ``manifests/<slug>-<utc timestamp>.json`` -- what produced it: the SQL, the
-  pipeline's version stamps and every step version it required, the row count,
-  the coverage, and the workspace it came from.
-"""
+"""Create immutable Parquet selections and record their SQL and pipeline provenance."""
 
 import json
 import tempfile
@@ -38,21 +17,13 @@ from hflow.workspace import MANIFESTS_DIRECTORY_NAME, Workspace
 if TYPE_CHECKING:
     from hflow.app import App
 
-# Versions this sidecar's shape (not the episode schema, not the catalog
-# layout), following identity_version in workspace.json.
 DATASET_MANIFEST_VERSION = 1
 
 _FALLBACK_DATASET_SLUG = "dataset"
 
 
 class ManifestAlreadyExistsError(FileExistsError):
-    """A manifest already occupies that key.
-
-    Never an overwrite: these artifacts are the record of what a dataset was,
-    and silently replacing one would make an earlier answer unreproducible
-    without anyone noticing. A ``FileExistsError`` so callers that already
-    handle one keep working.
-    """
+    """A manifest or its provenance already occupies the requested key."""
 
 
 @dataclass(frozen=True)
@@ -90,13 +61,7 @@ class DatasetManifest:
 
 
 def dataset_slug(raw_name: str, *, fallback: str = _FALLBACK_DATASET_SLUG) -> str:
-    """A user-given name as a filename slug: lowercase, ``[a-z0-9-]``.
-
-    One rule for every surface that writes into ``manifests/``, so a workspace
-    keeps one naming convention whichever wrote the file. A name with no ASCII
-    alphanumerics slugs to ``fallback`` rather than being refused, because a
-    name is a label and refusing one over its alphabet would be absurd.
-    """
+    """Use the fallback when a name contains no ASCII alphanumerics."""
     slug = "".join(
         character if character.isalnum() and character.isascii() else "-"
         for character in raw_name.lower()
@@ -106,11 +71,6 @@ def dataset_slug(raw_name: str, *, fallback: str = _FALLBACK_DATASET_SLUG) -> st
 
 
 def manifest_file_stem(raw_name: str, *, fallback: str = _FALLBACK_DATASET_SLUG) -> str:
-    """``<slug>-<utc timestamp>``, the filename both writers agree on.
-
-    Microsecond precision, so two manifests of one name in the same second
-    still get distinct files: nothing here is ever overwritten.
-    """
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     return f"{dataset_slug(raw_name, fallback=fallback)}-{stamp}"
 
@@ -124,39 +84,23 @@ def write_dataset_manifest(
     file_stem: str | None = None,
     fallback_slug: str = _FALLBACK_DATASET_SLUG,
 ) -> WrittenManifest:
-    """Run ``sql`` and publish the result as an immutable manifest.
-
-    The one owner of "write a manifest into this workspace", shared by
-    ``hflow dataset create`` and the workspace server's pinning route. Neither
-    calls the other: the CLI needs an App for its default policy and provenance
-    record, the server has no App to require and must run tenant SQL
-    ``constrained``, and both need exactly this.
-
-    Staged into a temporary directory outside the workspace and then published
-    create-if-absent, which is what makes "never overwritten" a property of the
-    store rather than of a check-then-write race. Bucket roots get the same
-    guarantee: the conditional put is the arbiter.
-    """
+    """Publish a selection for dataset creation or a constrained server pin."""
     manifests_root = workspace.manifests_root
     stem = file_stem if file_stem is not None else manifest_file_stem(name, fallback=fallback_slug)
     manifest_key = f"{stem}.parquet"
+    collision_message = (
+        f"a manifest already exists at {manifests_root.uri_for(manifest_key)}; "
+        "manifests are immutable and never overwritten"
+    )
     if manifests_root.exists(manifest_key):
-        # A cheap refusal before the query runs, so a collision never pays for
-        # the work. The create-if-absent publish below is the real arbiter.
-        raise ManifestAlreadyExistsError(
-            f"a manifest already exists at {manifests_root.uri_for(manifest_key)}; "
-            "manifests are immutable and never overwritten"
-        )
+        raise ManifestAlreadyExistsError(collision_message)
     with tempfile.TemporaryDirectory(prefix="hflow-manifest-") as staging_directory:
         staged_manifest = Path(staging_directory) / manifest_key
         report = curate(
             workspace.catalog_root, sql, output=staged_manifest, constrained=constrained
         )
         if not manifests_root.store_file_if_absent(staged_manifest, manifest_key):
-            raise ManifestAlreadyExistsError(
-                f"a manifest already exists at {manifests_root.uri_for(manifest_key)}; "
-                "manifests are immutable and never overwritten"
-            )
+            raise ManifestAlreadyExistsError(collision_message)
     return WrittenManifest(
         relative_key=f"{MANIFESTS_DIRECTORY_NAME}/{manifest_key}",
         uri=manifests_root.uri_for(manifest_key),
@@ -166,43 +110,10 @@ def write_dataset_manifest(
 
 
 def default_dataset_sql(application: "App") -> str:
-    """The SQL for "every episode this pipeline currently stands behind".
+    """Select the current generation of each healthy source with complete step coverage.
 
-    Four rules, each of which excludes something a naive ``SELECT * FROM
-    episodes`` would keep:
-
-    1. **Current transform.** ``pipeline_version`` and ``schema_version`` must
-       match what this App produces now, so a corpus half-reprocessed after a
-       transform change does not mix two canonical behaviors in one dataset.
-    2. **Status is ``ok``.** Excludes two different things. ``quarantined`` is
-       the pipeline's own critical checks rejecting the episode. ``unverified``
-       is a critical check that crashed, so nobody actually checked it.
-    3. **Every registered step's latest run settled, at its current version.**
-       A check added last week that has not been backfilled leaves its episodes
-       out rather than silently reporting a dataset with a hole in it. A later
-       error withdraws an earlier settled result, including for noncritical
-       checks and enrichments whose errors leave the episode's status ``ok``.
-    4. **One row per source recording**, which the ``episodes`` view already
-       guarantees, so a reprocessed recording contributes its current
-       generation and not both.
-
-    Rules 2 and 3 serve different purposes. A critical check that rejects
-    an episode still settled with ``failed``, so rule 2 excludes what rule 3
-    would allow. A noncritical check that errors leaves the episode's status
-    ``ok``, so rule 3 excludes what rule 2 would allow.
-
-    Rule 3 has two traps in it, and both of them yield an EMPTY dataset that
-    looks like a policy decision:
-
-    - It asks whether the step settled, never whether it PASSED. The entire
-      built-in library is evidence-only and records ``measured``, so a
-      ``status = 'passed'`` reading selects nothing at all.
-    - "Settled" is wider than "ran", because a default check the pipeline
-      supersedes records ``superseded`` on every episode forever -- and wrapping
-      a built-in to configure it is the documented way to configure one, so
-      reading ``superseded`` as an unfilled hole empties the dataset of the
-      pipelines most likely to want it. See :data:`hflow.steps.SETTLED_STATUSES`
-      for why that is safe here and where the two differ.
+    Critical rejections settle but disqualify the episode. Noncritical errors
+    leave the episode healthy but invalidate the step's earlier result.
     """
     settled_statuses = ", ".join(quote_sql_string(status.value) for status in SETTLED_STATUSES)
     predicates = [
@@ -260,14 +171,7 @@ def create_dataset(
         created_at=stamped_at,
         workspace=workspace,
     )
-    # The pair is two publishes and cannot be made one, so the failure worth
-    # ruling out is the SILENT one: a manifest that landed beside a provenance
-    # record that did not, reported as a complete dataset. Manifests are never
-    # overwritten, so the same name cannot be retried into the same stem --
-    # naming both files is what makes the half-written pair recoverable by
-    # hand. store_file_if_absent returning False means the key was taken
-    # between the manifest publish and this one, which is a collision on a
-    # microsecond-stamped stem and means someone is racing this command.
+    # The two conditional writes are independent. Report both keys on a partial publish.
     if not workspace.manifests_root.write_bytes_if_absent(
         sidecar_name, (json.dumps(sidecar_payload, indent=2, sort_keys=True) + "\n").encode()
     ):

@@ -41,22 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from hflow.manifest import StepKind, StepManifest
 from hflow.steps import Stage
 
-# Vocabularies the SDK already owns as closed enums (``hflow.steps.Stage``,
-# ``hflow.manifest.StepKind``) are annotated with the enum itself rather than
-# restated as a Literal: pydantic serializes a StrEnum to its value, so the
-# wire bytes are unchanged while the schema publishes the closed set and the
-# adapters below stop unwrapping with ``.value``. The aliases here are for
-# vocabularies no module owns as a type.
-#
-# hflow.catalog owns the canonical rule as SQL (episode_status_case_sql, which
-# both curation views and the snapshot export render). This alias is this API's
-# one restatement of that vocabulary: the status filter, the facet values, and
-# the dossier's derived status all use it, and _catalog.episode_status_for_flags
-# is the one place that derives a value of it without the SQL.
-#
-# 'unverified' means a critical check crashed, so the episode was never actually
-# checked. It is not a milder 'quarantined': nothing said this episode is bad,
-# only that nobody knows.
+# A critical check error leaves an episode unverified unless already quarantined.
 EpisodeStatus = Literal["ok", "quarantined", "unverified"]
 
 # Stored ``success`` is a stringified boolean whose casing varies by producer,
@@ -261,11 +246,7 @@ class EpisodeCheckRunRecord(BaseModel):
 
 
 class EpisodeIntervalRecord(BaseModel):
-    """One interval of the episode's LATEST run.
-
-    ``check_version`` rides in from that run's ``check_runs`` row (a LEFT
-    JOIN -- the intervals table carries no version of its own).
-    """
+    """One interval from its check's latest run."""
 
     label: str | None
     start_ns: int | None
@@ -275,7 +256,7 @@ class EpisodeIntervalRecord(BaseModel):
 
 
 class EpisodeTagRecord(BaseModel):
-    """One tag of the episode's LATEST run."""
+    """One tag from its check's latest run."""
 
     tag: str | None
     check_name: str | None
@@ -345,7 +326,7 @@ class EpisodeTimelineResponse(BaseModel):
     axis_source: TimelineAxisSource | None = Field(
         description="What produced the axis: 'recorded' (the episode's cataloged first "
         "and last message time, the only axis shared with camera video), 'intervals' "
-        "(reconstructed from the latest run's spans), 'duration_measurement' "
+        "(reconstructed from each check's latest spans), 'duration_measurement' "
         "(zero-based from a duration-naming measurement), or null when unknown."
     )
     intervals: list[TimelineInterval]

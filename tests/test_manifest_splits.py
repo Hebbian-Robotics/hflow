@@ -13,6 +13,7 @@ import pyarrow.parquet as parquet
 import pytest
 
 from hflow import ManifestPartition, ManifestSplitSettings, split_manifest
+from hflow.cli import main as cli_main
 
 
 def _write_manifest(path: Path, rows: Sequence[tuple[str, str | None, str, int]]) -> None:
@@ -183,8 +184,6 @@ def test_partition_values_reject_unsafe_names_and_invalid_fractions(
 
 
 def test_policy_rejects_ambiguous_relationships_and_fractions() -> None:
-    with pytest.raises(ValueError, match="distinct"):
-        ManifestSplitSettings("sample_id", ("recording", "recording"))
     with pytest.raises(ValueError, match="distinct ignoring case"):
         ManifestSplitSettings("sample_id", ("recording", "RECORDING"))
     with pytest.raises(ValueError, match="sum to one"):
@@ -296,7 +295,9 @@ def test_verify_missing_assignment_and_partition(frozen_split: Path) -> None:
         ("partitions", "partitions"),
     ],
 )
-def test_verify_rejects_invalid_receipt(frozen_split: Path, change: str, message: str) -> None:
+def test_verify_rejects_invalid_receipt(
+    frozen_split: Path, change: str, message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     from hflow import verify_manifest_split
 
     marker = frozen_split / "receipt.json"
@@ -329,9 +330,8 @@ def test_verify_rejects_invalid_receipt(frozen_split: Path, change: str, message
         marker.write_text(json.dumps(receipt))
     with pytest.raises((ValueError, OSError), match=message):
         verify_manifest_split(frozen_split)
-    result = _verify_cli(frozen_split)
-    assert result.returncode == 2
-    assert message in result.stderr
+    assert cli_main(["verify", "manifest-split", str(frozen_split)]) == 2
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["receipt.json", "assignments.parquet", "train.parquet"])

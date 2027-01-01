@@ -203,13 +203,7 @@ def create_app(settings: ServerSettings) -> FastAPI:
     application = FastAPI(
         title="HFlow workspace API",
         version=hflow_server_version,
-        # No Swagger or ReDoc HTML page. Both of FastAPI's built-in pages load
-        # their JS and CSS from cdn.jsdelivr.net, which would break the offline
-        # promise this UI makes (docs/SERVE.md, "Trust posture": no CDN, no
-        # outbound requests) and would run third-party script same-origin with
-        # this workspace's API. The generated schema is served as JSON instead
-        # -- that IS the contract, and any local OpenAPI viewer or client
-        # generator reads it. test_ui_offline_posture.py pins this.
+        # The interactive docs load third-party scripts, violating offline operation.
         docs_url=None,
         openapi_url="/api/openapi.json",
         redoc_url=None,
@@ -479,9 +473,6 @@ def serve(settings: ServerSettings) -> None:
         browser_timer = threading.Timer(1.0, webbrowser.open, args=[workspace_url])
         browser_timer.daemon = True
         browser_timer.start()
-    # uvicorn's stock logging config: the access line's query string carries
-    # episode filters and paging, which are useful when debugging a request
-    # and are not credentials -- this server has none.
     uvicorn.run(application, host=settings.host, port=chosen_port, log_level="info")
 
 

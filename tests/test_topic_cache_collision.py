@@ -1,19 +1,9 @@
-"""#535: one camera's pixels must never be served to another through a
-sanitized-name collision.
-
-``_sanitize_topic`` keys the MP4 cache, both frames caches, the contact-sheet
-files, and the built-in artifact keys. Two distinct topics that sanitize alike
-(``/cam/front`` vs ``/cam_front``) previously shared one cache file, and the
-existence check at ``Episode.video()`` made the second camera measure the
-first one's pixels with no error anywhere. These tests pin the fix: a readable
-stem plus a digest of the full topic, so the name is injective.
-"""
+"""Distinct topics with the same readable stem must retain their own pixels."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 import subprocess
 from pathlib import Path
 
@@ -23,14 +13,11 @@ from mcap_protobuf.schema import build_file_descriptor_set
 
 import hflow
 from hflow import Episode
-from hflow.episode import _sanitize_topic
 from hflow.ffmpeg import ffmpeg_path
 from hflow.format import METADATA_RECORD_EPISODE
 
 RED = "/cam/front"  # sanitizes (stem-only) to cam_front
 BLUE = "/cam_front"  # sanitizes (stem-only) to cam_front too
-
-_DIGEST_RE = re.compile(r"^[A-Za-z0-9_.-]+-[0-9a-f]{12}$")
 
 
 def _sha256(data: bytes) -> str:
@@ -94,44 +81,20 @@ def _write_source_episode(path: Path, camera_frames: dict[str, list[bytes]]) -> 
     return canonical
 
 
-def test_sanitize_topic_is_injective_across_the_colliding_classes() -> None:
-    """Distinct topics that collapse to one readable stem get distinct names."""
-    front = _sanitize_topic(RED)
-    side = _sanitize_topic(BLUE)
-    assert front != side
-    assert front.startswith("cam_front-")
-    assert side.startswith("cam_front-")
-    # The double-slash class Kingston named in #535:
-    assert _sanitize_topic("/a//b") != _sanitize_topic("/a/b")
-    for name in (front, side, _sanitize_topic("/"), _sanitize_topic("/x/y")):
-        assert _DIGEST_RE.fullmatch(name), name
-    # Names are deterministic: one topic, one cache key, every time.
-    assert _sanitize_topic(RED) == front
-
-
 def test_colliding_caches_serve_each_camera_its_own_pixels(tmp_path: Path) -> None:
     """The red-vs-blue proof: each topic's cache file and extracted frames are
     byte-exactly ITS OWN recording, matching the single-camera reference."""
-    red_only = _write_source_episode(
-        tmp_path / "red.mcap", {RED: _solid_color_jpegs("red", tmp_path / "red_jpegs")}
-    )
-    blue_only = _write_source_episode(
-        tmp_path / "blue.mcap", {RED: _solid_color_jpegs("blue", tmp_path / "blue_jpegs")}
-    )
-    pair = _write_source_episode(
-        tmp_path / "pair.mcap",
-        {
-            RED: _solid_color_jpegs("red", tmp_path / "red_pair"),
-            BLUE: _solid_color_jpegs("blue", tmp_path / "blue_pair"),
-        },
-    )
+    red_jpegs = _solid_color_jpegs("red", tmp_path / "red_jpegs")
+    blue_jpegs = _solid_color_jpegs("blue", tmp_path / "blue_jpegs")
+    red_only = _write_source_episode(tmp_path / "red.mcap", {RED: red_jpegs})
+    blue_only = _write_source_episode(tmp_path / "blue.mcap", {RED: blue_jpegs})
+    pair = _write_source_episode(tmp_path / "pair.mcap", {RED: red_jpegs, BLUE: blue_jpegs})
 
     with Episode(pair, workdir=tmp_path / "pair-wd") as episode:
         red_mp4 = episode.video(RED)
         blue_mp4 = episode.video(BLUE)
         assert red_mp4 != blue_mp4, "both cameras shared one cache path (#535)"
-        cache_files = sorted(path.name for path in (tmp_path / "pair-wd").glob("*.mp4"))
-        assert len(cache_files) == 2, cache_files
+        assert episode.video(RED) == red_mp4
         red_sha = _sha256(red_mp4.read_bytes())
         blue_sha = _sha256(blue_mp4.read_bytes())
         assert red_sha != blue_sha

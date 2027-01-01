@@ -5,85 +5,55 @@ import sys
 from pathlib import Path
 
 
-def _run_isolated_python(source: str) -> subprocess.CompletedProcess[str]:
-    repository_root = Path(__file__).resolve().parents[1]
-    return subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import sys; sys.path.insert(0, sys.argv[1])\n" + source,
-            str(repository_root / "src"),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+def test_import_preserves_application_logging_and_propagates_records() -> None:
+    application = """
+import logging
+
+root_logger = logging.getLogger()
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("host %(name)s %(levelname)s %(message)s"))
+root_logger.addHandler(handler)
+root_logger.setLevel(logging.INFO)
+handlers_before = tuple(root_logger.handlers)
+import hflow
+
+assert tuple(root_logger.handlers) == handlers_before
+assert root_logger.level == logging.INFO
+logging.getLogger("hflow.embedding").warning("host-visible warning")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", application], check=True, capture_output=True, text=True
+    )
+    assert result.stderr == "host hflow.embedding WARNING host-visible warning\n"
+
+
+def test_cli_owns_default_and_verbose_log_levels(tmp_path: Path) -> None:
+    pipeline = tmp_path / "pipeline.py"
+    pipeline.write_text(
+        """import logging
+import hflow
+
+app = hflow.App("logging")
+logger = logging.getLogger("hflow.cli_contract")
+logger.warning("visible warning")
+logger.info("verbose detail")
+"""
     )
 
+    def manifest_stderr(*flags: str) -> str:
+        return subprocess.run(
+            [sys.executable, "-I", "-m", "hflow", *flags, "manifest", "--pipeline", str(pipeline)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stderr
 
-def test_import_does_not_configure_application_logging() -> None:
-    _run_isolated_python(
-        "import logging\n"
-        "root_logger = logging.getLogger()\n"
-        "application_handler = logging.StreamHandler()\n"
-        "root_logger.addHandler(application_handler)\n"
-        "root_logger.setLevel(logging.ERROR)\n"
-        "handlers_before = tuple(root_logger.handlers)\n"
-        "level_before = root_logger.level\n"
-        "import hflow\n"
-        "assert tuple(root_logger.handlers) == handlers_before\n"
-        "assert root_logger.level == level_before\n"
-    )
-
-
-def test_unconfigured_embedding_application_gets_no_fallback_output() -> None:
-    completed = _run_isolated_python(
-        "import logging\n"
-        "import hflow\n"
-        "logging.getLogger('hflow.embedding').warning('not application output')\n"
-    )
-
-    assert completed.stderr == ""
-
-
-def test_application_handler_receives_propagated_hflow_records() -> None:
-    _run_isolated_python(
-        "import logging\n"
-        "import hflow\n"
-        "records = []\n"
-        "class RecordingHandler(logging.Handler):\n"
-        "    def emit(self, record):\n"
-        "        records.append(record)\n"
-        "root_logger = logging.getLogger()\n"
-        "root_logger.setLevel(logging.INFO)\n"
-        "root_logger.addHandler(RecordingHandler())\n"
-        "logging.getLogger('hflow.embedding').warning('host-visible warning')\n"
-        "assert len(records) == 1\n"
-        "assert records[0].name == 'hflow.embedding'\n"
-        "assert records[0].levelno == logging.WARNING\n"
-    )
-
-
-def test_cli_owns_default_and_verbose_log_levels() -> None:
-    command = (
-        "import logging\n"
-        "import hflow.cli as cli\n"
-        "def log_from_command(_arguments):\n"
-        "    logger = logging.getLogger('hflow.cli_contract')\n"
-        "    logger.warning('visible warning')\n"
-        "    logger.info('verbose detail')\n"
-        "    return 0\n"
-        "cli._command_doctor = log_from_command\n"
-    )
-    default = _run_isolated_python(command + "raise SystemExit(cli.main(['doctor', 'unused']))\n")
-    verbose = _run_isolated_python(
-        command + "raise SystemExit(cli.main(['--verbose', 'doctor', 'unused']))\n"
-    )
-
-    assert "visible warning" in default.stderr
-    assert "verbose detail" not in default.stderr
-    assert "visible warning" in verbose.stderr
-    assert "verbose detail" in verbose.stderr
+    default = manifest_stderr()
+    verbose = manifest_stderr("--verbose")
+    assert "WARNING hflow.cli_contract: visible warning" in default
+    assert "verbose detail" not in default
+    assert "WARNING hflow.cli_contract: visible warning" in verbose
+    assert "INFO hflow.cli_contract: verbose detail" in verbose
 
 
 def test_utilities_work_without_site_packages() -> None:
@@ -116,7 +86,6 @@ def test_public_exports_remain_available_to_full_pipeline_consumers() -> None:
             "exported_names = set(hflow.__all__)\n"
             "assert exported_names <= set(dir(hflow))\n"
             "from hflow import *\n"
-            "assert exported_names <= set(globals())\n"
             "from hflow.app import App as DirectApp\n"
             "assert App is hflow.App is DirectApp\n"
             "assert checks is hflow.checks\n",

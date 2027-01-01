@@ -7,51 +7,18 @@ import platformdirs.macos
 import platformdirs.unix
 import pytest
 
-from hflow.cache import migrate_legacy_cache, user_cache_dir, user_cache_root
+from hflow.cache import user_cache_dir, user_cache_root
 from hflow.storage import BucketStorageRoot
 
 
-def test_user_cache_path_default_macos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_home = tmp_path / "home"
+def test_linux_mirror_uses_native_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HFLOW_MIRROR_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setattr("platformdirs.PlatformDirs", platformdirs.macos.MacOS)
-
-    root = user_cache_root()
-    expected_root = fake_home / "Library" / "Caches" / "hflow"
-    assert root == expected_root
-    assert user_cache_dir() == expected_root
-    assert user_cache_dir("ffmpeg") == expected_root / "ffmpeg"
-    assert user_cache_dir("models") == expected_root / "models"
-    assert user_cache_dir("mirrors") == expected_root / "mirrors"
-
-
-def test_user_cache_path_default_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_home = tmp_path / "home"
-    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("platformdirs.PlatformDirs", platformdirs.unix.Unix)
 
-    root = user_cache_root()
-    expected_root = fake_home / ".cache" / "hflow"
-    assert root == expected_root
-    assert user_cache_dir() == expected_root
-    assert user_cache_dir("ffmpeg") == expected_root / "ffmpeg"
-    assert user_cache_dir("mirrors") == expected_root / "mirrors"
-
-
-def test_user_cache_path_honors_xdg_cache_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    custom_xdg = tmp_path / "custom_xdg"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(custom_xdg))
-
-    for platform_class in (platformdirs.macos.MacOS, platformdirs.unix.Unix):
-        monkeypatch.setattr("platformdirs.PlatformDirs", platform_class)
-        expected_root = custom_xdg / "hflow"
-        assert user_cache_root() == expected_root
-        assert user_cache_dir("ffmpeg") == expected_root / "ffmpeg"
-        assert user_cache_dir("mirrors") == expected_root / "mirrors"
+    bucket = BucketStorageRoot("gs://robot-data/episodes")
+    assert bucket.mirror.parent == tmp_path / ".cache" / "hflow" / "mirrors"
 
 
 def test_storage_mirror_directory_precedence(
@@ -90,8 +57,8 @@ def test_legacy_cache_reuse_and_migration(tmp_path: Path, monkeypatch: pytest.Mo
     native_root = fake_home / "Library" / "Caches" / "hflow"
     assert not native_root.exists()
 
-    resolved_root = user_cache_root()
-    assert resolved_root == native_root
+    assert user_cache_dir("ffmpeg") == native_root / "ffmpeg"
+    assert user_cache_dir() == native_root
     assert (
         native_root / "ffmpeg" / "v0.2.14-arm64" / "ffmpeg"
     ).read_bytes() == b"binary-ffmpeg-data"
@@ -107,8 +74,10 @@ def test_legacy_cache_migration_merges_without_overwriting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    legacy_dir = tmp_path / "legacy" / "hflow"
-    target_dir = tmp_path / "target" / "hflow"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("platformdirs.PlatformDirs", platformdirs.macos.MacOS)
+    legacy_dir = tmp_path / ".cache" / "hflow"
+    target_dir = tmp_path / "Library" / "Caches" / "hflow"
 
     (legacy_dir / "ffmpeg").mkdir(parents=True)
     (legacy_dir / "ffmpeg" / "ffmpeg").write_bytes(b"old-ffmpeg")
@@ -117,7 +86,7 @@ def test_legacy_cache_migration_merges_without_overwriting(
     (target_dir / "ffmpeg").mkdir(parents=True)
     (target_dir / "ffmpeg" / "ffmpeg").write_bytes(b"existing-new-ffmpeg")
 
-    migrate_legacy_cache(target_root=target_dir, legacy_root=legacy_dir)
+    assert user_cache_dir("ffmpeg") == target_dir / "ffmpeg"
 
     assert (target_dir / "ffmpeg" / "ffmpeg").read_bytes() == b"existing-new-ffmpeg"
     assert (target_dir / "ffmpeg" / "ffprobe").read_bytes() == b"legacy-ffprobe"
@@ -138,5 +107,4 @@ def test_legacy_cache_not_migrated_when_xdg_cache_home_set(
 
     resolved_root = user_cache_root()
     assert resolved_root == custom_xdg / "hflow"
-    assert (legacy_root / "untouched_file").exists()
     assert (legacy_root / "untouched_file").read_bytes() == b"stay-here"

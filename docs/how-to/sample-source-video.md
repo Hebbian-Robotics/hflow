@@ -56,6 +56,8 @@ Pass a `SourceFrameSampling` configuration to `hflow.sample_source_frames`:
 | `KEYFRAMES` | First encoded keyframe in each of `maximum_frames` equal temporal bins. The sampler seeks to each bin, so it reads only the bytes near the selected keyframes. |
 | `KEYFRAMES_FIRST` | Try keyframes; fall back to uniform if fewer than two were selected or their timestamp span covers less than half the window. |
 
+For [nearest keyframes](#nearest-keyframes-and-unpadded-evidence), choose relative positions instead of bins.
+
 Bins start at the window boundary. The sampler probes the source time base and
 selects bins using integer presentation timestamps, avoiding floating-point
 rounding at frame boundaries. Timelines exceeding FFmpeg's exact arithmetic
@@ -74,10 +76,9 @@ fractions. A preceding keyframe or a frame at the exclusive end is never include
 
 ## Set limits and handle failures
 
-Defaults allow 120,000 ms per window, at most 16 JPEGs on a 640 by 360 canvas,
-2 MiB per accepted JPEG, 2 MiB of process diagnostics, and 120 seconds for the
-entire extraction including fallback. Aspect ratio is retained using black
-padding. Width and height must be positive even integers. Increase
+See [SourceFrameSampling](../../src/hflow/source_sampling.py) for the frame,
+canvas, byte and timeout limits. The default canvas preserves aspect ratio
+with black padding. Width and height must be positive even integers. Increase
 `maximum_window_millis` explicitly to sample a longer excerpt with the same frame
 cap. Sparse samples over a long excerpt do not represent continuous 1 fps coverage.
 
@@ -132,8 +133,8 @@ and size on every range, so a replaced object fails with `SourceReadError`.
 `serve_byte_ranges` runs a server on 127.0.0.1 with a random path until the
 `with` block exits. FFmpeg and ffprobe read the object through it, so a probe or
 sample returns the same result as it would for a local copy of the same bytes.
-The server fetches 256 KiB blocks only as FFmpeg reads them and caches them for
-the block, because every FFmpeg run re-reads the container header. HTTP proxy
+The server [caches recently read blocks](../../src/hflow/byte_range_source.py)
+across probes and seeks. Evicted blocks can be fetched again. HTTP proxy
 environment variables are removed for these runs. Credentials and object
 versions stay in your reader and never appear in FFmpeg's arguments. The URL
 does: while the block runs, any local process that can read FFmpeg's command
@@ -162,6 +163,11 @@ can change measured results. This is a new original-source API; existing
 behavior. No canonical transform version changes are needed to use these helpers.
 
 ## Nearest keyframes and unpadded evidence
+
+```bash
+uv run python examples/sample_source_video.py recording.mp4 \
+  --output data/keyframes --mode nearest_keyframes --keyframe-positions 0.15 0.5 0.85
+```
 
 `SourceSamplingMode.NEAREST_KEYFRAMES` selects unique codec keyframes nearest
 caller-supplied `keyframe_positions`, expressed as fractions of the requested

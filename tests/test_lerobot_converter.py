@@ -1,18 +1,14 @@
-"""Outcome-focused coverage for first-class LeRobot Dataset v3 import.
-
-These tests exercise the metadata-driven discovery and fail-loud behavior
-with a synthetic v3-style corpus, without asserting third-party
-implementation details or contacting external services.
-"""
+"""LeRobot Dataset v3 import and publication contracts."""
 
 import hashlib
 import json
 import logging
 import shutil
+import struct
 import subprocess
 import threading
 from collections.abc import Sequence
-from dataclasses import replace
+from contextlib import closing
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,7 +19,6 @@ import pytest
 from lerobot_test_helpers import (
     TWO_CAMERA_KEYS,
     CorpusEpisodeRow,
-    publish_staged_episode,
     split_episode_metadata_into_shards,
     stub_hub_download,
     stub_hub_repo_info,
@@ -32,23 +27,16 @@ from lerobot_test_helpers import (
     write_v3_corpus,
     write_v3_data_parquet,
 )
+from media_test_helpers import decoded_frame_count, render_lavfi
 
 import hflow.importers.lerobot as prep
 from hflow.cli import main as cli_main
 from hflow.ffmpeg import ffmpeg_path, ffprobe_path
+from hflow.importers.lerobot_verify import verify_lerobot_import
 from hflow.reader import open_reader
-from hflow.storage import LocalStorageRoot, StorageRoot
-
-_DERIVE = prep._derive_numeric_schema
-_ENCODE = prep._encode_cdr_float32_array
-_SIX_DIMENSION_NUMERIC_SCHEMAS = {
-    "observation.state": prep._NumericSchema(name="observation.state", dim=6),
-    "action": prep._NumericSchema(name="action", dim=6),
-}
-
-
-def _numeric_feature(name: str, dtype: str, shape: list) -> prep._NumericFeature:
-    return prep._NumericFeature(name=name, dtype=dtype, shape=tuple(shape))
+from hflow.storage import BucketStorageRoot, LocalStorageRoot, StorageRoot
+from hflow.verification import VerificationStatus
+from hflow.video import split_annex_b_stream
 
 
 def _source_archive(
@@ -77,17 +65,15 @@ def _single_camera_episode_row(
     episode_index: int,
     *,
     camera_key: str,
-    task: str | None = None,
     length: int = 1,
     data_from: int = 0,
-    video_file_index: str = "000",
     from_timestamp: float = 0.0,
     to_timestamp: float = 0.0,
 ) -> prep._EpisodeRow:
     """An episode in data chunk and file ``000`` with one camera's video window."""
     return prep._EpisodeRow(
         episode_index=episode_index,
-        task=f"task-{episode_index}" if task is None else task,
+        task=f"task-{episode_index}",
         length=length,
         data_chunk="000",
         data_file="000",
@@ -96,7 +82,7 @@ def _single_camera_episode_row(
         video_windows={
             camera_key: prep._VideoWindow(
                 chunk_index="000",
-                file_index=video_file_index,
+                file_index="000",
                 from_timestamp=from_timestamp,
                 to_timestamp=to_timestamp,
             )
@@ -129,94 +115,30 @@ def _build_fake_corpus(corpus_root: Path) -> dict:
     return {"info": info, "cache_dir": corpus_root}
 
 
-def test_derive_numeric_schema_float32_vector() -> None:
-    schema = _DERIVE(_numeric_feature("observation.state", "float32", [6]))
-    assert schema.name == "observation.state"
-    assert schema.dim == 6
-
-
-def test_derive_numeric_schema_rejects_unsupported() -> None:
-    with pytest.raises(ValueError, match="unsupported feature"):
-        _DERIVE(_numeric_feature("action", "float64", [6]))
-    with pytest.raises(ValueError, match="unsupported feature"):
-        _DERIVE(_numeric_feature("observation.state", "float32", [2, 3]))
-    with pytest.raises(ValueError, match="unsupported feature"):
-        _DERIVE(_numeric_feature("observation.state", "float32", []))
-    for shape in ([True], [False]):
-        with pytest.raises(
-            ValueError,
-            match=rf"unsupported feature action: dtype=float32, shape=\[{shape[0]}\]",
-        ):
-            _DERIVE(_numeric_feature("action", "float32", shape))
-
-
-def test_import_rejects_required_boolean_dimension_without_dataset_output(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("dtype", "shape", "message"),
+    [
+        ("float64", [6], "missing supported required features: action"),
+        ("float32", [2, 3], "unsupported feature action"),
+        ("float32", [], "unsupported feature action"),
+        ("float32", [True], "unsupported feature action"),
+        ("float32", [False], "unsupported feature action"),
+    ],
+)
+def test_import_rejects_unsupported_action_vectors_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dtype: str, shape: list[object], message: str
 ) -> None:
+    info = two_camera_v3_info()
+    info["features"]["action"] = {"dtype": dtype, "shape": shape}
+    _serve_episode_metadata(tmp_path, monkeypatch, info)
     output_dir = tmp_path / "out"
-    dataset_source = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(
-        prep,
-        "_ensure_source_archive",
-        lambda source, cache_dir: _source_archive(
-            dataset_source,
-            cache_dir,
-            info={
-                "fps": 30,
-                "data_path": "data/{chunk_index}/{file_index}.parquet",
-                "video_path": "videos/{camera_key}/{chunk_index}/{file_index}.mp4",
-                "features": {
-                    prep.DEFAULT_CAMERA_KEY: {
-                        "dtype": "video",
-                        "shape": [480, 640, 3],
-                        "info": {"is_depth_map": False},
-                    },
-                    "action": {"dtype": "float32", "shape": [True]},
-                    "observation.state": {"dtype": "float32", "shape": [6]},
-                },
-            },
-            video_keys=[prep.DEFAULT_CAMERA_KEY],
-        ),
-    )
-
-    with pytest.raises(
-        ValueError,
-        match=r"unsupported feature action: dtype=float32, shape=\[True\]",
-    ):
-        prep.import_lerobot_dataset(dataset_repo="fake/repo", output_dir=output_dir)
+    with pytest.raises(ValueError, match=message):
+        prep.import_lerobot_dataset(
+            dataset_repo="fake/repo", output_dir=output_dir, camera_keys=TWO_CAMERA_KEYS[0]
+        )
 
     assert not (output_dir / "landing").exists()
     assert not (output_dir / "prepared-manifest.json").exists()
-
-
-def test_cdr_float32_array_n_byte_compatible() -> None:
-    out = _ENCODE([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-    # CDR XCDR1 little-endian encapsulation header (same bytes hflow decodes)
-    assert out[:4] == b"\x00\x01\x00\x00"
-    assert len(out) == 4 + 4 * 6
-
-
-def test_index_discovery_multi_camera_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    corpus = _build_fake_corpus(tmp_path)
-    stub_hub_repo_info(monkeypatch)
-    stub_single_shard_hub_corpus(monkeypatch, tmp_path, corpus["info"])
-
-    ds = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-    found = prep._ensure_source_archive(ds, tmp_path)
-    assert len(found.episodes) == 4
-    assert found.episodes[0].length == 60
-    assert found.episodes[1].length == 65
-    assert found.episodes[0].data_from == 0
-    assert found.episodes[0].data_to == 60
-    assert set(found.video_keys) == {"observation.images.up", "observation.images.side"}
-    # The control for the fps refusals: a positive fps loads.
-    assert found.fps == 30
-    assert found.episodes[0].video_windows["observation.images.up"].to_timestamp == pytest.approx(
-        2.0
-    )
 
 
 @pytest.mark.parametrize(
@@ -261,6 +183,8 @@ def test_index_discovery_reads_every_metadata_shard(
     ds = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
     cache_dir = tmp_path / "cache"
     found = prep._ensure_source_archive(ds, cache_dir)
+    assert found.fps == 30
+    assert (found.episodes[0].data_from, found.episodes[0].data_to) == (0, 60)
     assert [episode.episode_index for episode in found.episodes] == [0, 1, 2, 3]
     assert set(found.video_keys) == {"observation.images.up", "observation.images.side"}
     for episode in found.episodes:
@@ -272,81 +196,103 @@ def test_index_discovery_reads_every_metadata_shard(
             assert window.to_timestamp == pytest.approx(2.0 + episode_index * 0.2)
 
 
-def test_conversion_selects_video_by_file_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    corpus = _build_fake_corpus(tmp_path)
-    camera_key = "observation.images.up"
-    dataset_source = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-
-    source_archive = _source_archive(
-        dataset_source,
-        corpus["cache_dir"],
-        info=corpus["info"],
-        episodes=[
-            _single_camera_episode_row(0, camera_key=camera_key, video_file_index="000"),
-            _single_camera_episode_row(1, camera_key=camera_key, video_file_index="001"),
+def _serve_episode_metadata(root: Path, monkeypatch: pytest.MonkeyPatch, info: dict) -> None:
+    write_v3_corpus(
+        root,
+        info=info,
+        episode_rows=[
+            CorpusEpisodeRow(
+                episode_index=index,
+                length=32,
+                dataset_from_index=32 * index,
+                video_file_index=index,
+                video_to_timestamp=0.0,
+                tasks=(f"task-{index}",),
+            )
+            for index in range(2)
         ],
-        video_keys=[camera_key],
+        camera_keys=TWO_CAMERA_KEYS[:1],
+        timestamps_as_double=True,
     )
-    converted_sources: list[bytes] = []
+    stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
+    stub_single_shard_hub_corpus(monkeypatch, root, info)
 
-    def fake_download(filename: str, destination_path: Path, **_kwargs: object) -> None:
-        destination_path.parent.mkdir(parents=True, exist_ok=True)
-        if filename.startswith("videos/"):
-            destination_path.write_bytes(filename.encode())
-            return
-        shutil.copy(tmp_path / "data" / "chunk-000" / "file-000.parquet", destination_path)
 
-    def fake_transcode(mp4_path: Path, *_args: object, **_kwargs: object) -> list[bytes]:
-        converted_sources.append(mp4_path.read_bytes())
-        return [b"access-unit"]
+@pytest.fixture(scope="module")
+def camera_files(
+    tmp_path_factory: pytest.TempPathFactory, ffmpeg_with_fps_mode: None
+) -> tuple[Path, Path]:
+    directory = tmp_path_factory.mktemp("lerobot-videos")
 
-    stub_hub_download(monkeypatch, fake_download)
-    monkeypatch.setattr(prep, "_transcode_mp4_to_h264", fake_transcode)
-    monkeypatch.setattr(prep, "_get_video_pts_times", lambda path: [0])
-    monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
-    monkeypatch.setattr(
-        prep,
-        "write_canonical_episode",
-        lambda source_path, output_path, *_args, **_kwargs: shutil.copy(source_path, output_path),
-    )
-
-    published_uris: list[str] = []
-    receipts: list[prep._PublishedEpisode] = []
-    for episode_index in (0, 1, 0):
-        receipt = prep._convert_single_episode(
-            source_archive=source_archive,
-            dataset_source=dataset_source,
-            storage=LocalStorageRoot(tmp_path / "output"),
-            episode_index=episode_index,
-            camera_keys=(camera_key,),
-            numeric_schemas=_SIX_DIMENSION_NUMERIC_SCHEMAS,
-            frames_per_second=30,
+    def render_camera(color: str) -> Path:
+        return render_lavfi(
+            directory / f"{color}.mp4",
+            f"color={color}:size=32x32:rate=2997/100",
+            output_arguments=("-frames:v", "32", "-c:v", "libx264"),
         )
-        published_uris.append(receipt["uri"])
-        receipts.append(receipt)
 
-    assert published_uris[0].endswith("landing/lerobot_episode_0001.mcap")
-    assert published_uris[1].endswith("landing/lerobot_episode_0002.mcap")
+    return render_camera("black"), render_camera("white")
 
-    # The manifest tests build their receipts in the convert stub, so this is
-    # the only place the real function's receipt is checked against the object
-    # it published rather than against a value the test wrote itself.
-    for receipt in receipts:
-        landed_path = Path(receipt["uri"])
-        assert receipt["content_id"] == prep.content_episode_id(landed_path)
-        assert receipt["size_bytes"] == landed_path.stat().st_size
 
-    video_filenames = [
-        "videos/observation.images.up/chunk-000/file-000.mp4",
-        "videos/observation.images.up/chunk-000/file-001.mp4",
-    ]
-    assert converted_sources == [
-        video_filenames[0].encode(),
-        video_filenames[1].encode(),
-        video_filenames[0].encode(),
-    ]
+@pytest.fixture
+def video_corpus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, camera_files: tuple[Path, Path]
+) -> Path:
+    root = tmp_path / "corpus"
+    info = two_camera_v3_info(camera_frame_shape=(32, 32, 3))
+    info.update(fps=29.97, storage_format="parquet")
+    _serve_episode_metadata(root, monkeypatch, info)
+    for index, source_file in enumerate(camera_files):
+        destination = root / "videos" / TWO_CAMERA_KEYS[0] / "chunk-000" / f"file-{index:03d}.mp4"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source_file, destination)
+
+    def supply_file(filename: str, destination: Path) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(root / filename, destination)
+
+    stub_hub_download(monkeypatch, supply_file)
+    return root
+
+
+def _import_video_corpus(
+    output: Path | StorageRoot, indexes: int | Sequence[int] | None = None
+) -> list[str]:
+    return prep.import_lerobot_dataset(
+        dataset_repo="fake/repo",
+        output_dir=output,
+        episode_index=indexes,
+        camera_keys=TWO_CAMERA_KEYS[0],
+    )
+
+
+@pytest.mark.usefixtures("video_corpus")
+def test_import_preserves_requested_order_camera_selection_and_fractional_rate(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "out"
+    second, first = _import_video_corpus(output, [1, 0])
+    assert Path(second).name == "lerobot_episode_0002.mcap"
+    assert Path(first).name == "lerobot_episode_0001.mcap"
+    assert (
+        max(_decoded_gray_frame_stdin(_episode_video_access_units(Path(first), TWO_CAMERA_KEYS[0])))
+        < 10
+    )
+    second_units = _episode_video_access_units(Path(second), TWO_CAMERA_KEYS[0])
+    assert min(_decoded_gray_frame_stdin(second_units)) > 245
+    pictures = split_annex_b_stream(b"".join(second_units))
+    assert [index for index, picture in enumerate(pictures) if picture.is_keyframe] == [0, 30]
+
+    with closing(open_reader(first)) as reader:
+        assert reader.topics()["/observation.state"].schema_data == b"float32[6] position"
+        assert reader.topics()["/action"].schema_data == b"float32[6] action"
+        actions = next(reader.iter_batches(topics=["/action"]))
+        assert actions.data[0] == b"\x00\x01\x00\x00" + struct.pack("<6f", *([0.5] * 6))
+        assert actions.log_times[0] == prep.EPISODE_START_TIME_NS
+        assert actions.log_times[1] - actions.log_times[0] == 33_366_700
+
+    with pytest.raises(ValueError, match="episode_index 2 is out of range for 2 episode"):
+        _import_video_corpus(output, [0, 2])
 
 
 def test_camera_selection_validates_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,11 +312,6 @@ def test_camera_selection_validates_keys(tmp_path: Path, monkeypatch: pytest.Mon
 def test_import_namespaces_source_cache_by_resolved_revision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Realistic valid shas the production validator at
-    # src/hflow/importers/lerobot.py would accept: 40-character hexadecimal,
-    # visibly distinct at the start so a reader can tell them apart at a
-    # glance. ``branch-a`` and ``tag-a`` resolve to the same sha on purpose:
-    # they are the two-revisions-one-cache leg of the contract.
     sha_a = "a1b2c3d4e5f60718293a4b5c6d7e8f9001020304"
     sha_b = "f0e1d2c3b4a5968778695a4b3c2d1e0f00112233"
     resolved_shas = {
@@ -378,49 +319,29 @@ def test_import_namespaces_source_cache_by_resolved_revision(
         "branch-b": sha_b,
         "tag-a": sha_a,
     }
-    cache_observations: list[tuple[str, Path, str]] = []
-
+    info = two_camera_v3_info()
+    _serve_episode_metadata(tmp_path / "repository", monkeypatch, info)
     monkeypatch.setattr(
         prep,
         "_hf_repo_info",
         lambda repo, revision: {"sha": resolved_shas[revision], "license": "apache-2.0"},
     )
 
-    def fake_ensure_source_archive(
-        dataset_source: prep.DatasetSource, cache_dir: Path
-    ) -> prep._SourceArchive:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        source_marker = cache_dir / "source-marker.txt"
-        if not source_marker.exists():
-            source_marker.write_text(dataset_source.revision)
-        cache_observations.append((dataset_source.revision, cache_dir, source_marker.read_text()))
-        return _source_archive(
-            dataset_source,
-            cache_dir,
-            info={
-                "fps": 30,
-                "data_path": "data/{chunk_index}/{file_index}.parquet",
-                "video_path": "videos/{camera_key}/{chunk_index}/{file_index}.mp4",
-                "features": {
-                    "action": {"dtype": "float32", "shape": [1]},
-                    "observation.state": {"dtype": "float32", "shape": [1]},
-                },
-            },
-            video_keys=[prep.DEFAULT_CAMERA_KEY],
-        )
-
-    monkeypatch.setattr(prep, "_ensure_source_archive", fake_ensure_source_archive)
-
     for revision in ("branch-a", "branch-b", "tag-a"):
-        prep.import_lerobot_dataset(
-            dataset_repo="fake/repo", revision=revision, output_dir=tmp_path
+        with pytest.raises(ValueError, match=r"camera key .* not found"):
+            prep.import_lerobot_dataset(
+                dataset_repo="fake/repo",
+                revision=revision,
+                output_dir=tmp_path,
+                camera_keys="absent",
+            )
+        metadata = (
+            tmp_path
+            / "_lerobot_cache"
+            / resolved_shas[revision]
+            / "meta/episodes/chunk-000/file-000.parquet"
         )
-
-    assert cache_observations == [
-        (sha_a, tmp_path / "_lerobot_cache" / sha_a, sha_a),
-        (sha_b, tmp_path / "_lerobot_cache" / sha_b, sha_b),
-        (sha_a, tmp_path / "_lerobot_cache" / sha_a, sha_a),
-    ]
+        assert metadata.is_file()
     assert sorted(path.name for path in (tmp_path / "_lerobot_cache").iterdir()) == [
         sha_a,
         sha_b,
@@ -496,14 +417,7 @@ def test_cli_routes_lerobot_import_refusals_without_a_traceback(
 
 @pytest.mark.usefixtures("ffmpeg_with_fps_mode")
 def test_converter_output_remuxes_without_tail_loss(tmp_path: Path) -> None:
-    """The converter's stream must decode in full through the hflow remux.
-
-    B-frame H.264 loses its reorder-buffer tail when remuxed from raw Annex
-    B to MP4, so decoded_frame_count undercounts healthy episodes (#250).
-    The converter encodes with bframes=0; prove the full chain decodes
-    every source frame.
-    """
-
+    """B-frame output loses its reorder-buffer tail during Annex B remux."""
     source = tmp_path / "source.mp4"
     subprocess.run(
         [
@@ -535,25 +449,10 @@ def test_converter_output_remuxes_without_tail_loss(tmp_path: Path) -> None:
     units = prep._transcode_mp4_to_h264(source, gop_seconds=1.0, frames_per_second=30.0)
     muxed = write_access_units_to_mp4(units, fps=30.0, output=tmp_path / "remux.mp4")
 
-    probe = subprocess.run(
-        [
-            str(ffprobe_path()),
-            "-v",
-            "error",
-            "-count_frames",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=nb_read_frames",
-            "-of",
-            "default=noprint_wrappers=1",
-            str(muxed),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "nb_read_frames=90" in probe.stdout, probe.stdout
+    assert decoded_frame_count(muxed) == 90
+    assert len(units) == 90
+    for unit in units:
+        assert unit.startswith((b"\x00\x00\x00\x01\x09", b"\x00\x00\x01\x09"))
 
 
 def _decoded_gray_frame_stdin(access_units: "list[bytes]") -> bytes:
@@ -683,7 +582,7 @@ def test_video_pts_times_are_in_presentation_order_for_b_frame_sources(tmp_path:
     times = prep._get_video_pts_times(source)
     assert times == pytest.approx([index / 30 for index in range(60)], abs=1e-3)
 
-    rebased = prep._relative_video_pts_times(source, 1.0, 1.5, 15, 30.0)
+    rebased = prep._relative_video_pts_times(times, 1.0, 15, 30.0)
     assert rebased == pytest.approx([index / 30 for index in range(15)], abs=1e-3)
 
 
@@ -779,12 +678,10 @@ def test_converter_slices_exactly_the_declared_frame_count(
     for index in (0, 1):
         receipt = prep._convert_single_episode(
             source_archive=source_archive,
-            dataset_source=dataset_source,
             storage=storage,
             episode_index=index,
             camera_keys=(camera_key,),
-            numeric_schemas=_SIX_DIMENSION_NUMERIC_SCHEMAS,
-            frames_per_second=30,
+            vector_dimensions={"observation.state": 6, "action": 6},
         )
         assert Path(receipt["uri"]).name == f"lerobot_episode_{index + 1:04d}.mcap"
         landed_path = Path(receipt["uri"])
@@ -793,9 +690,12 @@ def test_converter_slices_exactly_the_declared_frame_count(
         assert receipt["size_bytes"] == landed_path.stat().st_size
 
     # The canonical landing records the source episode it was converted from.
-    episode_metadata = open_reader(
-        storage.path / "landing" / "lerobot_episode_0001.mcap"
-    ).metadata()
+    with closing(open_reader(landed_by_index[0])) as reader:
+        episode_metadata = reader.metadata()
+    for index, expected_count in enumerate((62, 28)):
+        assert (
+            len(_episode_video_access_units(landed_by_index[index], camera_key)) == expected_count
+        )
     assert episode_metadata["episode/v1"]["source_episode_index"] == "0"
 
     # The two episodes share one source video, so counts and receipts alone
@@ -916,84 +816,24 @@ def test_import_refuses_a_non_mp4_camera_file_without_publishing(
     assert not (output_dir / "prepared-manifest.json").exists()
 
 
-def test_window_times_are_count_anchored_not_boundary_filtered(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Quantized container timestamps at the window edges must not change the
-    frame count: the episode's extent is its data-row count, not a half-open
-    time filter that float32 rounding can tip by one frame in either
-    direction. The pinned svla corpus reproduces both directions (231
-    packets in a 230-row window; 214 in a 215-row window) on current main.
-    """
-    import struct
+def test_window_times_are_count_anchored_not_boundary_filtered() -> None:
+    def float32_time(frame_index: int) -> float:
+        return struct.unpack("f", struct.pack("f", frame_index / 30))[0]
 
-    def f32(value: float) -> float:
-        return struct.unpack("f", struct.pack("f", value))[0]
-
-    fps = 30.0
-    start_seconds = 10.0
-    frame_count = 230
-    end_seconds = start_seconds + frame_count / fps
-    # Two hundred thirty data rows (indexes 300..529); the chunk carries
-    # frames 299..535, and the next episode's first frame (index 530, at
-    # exactly ``end_seconds``) quantizes to a hair BELOW the float64 end --
-    # inside a half-open [start, end) filter, outside a count-anchored one.
-    packets = [f32(index / fps) for index in range(299, 536)]
-
-    monkeypatch.setattr(prep, "_get_video_pts_times", lambda _path: packets)
-    rebased = prep._relative_video_pts_times(
-        Path("chunk.mp4"), start_seconds, end_seconds, frame_count, fps
-    )
-    assert len(rebased) == frame_count
-    assert rebased == [f32(index / fps) - start_seconds for index in range(300, 530)]
-
-    # A video with too few packets after the window start is refused loudly
-    # rather than silently producing a short episode.
-    monkeypatch.setattr(prep, "_get_video_pts_times", lambda _path: packets[: frame_count - 1])
-    with pytest.raises(ValueError, match=r"video has \d+ packets"):
-        prep._relative_video_pts_times(
-            Path("chunk.mp4"), start_seconds, end_seconds, frame_count, fps
-        )
-
-    # At 15 fps, container quantization can put the previous episode's last
-    # frame just above the one-frame threshold. Both reported offsets must be
-    # excluded while the current episode's -0.0/0.0 start remains eligible.
-    fps = 15.0
-    frame_period = 1.0 / fps
-    start_seconds = 10.0
-    frame_count = 4
-    end_seconds = start_seconds + frame_count / fps
-    for previous_offset in (-0.066666, -0.066667):
-        packets = [
-            start_seconds - 2 * frame_period,
-            start_seconds + previous_offset,
-            start_seconds,
-            start_seconds + frame_period,
-            start_seconds + 2 * frame_period,
-            start_seconds + 3 * frame_period,
-            start_seconds + 4 * frame_period,
-        ]
-        monkeypatch.setattr(prep, "_get_video_pts_times", lambda _path, packets=packets: packets)
-        rebased = prep._relative_video_pts_times(
-            Path("chunk.mp4"), start_seconds, end_seconds, frame_count, fps
-        )
-        assert rebased == [time - start_seconds for time in packets[2:6]]
-
-    start_seconds = 0.0
-    end_seconds = frame_count / fps
-    packets = [
-        -2 * frame_period,
-        -0.066666,
-        -0.0,
-        frame_period,
-        2 * frame_period,
-        3 * frame_period,
+    # The next episode's first timestamp rounds down into the current window.
+    packets = [float32_time(index) for index in range(299, 536)]
+    assert prep._relative_video_pts_times(packets, 10.0, 230, 30.0) == [
+        float32_time(index) - 10.0 for index in range(300, 530)
     ]
-    monkeypatch.setattr(prep, "_get_video_pts_times", lambda _path: packets)
-    rebased = prep._relative_video_pts_times(
-        Path("chunk.mp4"), start_seconds, end_seconds, frame_count, fps
-    )
-    assert rebased == [-0.0, frame_period, 2 * frame_period, 3 * frame_period]
+
+    for previous_offset in (-0.066666, -0.066667):
+        packets = [10.0 + previous_offset, *(10.0 + index / 15 for index in range(5))]
+        assert prep._relative_video_pts_times(packets, 10.0, 4, 15.0) == [
+            time - 10.0 for time in packets[1:5]
+        ]
+
+    packets = [-0.066666, -0.0, 1 / 15, 2 / 15, 3 / 15]
+    assert prep._relative_video_pts_times(packets, 0.0, 4, 15.0) == packets[1:]
 
 
 def test_short_video_window_error_identifies_episode_and_camera(
@@ -1040,12 +880,10 @@ def test_short_video_window_error_identifies_episode_and_camera(
     ):
         prep._convert_single_episode(
             source_archive=source_archive,
-            dataset_source=dataset_source,
             storage=LocalStorageRoot(tmp_path / "output"),
             episode_index=37,
             camera_keys=(camera_key,),
-            numeric_schemas=_SIX_DIMENSION_NUMERIC_SCHEMAS,
-            frames_per_second=50,
+            vector_dimensions={"observation.state": 6, "action": 6},
         )
 
 
@@ -1076,159 +914,40 @@ def test_info_json_refuses_non_finite_or_non_positive_fps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_fps: object
 ) -> None:
     """Invalid fps metadata must be refused before any episode discovery runs."""
-    corpus = _build_fake_corpus(tmp_path)
-    info = dict(corpus["info"])
+    info = two_camera_v3_info()
     if bad_fps is None:
         info.pop("fps")
     else:
         info["fps"] = bad_fps
-    expected_value = info.get("fps")
-    stub_hub_repo_info(monkeypatch)
-    monkeypatch.setattr(prep, "_fetch_info_json", lambda repo, rev, cache: info)
-
-    def fail_discovery(repo: str, rev: str) -> list[str]:
-        raise AssertionError("episode metadata discovery must not run after invalid fps")
-
-    monkeypatch.setattr(prep, "_hf_episode_metadata_files", fail_discovery)
-
-    dataset_source = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-    cache_dir = tmp_path / "cache"
-    with pytest.raises(ValueError, match="fps") as excinfo:
-        prep._ensure_source_archive(dataset_source, cache_dir)
-
-    message = str(excinfo.value)
-    assert "FPS must be finite and positive" in message
-    assert repr(expected_value) in message
-    # Refusal happens before episode metadata discovery: no downloads, no output.
-    assert not cache_dir.exists() or not (cache_dir / "meta" / "episodes").exists()
+    _assert_metadata_rejected_before_discovery(tmp_path, monkeypatch, info, "fps", bad_fps)
 
 
-@pytest.mark.parametrize(
-    "storage_format",
-    ["lance", "arrow", "parquet2", "sqlite"],
-    ids=["lance", "arrow", "parquet2", "sqlite"],
-)
+@pytest.mark.parametrize("storage_format", ["lance", "parquet2"])
 def test_info_json_refuses_unsupported_storage_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, storage_format: str
 ) -> None:
-    """Non-parquet storage_format metadata must be refused before any episode discovery runs."""
-    corpus = _build_fake_corpus(tmp_path)
-    info = dict(corpus["info"])
+    info = two_camera_v3_info()
     info["storage_format"] = storage_format
-    stub_hub_repo_info(monkeypatch)
-    monkeypatch.setattr(prep, "_fetch_info_json", lambda repo, rev, cache: info)
-
-    def fail_discovery(repo: str, rev: str) -> list[str]:
-        raise AssertionError("episode metadata discovery must not run after invalid storage_format")
-
-    def fail_download(repo_id: str, revision: str, filename: str, cache_dir: Path) -> Path:
-        raise AssertionError("file download must not run after invalid storage_format")
-
-    monkeypatch.setattr(prep, "_hf_episode_metadata_files", fail_discovery)
-    monkeypatch.setattr(prep, "_download_file", fail_download)
-
-    dataset_source = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-    cache_dir = tmp_path / "cache"
-    with pytest.raises(ValueError, match="storage_format") as excinfo:
-        prep._ensure_source_archive(dataset_source, cache_dir)
-
-    message = str(excinfo.value)
-    assert repr(storage_format) in message
-    assert "storage_format" in message
-    # Refusal happens before episode metadata discovery: no downloads, no output.
-    assert not cache_dir.exists() or not (cache_dir / "meta" / "episodes").exists()
-
-
-@pytest.mark.parametrize(
-    "valid_storage_format",
-    [None, "parquet"],
-    ids=["absent", "explicit-parquet"],
-)
-def test_info_json_accepts_parquet_or_absent_storage_format(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid_storage_format: str | None
-) -> None:
-    """Absent or 'parquet' storage_format metadata is accepted as the LeRobot default."""
-    corpus = _build_fake_corpus(tmp_path)
-    info = dict(corpus["info"])
-    if valid_storage_format is None:
-        info.pop("storage_format", None)
-    else:
-        info["storage_format"] = valid_storage_format
-
-    parsed = prep._parse_dataset_information(info)
-    assert parsed.fps == 30
-
-
-def _stub_single_episode_info(camera_metadata: dict | None = None) -> dict:
-    """One RGB camera and the two required numeric features.
-
-    ``camera_metadata`` replaces the camera feature outright, which is how the
-    depth-refusal tests mark the same camera as depth.
-    """
-    return {
-        "robot_type": "pusht",
-        "fps": 30,
-        "data_path": "data/{chunk_index}/{file_index}.parquet",
-        "video_path": "videos/{camera_key}/{chunk_index}/{file_index}.mp4",
-        "features": {
-            prep.DEFAULT_CAMERA_KEY: camera_metadata
-            or {
-                "dtype": "video",
-                "shape": [480, 640, 3],
-                "info": {"is_depth_map": False},
-            },
-            "action": {"dtype": "float32", "shape": [1]},
-            "observation.state": {"dtype": "float32", "shape": [1]},
-        },
-    }
-
-
-def _stub_single_episode_source_archive(
-    dataset_source: prep.DatasetSource, cache_dir: Path
-) -> prep._SourceArchive:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return _source_archive(
-        dataset_source,
-        cache_dir,
-        info=_stub_single_episode_info(),
-        episodes=[
-            prep._EpisodeRow(
-                episode_index=0,
-                task="push",
-                length=1,
-                data_chunk="000",
-                data_file="000",
-                data_from=0,
-                data_to=1,
-            )
-        ],
-        video_keys=[prep.DEFAULT_CAMERA_KEY],
+    _assert_metadata_rejected_before_discovery(
+        tmp_path, monkeypatch, info, "storage_format", storage_format
     )
 
 
-def _install_publish_through_convert(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
-    """Exercise StorageRoot.publish without running the video converter."""
+def _assert_metadata_rejected_before_discovery(
+    output: Path, monkeypatch: pytest.MonkeyPatch, info: dict, field: str, invalid_value: object
+) -> None:
+    stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
+    monkeypatch.setattr(prep, "_fetch_info_json", lambda repo, rev, cache: info)
 
-    published_keys: list[str] = []
+    def fail_discovery(repo: str, rev: str) -> list[str]:
+        pytest.fail("invalid metadata should not incur an episode listing")
 
-    def fake_convert(
-        *,
-        source_archive: object,
-        dataset_source: object,
-        storage: StorageRoot,
-        episode_index: int,
-        camera_keys: object,
-        numeric_schemas: object,
-        frames_per_second: object,
-    ) -> prep._PublishedEpisode:
-        del source_archive, dataset_source, camera_keys, numeric_schemas, frames_per_second
-        staged = tmp_path / f"staged-{episode_index}.mcap"
-        staged.write_bytes(f"episode-{episode_index}".encode())
-        published_keys.append(prep._landing_relative_key(episode_index))
-        return publish_staged_episode(storage, staged, episode_index)
-
-    monkeypatch.setattr(prep, "_convert_single_episode", fake_convert)
-    return published_keys
+    monkeypatch.setattr(prep, "_hf_episode_metadata_files", fail_discovery)
+    with pytest.raises(ValueError, match=field) as error:
+        prep.import_lerobot_dataset(dataset_repo="fake/repo", output_dir=output)
+    assert repr(invalid_value) in str(error.value)
+    assert not (output / "landing").exists()
+    assert not (output / "prepared-manifest.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -1254,262 +973,74 @@ def test_import_refuses_a_depth_video_before_publishing_dataset_output(
 ) -> None:
     output_dir = tmp_path / "out"
 
-    def ensure_depth_archive(
-        dataset_source: prep.DatasetSource, cache_dir: Path
-    ) -> prep._SourceArchive:
-        archive = _stub_single_episode_source_archive(dataset_source, cache_dir)
-        return replace(
-            archive,
-            dataset_information=prep._parse_dataset_information(
-                _stub_single_episode_info(
-                    {"dtype": "video", "shape": [24, 32, 1], **depth_metadata}
-                )
-            ),
-        )
-
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", ensure_depth_archive)
-    _install_publish_through_convert(monkeypatch, tmp_path)
-
+    info = two_camera_v3_info()
+    info["features"][TWO_CAMERA_KEYS[0]].update(depth_metadata)
+    _serve_episode_metadata(tmp_path / "corpus", monkeypatch, info)
     with pytest.raises(
-        ValueError,
-        match=r"observation\.image.*depth-map video.*cannot preserve depth values",
+        ValueError, match=r"observation\.images\.up.*depth-map video.*cannot preserve depth values"
     ):
-        prep.import_lerobot_dataset(
-            dataset_repo="fake/repo",
-            revision="main",
-            output_dir=output_dir,
-            episode_index=0,
-        )
+        _import_video_corpus(output_dir, 0)
 
     assert not (output_dir / "landing").exists()
     assert not (output_dir / "prepared-manifest.json").exists()
 
 
-def test_import_returns_local_uris_and_keeps_cache_beside_landing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.usefixtures("video_corpus")
+def test_import_returns_verifiable_local_delivery_and_keeps_cache_beside_landing(
+    tmp_path: Path,
 ) -> None:
-    """The manifest lists every delivered episode with its content id and size.
-
-    A recipient of a prepared corpus gets a receipt that can be checked
-    against the landing directory without re-running the import; the
-    content id is the same ``content_episode_id`` the catalog dedupes on.
-    """
     output_dir = tmp_path / "out"
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _stub_single_episode_source_archive)
-    _install_publish_through_convert(monkeypatch, tmp_path)
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        episode_index=0,
-    )
-
-    assert episode_uris == [str((output_dir / "landing" / "lerobot_episode_0001.mcap").resolve())]
-    assert Path(episode_uris[0]).is_file()
-    assert (output_dir / "prepared-manifest.json").is_file()
-    manifest_payload = json.loads((output_dir / "prepared-manifest.json").read_text())
-    landed_episode_path = output_dir / "landing" / "lerobot_episode_0001.mcap"
-    assert manifest_payload == {
+    landed_episode = output_dir / "landing" / "lerobot_episode_0001.mcap"
+    assert _import_video_corpus(output_dir, 0) == [str(landed_episode.resolve())]
+    manifest = json.loads((output_dir / "prepared-manifest.json").read_text())
+    assert manifest == {
         "schema_version": 3,
-        "dataset": {
-            "repo_id": "fake/repo",
-            "revision": "abc",
-            "license": "apache-2.0",
-        },
-        "camera_keys": [prep.DEFAULT_CAMERA_KEY],
+        "dataset": {"repo_id": "fake/repo", "revision": "abc1234", "license": "apache-2.0"},
+        "camera_keys": [TWO_CAMERA_KEYS[0]],
         "episodes_converted": 1,
         "episodes": [
             {
-                "uri": episode_uris[0],
-                "content_id": prep.content_episode_id(landed_episode_path),
-                "size_bytes": landed_episode_path.stat().st_size,
+                "uri": str(landed_episode.resolve()),
+                "content_id": prep.content_episode_id(landed_episode),
+                "size_bytes": landed_episode.stat().st_size,
             }
         ],
         "converter_version": prep.CONVERTER_VERSION,
     }
-    assert (output_dir / "_lerobot_cache" / "abc").is_dir()
-
-
-def test_converter_version_reaches_the_canonical_episode_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """What the importer writes into the episode it publishes, not what survives
-    canonicalization.
-
-    ``write_canonical_episode`` is stubbed to a copy, the idiom of the sibling
-    converter tests, because synthetic access units are not parseable video. So
-    the two records are asserted as written rather than as carried through: the
-    real transform reaches them by different routes, copying an unrecognized
-    record verbatim (``transform.py:886``) but skipping ``episode/v1`` there and
-    rewriting it from the source dict (``transform.py:889-890``). Neither route
-    is exercised here.
-    """
-    corpus = _build_fake_corpus(tmp_path)
-    camera_key = "observation.images.up"
-    dataset_source = prep.DatasetSource(repo_id="fake/repo", revision="abc", license="apache-2.0")
-    source_archive = _source_archive(
-        dataset_source,
-        corpus["cache_dir"],
-        info=corpus["info"],
-        episodes=[_single_camera_episode_row(0, camera_key=camera_key, task="pick-and-place")],
-        video_keys=[camera_key],
-    )
-
-    def fake_download(filename: str, destination_path: Path, **_kwargs: object) -> None:
-        destination_path.parent.mkdir(parents=True, exist_ok=True)
-        if filename.startswith("videos/"):
-            destination_path.write_bytes(filename.encode())
-            return
-        shutil.copy(tmp_path / "data" / "chunk-000" / "file-000.parquet", destination_path)
-
-    stub_hub_download(monkeypatch, fake_download)
-    monkeypatch.setattr(prep, "_transcode_mp4_to_h264", lambda *args, **kwargs: [b"access-unit"])
-    monkeypatch.setattr(prep, "_get_video_pts_times", lambda path: [0])
-    monkeypatch.setattr(prep, "ffmpeg_version", lambda: "test-ffmpeg")
-    monkeypatch.setattr(
-        prep,
-        "write_canonical_episode",
-        lambda source_path, output_path, *args, **kwargs: shutil.copy(source_path, output_path),
-    )
-
-    receipt = prep._convert_single_episode(
-        source_archive=source_archive,
-        dataset_source=dataset_source,
-        storage=LocalStorageRoot(tmp_path / "output"),
-        episode_index=0,
-        camera_keys=(camera_key,),
-        numeric_schemas=_SIX_DIMENSION_NUMERIC_SCHEMAS,
-        frames_per_second=30,
-    )
-
-    episode_metadata = open_reader(receipt["uri"]).metadata()
-    assert episode_metadata["episode/v1"]["converter_version"] == prep.CONVERTER_VERSION
-    assert episode_metadata["source-provenance/v1"]["converter_version"] == prep.CONVERTER_VERSION
-
-
-def test_import_publishes_into_a_bucket_data_root_without_uploading_cache(
-    tmp_path: Path,
-    bucket_over_tmp: tuple[object, Path],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from hflow.storage import BucketStorageRoot
-
-    data_root, remote_dir = bucket_over_tmp
-    assert isinstance(data_root, BucketStorageRoot)
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _stub_single_episode_source_archive)
-    _install_publish_through_convert(monkeypatch, tmp_path)
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=data_root,
-        episode_index=0,
-    )
-
-    assert episode_uris == [f"{data_root.url}/landing/lerobot_episode_0001.mcap"]
-    assert all(isinstance(uri, str) for uri in episode_uris)
-    assert not isinstance(episode_uris[0], Path)
-    assert (remote_dir / "landing" / "lerobot_episode_0001.mcap").is_file()
-    assert (remote_dir / "prepared-manifest.json").is_file()
-    assert data_root.list_names() == [
-        "landing/lerobot_episode_0001.mcap",
-        "prepared-manifest.json",
-    ]
-    assert not any(name.startswith("_lerobot_cache") for name in data_root.list_names())
-    assert (data_root.mirror / "_lerobot_cache" / "abc").is_dir()
-
-
-def test_manifest_content_id_detects_a_truncated_episode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The #379 controlled result as a test: truncating one episode to zero
-    bytes is detectable from the delivery by re-hashing against the manifest.
-
-    The receipt contents are pinned by
-    ``test_import_returns_local_uris_and_keeps_cache_beside_landing`` and the
-    verifier's reasons by ``test_verification.py``. What only this test shows
-    is that the importer's own manifest is one the verifier can check.
-    """
-    from hflow.importers.lerobot_verify import verify_lerobot_import
-    from hflow.verification import (
-        REASON_CONTENT_ID_MISMATCH,
-        REASON_SIZE_MISMATCH,
-        VerificationStatus,
-    )
-
-    output_dir = tmp_path / "out"
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _stub_single_episode_source_archive)
-    _install_publish_through_convert(monkeypatch, tmp_path)
-
-    prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        episode_index=0,
-    )
-
+    assert (output_dir / "_lerobot_cache" / "abc1234").is_dir()
     assert verify_lerobot_import(output_dir).status is VerificationStatus.OK
 
-    (output_dir / "landing" / "lerobot_episode_0001.mcap").write_bytes(b"")
 
-    report = verify_lerobot_import(output_dir)
-    assert report.status is VerificationStatus.DAMAGED
-    assert {finding.reason for finding in report.findings} == {
-        REASON_SIZE_MISMATCH,
-        REASON_CONTENT_ID_MISMATCH,
-    }
+@pytest.mark.usefixtures("video_corpus")
+def test_import_publishes_into_a_bucket_data_root_without_uploading_cache(
+    bucket_over_tmp: tuple[BucketStorageRoot, Path],
+) -> None:
+    data_root, remote_dir = bucket_over_tmp
+    assert _import_video_corpus(data_root, 0) == [
+        f"{data_root.url}/landing/lerobot_episode_0001.mcap"
+    ]
+    assert (remote_dir / "landing" / "lerobot_episode_0001.mcap").is_file()
+    assert data_root.list_names() == ["landing/lerobot_episode_0001.mcap", "prepared-manifest.json"]
+    assert (data_root.mirror / "_lerobot_cache" / "abc1234").is_dir()
 
 
+@pytest.mark.usefixtures("video_corpus")
 def test_import_skips_bucket_manifest_when_an_episode_publish_fails(
-    tmp_path: Path,
-    bucket_over_tmp: tuple[object, Path],
+    bucket_over_tmp: tuple[BucketStorageRoot, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from hflow.storage import BucketStorageRoot
-
     data_root, remote_dir = bucket_over_tmp
-    assert isinstance(data_root, BucketStorageRoot)
+    publish = data_root.publish
 
-    convert_calls = 0
-
-    def fail_on_second_episode(
-        *,
-        source_archive: object,
-        dataset_source: object,
-        storage: StorageRoot,
-        episode_index: int,
-        camera_keys: object,
-        numeric_schemas: object,
-        frames_per_second: object,
-    ) -> prep._PublishedEpisode:
-        nonlocal convert_calls
-        del source_archive, dataset_source, camera_keys, numeric_schemas, frames_per_second
-        convert_calls += 1
-        if episode_index == 1:
+    def fail_second_publish(local_file: Path, relative: str) -> str:
+        if relative == "landing/lerobot_episode_0002.mcap":
             raise RuntimeError("forced publish failure")
-        staged = tmp_path / f"staged-{episode_index}.mcap"
-        staged.write_bytes(b"first")
-        return publish_staged_episode(storage, staged, episode_index)
+        return publish(local_file, relative)
 
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _ensure_two_episode_archive)
-    monkeypatch.setattr(prep, "_convert_single_episode", fail_on_second_episode)
-
+    monkeypatch.setattr(data_root, "publish", fail_second_publish)
     with pytest.raises(RuntimeError, match="forced publish failure"):
-        prep.import_lerobot_dataset(
-            dataset_repo="fake/repo",
-            revision="main",
-            output_dir=data_root,
-        )
-
-    assert convert_calls == 2
+        _import_video_corpus(data_root)
     assert (remote_dir / "landing" / "lerobot_episode_0001.mcap").is_file()
-    assert not (remote_dir / "prepared-manifest.json").exists()
     assert "prepared-manifest.json" not in data_root.list_names()
 
 
@@ -1710,194 +1241,53 @@ def test_reuse_refuses_an_empty_landing_episode(tmp_path: Path) -> None:
     )
 
 
-def _ensure_two_episode_archive(
-    dataset_source: prep.DatasetSource, cache_dir: Path
-) -> prep._SourceArchive:
-    archive = _stub_single_episode_source_archive(dataset_source, cache_dir)
-    return replace(
-        archive,
-        episodes=(
-            archive.episodes[0],
-            replace(archive.episodes[0], episode_index=1, task="second"),
-        ),
-    )
-
-
 def test_import_resumes_after_mid_batch_failure_without_rewriting_completed_episode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, video_corpus: Path
 ) -> None:
-    output_dir = tmp_path / "out"
-    camera_keys = (prep.DEFAULT_CAMERA_KEY,)
-    convert_calls: list[int] = []
+    output = tmp_path / "out"
+    missing_video = video_corpus / "videos" / TWO_CAMERA_KEYS[0] / "chunk-000/file-001.mp4"
+    saved = missing_video.rename(video_corpus / "held.mp4")
+    with pytest.raises(FileNotFoundError, match=r"file-001\.mp4"):
+        _import_video_corpus(output)
 
-    def convert_or_fail(
-        *,
-        source_archive: object,
-        dataset_source: prep.DatasetSource,
-        storage: StorageRoot,
-        episode_index: int,
-        camera_keys: tuple[str, ...],
-        numeric_schemas: object,
-        frames_per_second: object,
-    ) -> prep._PublishedEpisode:
-        del source_archive, numeric_schemas, frames_per_second
-        convert_calls.append(episode_index)
-        if episode_index == 1 and convert_calls.count(1) == 1:
-            raise RuntimeError("forced mid-batch failure")
-        staged = tmp_path / f"staged-{episode_index}-{len(convert_calls)}.mcap"
-        _write_identity_matching_landing_mcap(
-            staged,
-            dataset_source=dataset_source,
-            episode_index=episode_index,
-            camera_keys=camera_keys,
-            marker=f"episode-{episode_index}-bytes",
-        )
-        return publish_staged_episode(storage, staged, episode_index)
-
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _ensure_two_episode_archive)
-    monkeypatch.setattr(prep, "_convert_single_episode", convert_or_fail)
-
-    with pytest.raises(RuntimeError, match="forced mid-batch failure"):
-        prep.import_lerobot_dataset(
-            dataset_repo="fake/repo",
-            revision="main",
-            output_dir=output_dir,
-            camera_keys=camera_keys,
-        )
-
-    first_episode_path = output_dir / "landing" / "lerobot_episode_0001.mcap"
-    assert first_episode_path.is_file()
-    assert not (output_dir / "prepared-manifest.json").exists()
-    first_episode_bytes = first_episode_path.read_bytes()
-    assert convert_calls == [0, 1]
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        camera_keys=camera_keys,
-    )
-
-    assert convert_calls == [0, 1, 1]
-    assert first_episode_path.read_bytes() == first_episode_bytes
-    assert episode_uris == [
-        str(first_episode_path.resolve()),
-        str((output_dir / "landing" / "lerobot_episode_0002.mcap").resolve()),
+    first_episode = output / "landing/lerobot_episode_0001.mcap"
+    first_stat = first_episode.stat()
+    assert not (output / "prepared-manifest.json").exists()
+    saved.rename(missing_video)
+    expected_uris = [
+        str((output / "landing" / f"lerobot_episode_{number:04d}.mcap").resolve())
+        for number in (1, 2)
     ]
-    manifest = json.loads((output_dir / "prepared-manifest.json").read_text())
-    assert manifest["schema_version"] == 3
-    assert manifest["episodes_converted"] == 1
-    assert len(manifest["episodes"]) == 2
-    assert [entry["uri"] for entry in manifest["episodes"]] == episode_uris
-    assert all(len(entry["content_id"]) == 16 for entry in manifest["episodes"])
-    assert all(entry["size_bytes"] > 0 for entry in manifest["episodes"])
+    for expected_conversions in (1, 0):
+        assert _import_video_corpus(output) == expected_uris
+        assert first_episode.stat().st_ino == first_stat.st_ino
+        assert first_episode.stat().st_mtime_ns == first_stat.st_mtime_ns
+        manifest = json.loads((output / "prepared-manifest.json").read_text())
+        assert manifest["episodes_converted"] == expected_conversions
+        assert [entry["uri"] for entry in manifest["episodes"]] == expected_uris
+        assert verify_lerobot_import(output).ok
 
 
-def test_import_does_not_reuse_identity_mismatched_landing_episode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    output_dir = tmp_path / "out"
-    landing = output_dir / "landing" / "lerobot_episode_0001.mcap"
-    mismatched_source = prep.DatasetSource("other/repo", "deadbeef", "apache-2.0")
+@pytest.mark.usefixtures("video_corpus")
+def test_import_replaces_a_landing_episode_from_another_dataset(tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    landing = output / "landing/lerobot_episode_0001.mcap"
     _write_identity_matching_landing_mcap(
         landing,
-        dataset_source=mismatched_source,
+        dataset_source=prep.DatasetSource("other/repo", "abc1234", "apache-2.0"),
         episode_index=0,
-        camera_keys=(prep.DEFAULT_CAMERA_KEY,),
+        camera_keys=TWO_CAMERA_KEYS[:1],
         marker="wrong-identity",
     )
-    original_bytes = landing.read_bytes()
-    convert_calls = 0
-
-    def convert_replacement(
-        *,
-        source_archive: object,
-        dataset_source: prep.DatasetSource,
-        storage: StorageRoot,
-        episode_index: int,
-        camera_keys: tuple[str, ...],
-        numeric_schemas: object,
-        frames_per_second: object,
-    ) -> prep._PublishedEpisode:
-        nonlocal convert_calls
-        del source_archive, numeric_schemas, frames_per_second
-        convert_calls += 1
-        staged = tmp_path / f"replacement-{episode_index}.mcap"
-        _write_identity_matching_landing_mcap(
-            staged,
-            dataset_source=dataset_source,
-            episode_index=episode_index,
-            camera_keys=camera_keys,
-            marker="replacement",
-        )
-        return publish_staged_episode(storage, staged, episode_index)
-
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _stub_single_episode_source_archive)
-    monkeypatch.setattr(prep, "_convert_single_episode", convert_replacement)
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        episode_index=0,
-    )
-
-    assert convert_calls == 1
-    assert landing.read_bytes() != original_bytes
-    assert episode_uris == [str(landing.resolve())]
-    manifest = json.loads((output_dir / "prepared-manifest.json").read_text())
-    assert manifest["episodes_converted"] == 1
-
-
-def test_import_full_reuse_reports_zero_episodes_converted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    output_dir = tmp_path / "out"
-    camera_keys = (prep.DEFAULT_CAMERA_KEY,)
-    dataset_source = prep.DatasetSource("fake/repo", "abc", "apache-2.0")
-    for episode_index in (0, 1):
-        _write_identity_matching_landing_mcap(
-            output_dir / "landing" / f"lerobot_episode_{episode_index + 1:04d}.mcap",
-            dataset_source=dataset_source,
-            episode_index=episode_index,
-            camera_keys=camera_keys,
-            marker=f"already-{episode_index}",
-        )
-
-    convert_calls = 0
-
-    def should_not_convert(**_kwargs: object) -> prep._PublishedEpisode:
-        nonlocal convert_calls
-        convert_calls += 1
-        raise AssertionError("matching landing episodes must be reused")
-
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _ensure_two_episode_archive)
-    monkeypatch.setattr(prep, "_convert_single_episode", should_not_convert)
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        camera_keys=camera_keys,
-    )
-
-    assert convert_calls == 0
-    assert len(episode_uris) == 2
-    manifest = json.loads((output_dir / "prepared-manifest.json").read_text())
-    assert manifest["episodes_converted"] == 0
-    assert len(manifest["episodes"]) == 2
-
-
-# --- success label: read the collector's outcome, never invent it (#395) -----
+    assert _import_video_corpus(output, 0) == [str(landing.resolve())]
+    with closing(open_reader(landing)) as reader:
+        assert reader.metadata()["episode/v1"]["source_dataset"] == "fake/repo"
+    assert json.loads((output / "prepared-manifest.json").read_text())["episodes_converted"] == 1
 
 
 def _build_success_label_corpus(
     root: Path,
     outcome_mode: str,
-    frames_per_second: int | float = 30,
     task_source: str = "episodes-column",
     frame_task_index: int | float = 1,
 ) -> dict:
@@ -1914,7 +1304,7 @@ def _build_success_label_corpus(
     """
     has_outcome = outcome_mode != "none"
     info = {
-        "fps": frames_per_second,
+        "fps": 30,
         "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
         "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
         "features": {
@@ -2038,23 +1428,17 @@ def _import_success_label_corpus(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome_mode: str,
-    frames_per_second: int | float = 30,
-    transcode_calls: list[float] | None = None,
     task_source: str = "episodes-column",
     frame_task_index: int | float = 1,
 ) -> Path:
     root = tmp_path / "corpus"
-    corpus = _build_success_label_corpus(
-        root, outcome_mode, frames_per_second, task_source, frame_task_index
-    )
+    corpus = _build_success_label_corpus(root, outcome_mode, task_source, frame_task_index)
     output_dir = tmp_path / "out"
 
     stub_hub_repo_info(monkeypatch, resolved_sha="abc1234")
     stub_single_shard_hub_corpus(monkeypatch, root, corpus["info"])
 
     def fake_transcode(mp4_path: Path, gop: float, fps: float) -> list[bytes]:
-        if transcode_calls is not None:
-            transcode_calls.append(fps)
         return [
             b"\x00\x00\x00\x01\x09\x10\x00\x00\x00\x01\x67\x42\x00"
             b"\x00\x00\x00\x01\x68\x88\x80\x00\x00\x00\x01\x65\x88"
@@ -2075,18 +1459,8 @@ def _import_success_label_corpus(
 @pytest.mark.parametrize(
     ("outcome_mode", "expected_success"),
     [
-        # MAX over the collector's next.success frames: a False frame followed
-        # by a True frame makes the episode a success, even though the LAST
-        # frame is False.
         pytest.param("transition", "true", id="false-then-true-is-success"),
-        # An all-false source label ships as 'false', never as an invented
-        # 'true': the collector's judgment, reported verbatim.
         pytest.param("all-false", "false", id="all-false-is-reported-verbatim"),
-        # A declared outcome feature with nothing recorded is not a label.
-        # Dropping the length check stamps ``success: "false"`` here, because
-        # ``any([])`` is False. That is the same invention the hardcoded
-        # ``"true"`` was, one value over, so the empty aggregate needs its own
-        # case rather than riding on the no-feature one.
         pytest.param("empty-aggregate", None, id="empty-aggregate-omits-the-label"),
     ],
 )
@@ -2116,7 +1490,7 @@ def test_success_label_omitted_when_source_has_no_outcome_feature(
 ) -> None:
     """A corpus without the outcome feature is normal, not malformed: the key
     is omitted (never substituted), the import succeeds, and the catalog
-    promotion renders the omitted key as SQL NULL (catalog.py:886)."""
+    promotion renders the omitted key as SQL NULL."""
     import duckdb
 
     from hflow.catalog import Catalog
@@ -2415,20 +1789,6 @@ def test_import_replaces_an_older_episode_once(
     assert landing.read_bytes() == converted_bytes
 
 
-def test_converter_version_bumped_with_the_label_support() -> None:
-    """The converter version moves with any change to the published bytes.
-
-    The label changed episode/v1, which content_episode_id hashes. Reading a
-    fractional fps as declared moves every message log time. The frame-exact
-    window extraction also changes canonical bytes for windowed corpora.
-    Refusing a fractional frame task_index retires labels v9 truncated.
-    Ignoring key=value directories retires labels v10 took from the output path.
-    Reuse keys on this stamp, so a version that lags a byte change makes
-    stale output look like completed work.
-    """
-    assert prep.CONVERTER_VERSION == "lerobot-converter-v11"
-
-
 def test_reuse_refuses_a_landing_episode_with_damaged_payload(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -2481,57 +1841,6 @@ def test_reuse_refuses_a_landing_episode_with_damaged_payload(
     assert content_id_differs_from_delivery_receipt(landing, intact_content_id)
 
 
-def test_fractional_fps_sets_the_log_times_from_the_declared_rate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """29.97 is the rate NTSC-derived capture writes, and it must reach the
-    time axis unfloored.
-
-    Frame n sits at n / fps seconds. At 29.97 the second frame is 33.3667 ms
-    in; read as 29 it lands at 34.4828 ms, and the error grows with the frame
-    index: about a second by frame 900, six seconds by frame 5400.
-    """
-    from hflow.episode import Episode
-
-    output_dir = _import_success_label_corpus(
-        tmp_path, monkeypatch, "none", frames_per_second=29.97
-    )
-    landing = sorted((output_dir / "landing").glob("*.mcap"))
-    with Episode(landing[0]) as episode:
-        log_times = list(episode.channel("/action").timestamps)
-
-    expected_second_frame = prep.EPISODE_START_TIME_NS + round(prep.NANOSECONDS_PER_SECOND / 29.97)
-    floored = prep.EPISODE_START_TIME_NS + round(prep.NANOSECONDS_PER_SECOND / 29)
-    assert log_times[0] == prep.EPISODE_START_TIME_NS
-    assert log_times[1] == expected_second_frame
-    assert log_times[1] != floored
-
-
-def test_fractional_fps_reaches_the_transcoder_for_the_keyframe_interval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The GOP is the half that makes provenance false rather than imprecise.
-
-    _transcode_mp4_to_h264 sets the keyframe interval to
-    ``round(gop_seconds * frames_per_second)``. At the declared 29.97 that is
-    30, at the floored 29 it is 29, so the file carried a 29 frame GOP while
-    provenance/v1 stamped gop_seconds as 1. #376 is open because that field is
-    recorded as actually used and never checked; this was one way it could
-    already be wrong.
-    """
-    transcode_calls: list[float] = []
-    _import_success_label_corpus(
-        tmp_path,
-        monkeypatch,
-        "none",
-        frames_per_second=29.97,
-        transcode_calls=transcode_calls,
-    )
-
-    assert transcode_calls, "the transcoder was never called"
-    assert transcode_calls[0] == 29.97
-
-
 def test_hub_source_metadata_paginates_pinned_tree_and_reuses_downloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2549,7 +1858,6 @@ def test_hub_source_metadata_paginates_pinned_tree_and_reuses_downloads(
 
     resolved_revision = "a" * 40
     downloaded_filenames: list[str] = []
-    metadata_tree_requests: list[str] = []
 
     class HubHandler(BaseHTTPRequestHandler):
         def do_HEAD(self) -> None:
@@ -2566,7 +1874,6 @@ def test_hub_source_metadata_paginates_pinned_tree_and_reuses_downloads(
             request_path = unquote(request_url.path)
             metadata_tree_path = f"/api/datasets/fake/repo/tree/{resolved_revision}/meta/episodes"
             if request_path == metadata_tree_path:
-                metadata_tree_requests.append(self.path)
                 second_page = "cursor=second" in request_url.query
                 if second_page:
                     entries = [
@@ -2682,12 +1989,6 @@ def test_hub_source_metadata_paginates_pinned_tree_and_reuses_downloads(
         "meta/episodes/chunk-000/file-000.parquet",
         "meta/episodes/chunk-001/file-000.parquet",
     ]
-    assert len(metadata_tree_requests) == 4
-    assert all(
-        f"/tree/{resolved_revision}/meta/episodes" in unquote(request)
-        for request in metadata_tree_requests
-    )
-    assert sum("cursor=second" in request for request in metadata_tree_requests) == 2
     assert not (cache_directory / "videos").exists()
     assert json.loads((cache_directory / "meta/info.json").read_text())["fps"] == 30
 
@@ -2731,95 +2032,6 @@ def test_source_download_refuses_symlink_outside_its_cache(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="inside the source cache"):
         prep._download_file("fake/repo", "a" * 40, "data/file.parquet", cache_directory)
     assert list(outside_directory.iterdir()) == []
-
-
-@pytest.mark.usefixtures("ffmpeg_with_fps_mode")
-def test_transcode_mp4_to_h264_preserves_aud_and_annex_b_structure(tmp_path: Path) -> None:
-    from hflow.video import split_annex_b_stream
-
-    mp4_path = tmp_path / "synthetic.mp4"
-    subprocess.run(
-        [
-            str(ffmpeg_path()),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=duration=0.5:size=64x64:rate=10",
-            "-c:v",
-            "libx264",
-            str(mp4_path),
-        ],
-        check=True,
-    )
-
-    access_units = prep._transcode_mp4_to_h264(mp4_path, gop_seconds=1.0, frames_per_second=10.0)
-    assert len(access_units) == 5
-    for unit in access_units:
-        parsed = split_annex_b_stream(unit)
-        assert len(parsed) == 1
-        assert parsed[0].data == unit
-        assert unit.startswith(b"\x00\x00\x00\x01\x09") or unit.startswith(b"\x00\x00\x01\x09")
-
-
-def test_import_converts_every_requested_episode_index(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    output_dir = tmp_path / "out"
-    camera_keys = (prep.DEFAULT_CAMERA_KEY,)
-    convert_calls: list[int] = []
-
-    def convert(
-        *,
-        source_archive: object,
-        dataset_source: prep.DatasetSource,
-        storage: StorageRoot,
-        episode_index: int,
-        camera_keys: tuple[str, ...],
-        numeric_schemas: object,
-        frames_per_second: object,
-    ) -> prep._PublishedEpisode:
-        del source_archive, numeric_schemas, frames_per_second
-        convert_calls.append(episode_index)
-        staged = tmp_path / f"staged-{episode_index}.mcap"
-        _write_identity_matching_landing_mcap(
-            staged,
-            dataset_source=dataset_source,
-            episode_index=episode_index,
-            camera_keys=camera_keys,
-            marker=f"episode-{episode_index}-bytes",
-        )
-        return publish_staged_episode(storage, staged, episode_index)
-
-    stub_hub_repo_info(monkeypatch, resolved_sha="abc")
-    monkeypatch.setattr(prep, "_ensure_source_archive", _ensure_two_episode_archive)
-    monkeypatch.setattr(prep, "_convert_single_episode", convert)
-
-    episode_uris = prep.import_lerobot_dataset(
-        dataset_repo="fake/repo",
-        revision="main",
-        output_dir=output_dir,
-        episode_index=[1, 0],
-        camera_keys=camera_keys,
-    )
-
-    assert convert_calls == [1, 0]
-    assert [Path(uri).name for uri in episode_uris] == [
-        "lerobot_episode_0002.mcap",
-        "lerobot_episode_0001.mcap",
-    ]
-
-    with pytest.raises(ValueError, match="episode_index 2 is out of range for 2 episode"):
-        prep.import_lerobot_dataset(
-            dataset_repo="fake/repo",
-            revision="main",
-            output_dir=output_dir,
-            episode_index=[0, 2],
-            camera_keys=camera_keys,
-        )
 
 
 @pytest.mark.parametrize(

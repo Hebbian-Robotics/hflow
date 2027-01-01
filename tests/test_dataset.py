@@ -10,15 +10,9 @@ import pytest
 
 import hflow
 from hflow.cli import main as cli_main
-from hflow.dataset import (
-    DATASET_MANIFEST_VERSION,
-    create_dataset,
-    dataset_slug,
-    default_dataset_sql,
-)
+from hflow.dataset import create_dataset, default_dataset_sql
 from hflow.stage_execution import run_stages_directly
 from hflow.storage import BucketStorageRoot
-from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 from hflow.workspace import Workspace
 
 PIPELINE_SOURCE = """
@@ -46,8 +40,8 @@ def _make_project(
 
 
 @pytest.fixture
-def ingested_project(tmp_path: Path, one_second_camera_less_episode: Path) -> Path:
-    """A project whose one episode has been ingested by its own pipeline."""
+def project_with_source(tmp_path: Path, one_second_camera_less_episode: Path) -> Path:
+    """A project ready for ingest."""
     return _make_project(tmp_path, one_second_camera_less_episode, PIPELINE_SOURCE)
 
 
@@ -93,12 +87,12 @@ class TestDefaultPolicy:
             assert connection.execute(sql).fetchall() == []
 
     def test_a_step_that_never_ran_excludes_its_episodes(
-        self, ingested_project: Path, monkeypatch: pytest.MonkeyPatch
+        self, project_with_source: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A check added after the corpus was ingested leaves a hole; the
         dataset reports zero rows rather than a corpus with a hole in it."""
-        _ingest(ingested_project, monkeypatch)
-        app = hflow.import_pipeline_application(str(ingested_project / "pipeline.py"))
+        _ingest(project_with_source, monkeypatch)
+        app = hflow.import_pipeline_application(str(project_with_source / "pipeline.py"))
 
         @app.check(version="1")
         async def added_later(ep: hflow.Episode) -> hflow.CheckResult:
@@ -106,27 +100,10 @@ class TestDefaultPolicy:
 
         assert create_dataset(app, "with-a-hole").row_count == 0
 
-    def test_evidence_only_checks_are_selected_not_excluded(
-        self, ingested_project: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The trap this policy exists to avoid. Evidence-only checks record
-        `measured`, never `passed`, so a `status = 'passed'` reading would
-        select nothing at all -- and HFlow's whole built-in library is
-        evidence-only."""
-        _ingest(ingested_project, monkeypatch)
-        app = hflow.import_pipeline_application(str(ingested_project / "pipeline.py"))
-
-        sql = default_dataset_sql(app)
-
-        assert "'measured'" in sql
-        dataset = create_dataset(app, "evidence-only")
-        assert dataset.row_count == 1
-        assert dataset.total_episodes == 1
-
     def test_a_quarantined_episode_is_left_out(
-        self, ingested_project: Path, monkeypatch: pytest.MonkeyPatch
+        self, project_with_source: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        (ingested_project / "pipeline.py").write_text(
+        (project_with_source / "pipeline.py").write_text(
             """
 import hflow
 
@@ -144,8 +121,8 @@ async def duration(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements={"seconds": 1.0})
 """
         )
-        _ingest(ingested_project, monkeypatch)
-        app = hflow.import_pipeline_application(str(ingested_project / "pipeline.py"))
+        _ingest(project_with_source, monkeypatch)
+        app = hflow.import_pipeline_application(str(project_with_source / "pipeline.py"))
 
         dataset = create_dataset(app, "quarantine-excluded")
 
@@ -155,15 +132,6 @@ async def duration(ep: hflow.Episode) -> hflow.CheckResult:
     def test_a_default_check_the_pipeline_supersedes_is_not_a_hole(
         self, tmp_path: Path, one_second_camera_less_episode: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The other empty-dataset trap, and the one the docs walk users into.
-
-        Wrapping a built-in under a name of your own is how
-        docs/how-to/enable-built-in-checks.md says to configure one, and the
-        auto-registered copy then stands down and records `superseded` -- on
-        every episode, forever, by design. Read as an unfilled hole it excluded
-        every episode, so `hflow dataset create` returned an empty dataset that
-        looked like a policy decision.
-        """
         data_root = tmp_path / "data"
         _make_project(
             tmp_path,
@@ -196,20 +164,14 @@ async def my_duration(ep: hflow.Episode) -> hflow.CheckResult:
 
 
 class TestArtifacts:
-    def test_the_manifest_and_its_provenance_land_together(
-        self, ingested_project: Path, monkeypatch: pytest.MonkeyPatch
+    def test_measured_episode_and_its_provenance_land_together(
+        self, project_with_source: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _ingest(ingested_project, monkeypatch)
-        app = hflow.import_pipeline_application(str(ingested_project / "pipeline.py"))
+        _ingest(project_with_source, monkeypatch)
+        app = hflow.import_pipeline_application(str(project_with_source / "pipeline.py"))
 
-        # Minted here because ingest does not mint one, and the assertion is
-        # only worth making against a real id: with none stored the field is
-        # None, which is also what dropping it from the payload would look like.
         workspace_id = Workspace(app.storage_root).ensure_identity().workspace_id
 
-        # Passed rather than defaulted, so the assertion below pins that the
-        # sidecar records the caller's stamp and not a second now() taken inside
-        # _sidecar_payload.
         stamped_at = "2026-01-02T03:04:05+00:00"
         dataset = create_dataset(app, "Clean Corpus!", created_at=stamped_at)
 
@@ -219,7 +181,7 @@ class TestArtifacts:
         assert manifest_file.name.startswith("clean-corpus-")
         assert sidecar_file.is_file()
 
-        # The manifest is what `hflow export snapshot --manifest` consumes.
+        assert dataset.row_count == dataset.total_episodes == 1
         episode_ids = duckdb.execute(
             "SELECT episode_id FROM read_parquet(?)", [str(manifest_file)]
         ).fetchall()
@@ -230,32 +192,23 @@ class TestArtifacts:
         assert provenance["pipeline"]["pipeline_version"] == app.pipeline_version
         assert [check["name"] for check in provenance["pipeline"]["checks"]] == ["duration"]
 
-        # The rest of the payload as one dict, so a key going missing fails here
-        # as loudly as a key holding the wrong value. `pipeline` is compared
-        # above instead: it is the whole manifest, and pinning it whole would
-        # mean restating every check on every pipeline change.
-        assert provenance.pop("pipeline")
+        provenance.pop("pipeline")
         assert provenance == {
-            # Imported rather than written as a literal, so bumping the schema
-            # moves this test and a bump nobody meant fails it.
-            "dataset_manifest_version": DATASET_MANIFEST_VERSION,
+            "dataset_manifest_version": 1,
             "name": "Clean Corpus!",
             "created_at": stamped_at,
             "sql": dataset.sql,
             "row_count": 1,
             "total_episodes": 1,
-            # Real numbers, not merely a non-empty list: the auditability claim
-            # is that this says how many episodes each check actually ran on,
-            # and an empty list reads the same as a full one without them.
             "coverage": [{"check_name": "duration", "episodes_ran": 1, "total_episodes": 1}],
             "workspace_id": workspace_id,
         }
 
     def test_two_datasets_of_one_name_never_overwrite(
-        self, ingested_project: Path, monkeypatch: pytest.MonkeyPatch
+        self, project_with_source: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _ingest(ingested_project, monkeypatch)
-        app = hflow.import_pipeline_application(str(ingested_project / "pipeline.py"))
+        _ingest(project_with_source, monkeypatch)
+        app = hflow.import_pipeline_application(str(project_with_source / "pipeline.py"))
 
         first = create_dataset(app, "clean")
         second = create_dataset(app, "clean")
@@ -268,63 +221,57 @@ class TestArtifacts:
 class TestCli:
     def test_print_sql_writes_nothing_and_shows_the_policy(
         self,
-        ingested_project: Path,
+        project_with_source: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _ingest(ingested_project, monkeypatch)
+        _ingest(project_with_source, monkeypatch)
         capsys.readouterr()
 
         assert cli_main(["dataset", "create", "clean", "--print-sql"]) == 0
 
         printed = capsys.readouterr().out
-        assert "FROM episodes" in printed
-        assert not (ingested_project / "data" / "manifests").exists()
+        with hflow.open_catalog_connection(project_with_source / "data" / "catalog") as connection:
+            expected = connection.execute("SELECT episode_id FROM episodes").fetchall()
+            assert len(expected) == 1
+            assert connection.execute(f"SELECT episode_id FROM ({printed})").fetchall() == expected
+        assert not (project_with_source / "data" / "manifests").exists()
 
     def test_create_writes_the_pair_and_reports(
         self,
-        ingested_project: Path,
+        project_with_source: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _ingest(ingested_project, monkeypatch)
+        _ingest(project_with_source, monkeypatch)
         capsys.readouterr()
 
         assert cli_main(["dataset", "create", "clean"]) == 0
 
         printed = capsys.readouterr().out
         assert "1 of 1 episodes" in printed
-        manifests = sorted((ingested_project / "data" / "manifests").iterdir())
+        manifests = sorted((project_with_source / "data" / "manifests").iterdir())
         assert [path.suffix for path in manifests] == [".json", ".parquet"]
 
     def test_own_sql_keeps_the_artifact_and_the_provenance(
         self,
-        ingested_project: Path,
+        project_with_source: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _ingest(ingested_project, monkeypatch)
+        _ingest(project_with_source, monkeypatch)
         capsys.readouterr()
 
-        assert (
-            cli_main(["dataset", "create", "mine", "--sql", "SELECT episode_id FROM episodes"]) == 0
-        )
-
-        sidecar = next((ingested_project / "data" / "manifests").glob("mine-*.json"))
-        assert json.loads(sidecar.read_text())["sql"] == "SELECT episode_id FROM episodes"
-
-
-def test_slugs_fall_back_rather_than_being_refused() -> None:
-    assert dataset_slug("Clean Corpus!") == "clean-corpus"
-    assert dataset_slug("!!!") == "dataset"
+        custom_sql = "SELECT episode_id FROM episodes WHERE false"
+        assert cli_main(["dataset", "create", "mine", "--sql", custom_sql]) == 0
+        sidecar = next((project_with_source / "data" / "manifests").glob("mine-*.json"))
+        assert json.loads(sidecar.read_text())["sql"] == custom_sql
+        assert duckdb.read_parquet(str(sidecar.with_suffix(".parquet"))).fetchall() == []
 
 
-def test_a_bucket_backed_workspace_can_write_a_manifest(
+def test_bucket_manifest_uses_fallback_slug_for_punctuation_only_name(
     bucket_over_tmp: tuple[BucketStorageRoot, Path], one_second_camera_less_episode: Path
 ) -> None:
-    """The hosted case, and the reason this moved out of the server: hosted
-    workspaces are bucket data roots, and pinning used to refuse them with a
-    501 because it did local path arithmetic."""
     from hflow.dataset import write_dataset_manifest
 
     storage_root, remote_dir = bucket_over_tmp
@@ -332,34 +279,31 @@ def test_a_bucket_backed_workspace_can_write_a_manifest(
     app = hflow.App("bucket-demo", data_root=storage_root, default_checks=())
     asyncio.run(app.process(one_second_camera_less_episode, record=True, verbose=False))
 
-    written = write_dataset_manifest(workspace, name="clean", sql="SELECT episode_id FROM episodes")
+    written = write_dataset_manifest(workspace, name="!!!", sql="SELECT episode_id FROM episodes")
 
-    assert written.relative_key.startswith("manifests/clean-")
+    assert written.relative_key.startswith("manifests/dataset-")
     assert written.report.row_count == 1
     # The object really landed in the store, not only in the local mirror.
     assert (remote_dir / written.relative_key).is_file()
 
 
-def test_a_manifest_is_never_overwritten(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two writers racing one key: the store arbitrates, not a check-then-write."""
+def test_existing_manifest_is_never_overwritten(
+    tmp_path: Path, one_second_camera_less_episode: Path
+) -> None:
     from hflow.dataset import ManifestAlreadyExistsError, write_dataset_manifest
-    from hflow.workspace import Workspace
 
-    data_root = tmp_path / "data"
-    app = hflow.App("collide", data_root=data_root, default_checks=())
-    source = synthesize_episode(
-        tmp_path / "episode_0001.mcap", SyntheticEpisodeSpec(duration_s=1.0, cameras=())
+    app = hflow.App("collide", data_root=tmp_path / "data", default_checks=())
+    asyncio.run(app.process(one_second_camera_less_episode, record=True, verbose=False))
+    written = write_dataset_manifest(
+        app.workspace, name="clean", sql="SELECT episode_id FROM episodes", file_stem="pinned"
     )
-    asyncio.run(app.process(source, record=True, verbose=False))
-    workspace = Workspace.parse(data_root)
-
-    write_dataset_manifest(
-        workspace, name="clean", sql="SELECT episode_id FROM episodes", file_stem="pinned"
-    )
+    manifest = Path(written.uri)
+    original = manifest.read_bytes()
     with pytest.raises(ManifestAlreadyExistsError):
         write_dataset_manifest(
-            workspace, name="clean", sql="SELECT episode_id FROM episodes", file_stem="pinned"
+            app.workspace, name="clean", sql="SELECT * FROM episodes", file_stem="pinned"
         )
+    assert manifest.read_bytes() == original
 
 
 CRASHING_PIPELINE_SOURCE = """

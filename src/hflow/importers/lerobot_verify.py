@@ -1,16 +1,9 @@
-"""Verify a LeRobot prepared-manifest delivery against its episode receipts.
-
-Shared report types live in :mod:`hflow.verification`. This module owns only
-the import-delivery half: resolve each claimed episode under the verified
-data root as ``landing/<basename>``, compare ``size_bytes`` and
-``content_id``, and ignore unlisted files.
-"""
+"""Verify LeRobot prepared-manifest deliveries against their episode receipts."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path, PurePosixPath
-from typing import Any
 from urllib.parse import unquote, urlparse
 
 from hflow.catalog import content_episode_id
@@ -73,10 +66,6 @@ def verify_lerobot_import(data_root: str | Path | StorageRoot) -> VerificationRe
     episodes = payload.get("episodes")
     if not isinstance(episodes, list):
         raise ValueError(f"{PREPARED_MANIFEST_RELATIVE_KEY} is missing an episodes list")
-    if not episodes:
-        # A readable schema-3 receipt that claims nothing is clean, not
-        # unverifiable: there is no missing receipt for a human to hunt down.
-        return VerificationReport(status=VerificationStatus.OK)
 
     findings: list[VerificationFinding] = []
     for index, entry in enumerate(episodes):
@@ -103,7 +92,7 @@ def _landing_relative_key_from_receipt_uri(uri: str, *, index: int) -> str:
 
 
 def _findings_for_episode_receipt(
-    storage: StorageRoot, entry: Any, *, index: int
+    storage: StorageRoot, entry: object, *, index: int
 ) -> list[VerificationFinding]:
     if not isinstance(entry, dict):
         raise ValueError(f"episodes[{index}] must be a JSON object")

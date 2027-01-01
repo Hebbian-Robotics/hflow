@@ -98,7 +98,7 @@ def test_status_with_unreachable_bundle_runtime_stays_a_calm_answer(
     payload = response.json()
     assert payload["available"] is False
     assert "unreachable" in payload["detail"]
-    # The addressing facts still ride along: the bundle IS configured.
+    assert "the workspace host could not reach its own ingest runtime" in payload["detail"]
     assert payload["source"] == "bundle"
     assert payload["dag_id"] == "demo_pipeline_ingest"
     assert payload["airflow_web_url"] == "http://127.0.0.1:8080"
@@ -174,23 +174,25 @@ def test_status_remote_incomplete_environment_names_the_missing_variable(
 def test_runs_shape_over_a_bundle_with_stage_strips(
     bundle_api: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    dag_runs_calls: list[tuple[str, int, str | None]] = []
 
     def fake_dag_runs(
         self: AirflowClient, dag_id: str, *, limit: int = 100, order_by: str | None = None
     ) -> list[AirflowDagRun]:
-        dag_runs_calls.append((dag_id, limit, order_by))
         if dag_id == "demo_pipeline_ingest":
-            return [
+            master_runs = [
                 AirflowDagRun(
-                    dag_run_id="manual__1",
+                    dag_run_id=f"manual__{index}",
                     state="success",
                     logical_date=None,
                     start_date="2026-08-21T00:00:00Z",
                     end_date="2026-08-21T00:05:00Z",
                     conf={"uris": ["a.mcap"], "profile": "full", "mode": "batch"},
                 )
+                for index in range(3)
             ]
+            if order_by == "-id":
+                master_runs.reverse()
+            return master_runs[:limit]
         return [
             AirflowDagRun(
                 dag_run_id=f"{dag_id}__r1",
@@ -203,12 +205,12 @@ def test_runs_shape_over_a_bundle_with_stage_strips(
         ]
 
     monkeypatch.setattr(AirflowClient, "dag_runs", fake_dag_runs)
-    response = bundle_api.get("/api/v1/runtime/runs", params={"limit": 5})
+    response = bundle_api.get("/api/v1/runtime/runs", params={"limit": 1})
     assert response.status_code == 200
     payload = response.json()
     assert payload["runs"] == [
         {
-            "dag_run_id": "manual__1",
+            "dag_run_id": "manual__2",
             "state": "success",
             "logical_date": None,
             "start_date": "2026-08-21T00:00:00Z",
@@ -231,9 +233,6 @@ def test_runs_shape_over_a_bundle_with_stage_strips(
             "end_date": None,
         }
     ]
-    # Newest-first ordering is requested explicitly (Airflow truncates in id
-    # order otherwise), and the master honors the caller's limit.
-    assert dag_runs_calls[0] == ("demo_pipeline_ingest", 5, "-id")
 
 
 def test_runs_tolerates_an_unregistered_stage_dag(
@@ -360,87 +359,37 @@ def test_ingest_without_a_runtime_is_a_clear_409(
     assert "Traceback" not in response.text
 
 
+@pytest.mark.parametrize(
+    ("request_body", "expected_conf"),
+    [
+        (
+            {"uris": ["  a.mcap  ", "sub/b.mcap"], "profile": "relabel", "mode": "online"},
+            {"uris": ["a.mcap", "sub/b.mcap"], "profile": "relabel", "mode": "online"},
+        ),
+        (
+            {"uris": ["a.mcap"], "batch_count": 3},
+            {"uris": ["a.mcap"], "profile": "full", "mode": "batch", "batch_count": 3},
+        ),
+    ],
+)
 def test_ingest_triggers_the_master_dag(
-    bundle_api: TestClient, monkeypatch: pytest.MonkeyPatch
+    bundle_api: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    request_body: dict[str, object],
+    expected_conf: dict[str, object],
 ) -> None:
-    captured: dict[str, object] = {}
+    def airflow_request(
+        self: AirflowClient, method: str, path: str, payload: dict[str, object]
+    ) -> dict[str, str]:
+        assert method == "POST"
+        assert path == "/api/v2/dags/demo_pipeline_ingest/dagRuns"
+        assert payload["conf"] == expected_conf
+        return {"dag_run_id": "manual__ui", "state": "queued"}
 
-    def fake_ingest(
-        self: AirflowClient,
-        dag_id: str,
-        uris: list[str],
-        *,
-        profile: str = "full",
-        online: bool = False,
-        batch_count: int | None = None,
-        dag_run_id: str | None = None,
-    ) -> AirflowDagRun:
-        captured["dag_id"] = dag_id
-        captured["uris"] = uris
-        captured["profile"] = profile
-        captured["online"] = online
-        captured["batch_count"] = batch_count
-        return AirflowDagRun(
-            dag_run_id="manual__ui",
-            state="queued",
-            logical_date=None,
-            start_date=None,
-            end_date=None,
-            conf={},
-        )
-
-    monkeypatch.setattr(AirflowClient, "ingest", fake_ingest)
-    response = bundle_api.post(
-        "/api/v1/runtime/ingest",
-        json={"uris": ["  a.mcap  ", "sub/b.mcap"], "profile": "relabel", "mode": "online"},
-    )
+    monkeypatch.setattr(AirflowClient, "_authenticated", airflow_request)
+    response = bundle_api.post("/api/v1/runtime/ingest", json=request_body)
     assert response.status_code == 200
     assert response.json() == {"dag_run_id": "manual__ui", "state": "queued"}
-    assert captured == {
-        "dag_id": "demo_pipeline_ingest",
-        "uris": ["a.mcap", "sub/b.mcap"],
-        "profile": "relabel",
-        "online": True,
-        "batch_count": None,
-    }
-
-
-def test_ingest_batch_count_rides_the_trigger_conf(
-    bundle_api: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_trigger(
-        self: AirflowClient,
-        dag_id: str,
-        conf: dict[str, Any] | None = None,
-        *,
-        dag_run_id: str | None = None,
-    ) -> AirflowDagRun:
-        captured["dag_id"] = dag_id
-        captured["conf"] = conf
-        return AirflowDagRun(
-            dag_run_id="manual__sharded",
-            state="queued",
-            logical_date=None,
-            start_date=None,
-            end_date=None,
-            conf={},
-        )
-
-    monkeypatch.setattr(AirflowClient, "trigger_dag_run", fake_trigger)
-    response = bundle_api.post(
-        "/api/v1/runtime/ingest",
-        json={"uris": ["a.mcap"], "profile": "full", "mode": "batch", "batch_count": 3},
-    )
-    assert response.status_code == 200
-    assert captured["dag_id"] == "demo_pipeline_ingest"
-    assert captured["conf"] == {
-        "uris": ["a.mcap"],
-        "profile": "full",
-        "mode": "batch",
-        "batch_count": 3,
-    }
 
 
 def test_ingest_maps_airflow_errors_to_502(
@@ -481,20 +430,6 @@ def test_loopback_classification_marks_only_host_local_addresses() -> None:
     assert is_loopback_web_url("http://100.104.216.28:8080") is False
     assert is_loopback_web_url("https://airflow.example.com") is False
     assert is_loopback_web_url(None) is False
-
-
-def test_an_unreachable_bundle_names_the_workspace_host_as_the_caller(
-    bundle_api: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The failure text must not read as the viewer's own machine failing."""
-
-    def refuse(self: AirflowClient) -> None:
-        raise AirflowClientError("GET http://127.0.0.1:8080/api/v2/monitor/health unreachable")
-
-    monkeypatch.setattr(AirflowClient, "health", refuse)
-    payload = bundle_api.get("/api/v1/runtime/status").json()
-    assert payload["available"] is False
-    assert "the workspace host could not reach its own ingest runtime" in payload["detail"]
 
 
 def test_runtime_resolver_lifecycle_and_cache_replacement(

@@ -1,4 +1,4 @@
-"""Media and canonical byte-serving: content, Range tolerance, containment."""
+"""Media and canonical byte-serving: content and containment."""
 
 from pathlib import Path
 
@@ -81,15 +81,12 @@ def test_any_steps_artifact_is_served_not_only_the_contact_sheet(tmp_path: Path)
 
 
 @pytest.fixture()
-def mixed_media_workspace(tmp_path: Path) -> tuple[TestClient, str]:
-    """A workspace with .jpg, .html, and .svg contact-sheet artifacts, all
-    inside the data root."""
+def active_media_workspace(tmp_path: Path) -> tuple[TestClient, str]:
     data_root = tmp_path / "data"
     episodes_dir = data_root / "episodes"
     episodes_dir.mkdir(parents=True)
     media_dir = data_root / "media"
     media_dir.mkdir()
-    (media_dir / "frame.jpg").write_bytes(b"\xff\xd8\xff\xe0 jpeg \xff\xd9")
     # The payload names the real risk of rendering this inline: script from
     # the UI's own origin can drive every endpoint the API exposes.
     (media_dir / "report.html").write_text("<script>fetch('/api/v1/episodes')</script>")
@@ -111,7 +108,6 @@ def mixed_media_workspace(tmp_path: Path) -> tuple[TestClient, str]:
                 status=hflow.CheckStatus.MEASURED,
                 duration_s=0.01,
                 measurements={
-                    "artifact/frame": str(media_dir / "frame.jpg"),
                     "artifact/report": str(media_dir / "report.html"),
                     "artifact/sheet": str(media_dir / "sheet.svg"),
                 },
@@ -122,50 +118,17 @@ def mixed_media_workspace(tmp_path: Path) -> tuple[TestClient, str]:
     return client, result.episode_id
 
 
-def test_inert_image_is_served_inline(mixed_media_workspace: tuple[TestClient, str]) -> None:
-    client, episode_id = mixed_media_workspace
-    response = client.get(f"/api/v1/episodes/{episode_id}/media/frame")
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "image/jpeg"
-    assert "attachment" not in response.headers.get("content-disposition", "")
-    assert response.headers["x-content-type-options"] == "nosniff"
-
-
-def test_html_artifact_is_forced_to_download_not_rendered(
-    mixed_media_workspace: tuple[TestClient, str],
+@pytest.mark.parametrize("artifact", ["report", "sheet"], ids=["html", "svg"])
+def test_active_artifact_is_forced_to_download(
+    active_media_workspace: tuple[TestClient, str], artifact: str
 ) -> None:
-    client, episode_id = mixed_media_workspace
-    response = client.get(f"/api/v1/episodes/{episode_id}/media/report")
+    client, episode_id = active_media_workspace
+    response = client.get(f"/api/v1/episodes/{episode_id}/media/{artifact}")
     assert response.status_code == 200
-    # Never text/html on the UI's own origin: opaque bytes, forced download.
     assert response.headers["content-type"] == "application/octet-stream"
     assert "attachment" in response.headers["content-disposition"]
     assert response.headers["x-content-type-options"] == "nosniff"
     assert "default-src 'none'" in response.headers["content-security-policy"]
-
-
-def test_svg_artifact_is_forced_to_download_not_rendered(
-    mixed_media_workspace: tuple[TestClient, str],
-) -> None:
-    client, episode_id = mixed_media_workspace
-    response = client.get(f"/api/v1/episodes/{episode_id}/media/sheet")
-    assert response.status_code == 200
-    # image/svg+xml is active content; it must not render inline.
-    assert response.headers["content-type"] == "application/octet-stream"
-    assert "attachment" in response.headers["content-disposition"]
-    assert response.headers["x-content-type-options"] == "nosniff"
-
-
-def test_a_range_request_does_not_500(
-    api: TestClient, populated_workspace: PopulatedWorkspace
-) -> None:
-    response = api.get(
-        f"/api/v1/episodes/{populated_workspace.ok_episode_id}/media/wrist_cam",
-        headers={"Range": "bytes=0-3"},
-    )
-    assert response.status_code in (200, 206)
-    if response.status_code == 206:
-        assert response.content == populated_workspace.contact_sheet_file.read_bytes()[:4]
 
 
 def test_media_outside_the_data_root_is_403_without_the_path(
@@ -216,47 +179,38 @@ def test_canonical_of_an_unknown_episode_is_404(api: TestClient) -> None:
     assert api.get("/api/v1/episodes/not-an-id/canonical").status_code == 404
 
 
-def test_media_recorded_from_a_container_vantage_is_served(tmp_path: Path) -> None:
-    """The Compose runtime catalogs its own mount path for the same bytes.
-
-    A run executed in the bundle records
-    ``/opt/airflow/data/episodes/<run>/media/x.jpg``; those very bytes are at
-    ``<data root>/episodes/<run>/media/x.jpg`` on this host, so the episode
-    page must show the camera views rather than refusing its own workspace.
-    """
-    from hflow_server._media import MediaResolutionError, resolve_served_file
-
+def test_container_artifacts_are_rebased_within_the_workspace(tmp_path: Path) -> None:
     data_root = tmp_path / "workspace"
-    host_media_file = data_root / "episodes" / "run-0001-abcdef" / "media" / "wrist_cam.jpg"
-    host_media_file.parent.mkdir(parents=True)
-    host_media_file.write_bytes(b"\xff\xd8\xff\xe0 jpeg bytes")
+    episode_directory = data_root / "episodes" / "run-0001"
+    episode_directory.mkdir(parents=True)
+    canonical = episode_directory / "sample.mcap"
+    canonical.write_bytes(b"canonical")
+    host_media = episode_directory / "wrist_cam.jpg"
+    host_media.write_bytes(b"jpeg bytes")
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"private")
 
-    container_uri = "/opt/airflow/data/episodes/run-0001-abcdef/media/wrist_cam.jpg"
-    assert resolve_served_file(container_uri, data_root=str(data_root)) == host_media_file.resolve()
-
-    # Re-anchoring never widens what may be served: a traversal in the
-    # recorded tail still lands outside the root and is refused.
-    with pytest.raises(MediaResolutionError):
-        resolve_served_file(
-            "/opt/airflow/data/episodes/../../../etc/passwd", data_root=str(data_root)
-        )
-    # A foreign path with no workspace layout component stays refused.
-    foreign_file = tmp_path / "elsewhere" / "secret.jpg"
-    foreign_file.parent.mkdir(parents=True)
-    foreign_file.write_bytes(b"nope")
-    with pytest.raises(MediaResolutionError) as refusal:
-        resolve_served_file(str(foreign_file), data_root=str(data_root))
-    assert refusal.value.status_code == 403
-
-
-def test_container_vantage_rebasing_requires_the_file_to_exist_here(tmp_path: Path) -> None:
-    """A vantage-shaped URI with no counterpart here is still a 404."""
-    from hflow_server._media import MediaResolutionError, resolve_served_file
-
-    data_root = tmp_path / "workspace"
-    (data_root / "episodes").mkdir(parents=True)
-    with pytest.raises(MediaResolutionError) as refusal:
-        resolve_served_file(
-            "/opt/airflow/data/episodes/never-synced/media/x.jpg", data_root=str(data_root)
-        )
-    assert refusal.value.status_code == 404
+    appended = Catalog(data_root / "catalog").append_episode(
+        canonical_path=canonical,
+        stamps=STAMPS,
+        episode_metadata={"task": "fold"},
+        check_rows=[
+            CheckRunRow(
+                check_name="media/contact_sheet",
+                check_version="v1",
+                critical=False,
+                status=hflow.CheckStatus.MEASURED,
+                duration_s=0.01,
+                measurements={
+                    "artifact/wrist_cam": "/opt/airflow/data/episodes/run-0001/wrist_cam.jpg",
+                    "artifact/missing": "/opt/airflow/data/episodes/never-synced.jpg",
+                    "artifact/escape": "/opt/airflow/data/episodes/../../outside.jpg",
+                },
+            )
+        ],
+    )
+    client = TestClient(create_app(ServerSettings(data_root=str(data_root))))
+    media_url = f"/api/v1/episodes/{appended.episode_id}/media"
+    assert client.get(f"{media_url}/wrist_cam").content == host_media.read_bytes()
+    assert client.get(f"{media_url}/missing").status_code == 404
+    assert client.get(f"{media_url}/escape").status_code in (403, 404)

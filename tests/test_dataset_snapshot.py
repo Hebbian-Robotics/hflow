@@ -3,7 +3,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
-from catalog_test_helpers import SNAPSHOT_EPISODE_STAMPS, append_snapshot_episode
+from catalog_test_helpers import SNAPSHOT_EPISODE_STAMPS, append_snapshot_episode, example_check_row
 
 import hflow
 import hflow.snapshot as snapshot_module
@@ -161,7 +161,9 @@ def test_dataset_snapshot_is_tool_neutral_and_selected_by_manifest(tmp_path: Pat
     assert len(integrity["content_id"]) == 64
     # The receipts' sizes, hashes, and inventory digest are checked through the
     # public verifier, the same comparison a recipient of the delivery runs.
-    assert hflow.verify_dataset_snapshot(output_directory).ok
+    verification = hflow.verify_dataset_snapshot(output_directory)
+    assert verification.ok
+    assert verification.findings == []
 
     sample_row = duckdb.execute(
         """
@@ -409,13 +411,6 @@ def test_dataset_snapshot_overwrite_refuses_unmarked_directory_without_removing_
 
 @pytest.mark.parametrize("overwrite", [False, True])
 def test_dataset_snapshot_refuses_a_symlinked_destination(tmp_path: Path, overwrite: bool) -> None:
-    """A symlinked destination is refused before overwrite is consulted.
-
-    ``Path.is_dir()`` follows symlinks, so every check after this one sees an
-    ordinary directory. Were the refusal to move below the overwrite branch,
-    an overwriting export would rename the link aside and put a real
-    directory in its place instead of exporting into what it pointed at.
-    """
     catalog = Catalog(tmp_path / "catalog")
     linked_directory = tmp_path / "linked-directory"
     linked_directory.mkdir()
@@ -436,12 +431,6 @@ def test_dataset_snapshot_refuses_a_symlinked_destination(tmp_path: Path, overwr
 
 
 def test_dataset_snapshot_overwrite_refuses_a_symlinked_format_marker(tmp_path: Path) -> None:
-    """The marker has to be a regular file, not a link to a valid one elsewhere.
-
-    ``Path.is_file()`` follows symlinks, so without the symlink half of that
-    check a planted link would vouch for a directory that is not a snapshot,
-    and the export would replace it.
-    """
     catalog = Catalog(tmp_path / "catalog")
     output_directory = tmp_path / "dataset-snapshot"
     hflow.export_dataset_snapshot(catalog.location, output_directory)
@@ -472,16 +461,6 @@ def test_dataset_snapshot_overwrite_refuses_a_symlinked_format_marker(tmp_path: 
 def test_dataset_snapshot_overwrite_refuses_a_marker_without_our_format_identity(
     tmp_path: Path, field: str, value: object
 ) -> None:
-    """Overwrite is destructive, so identity is what makes it safe.
-
-    This guard shares its predicate with the verifier's #472 gate, and it had
-    no test of its own: disabling it left the whole suite green while the
-    verifier's tests kept passing. A shared predicate needs a case on both
-    sides or it can be loosened from one and noticed by neither.
-
-    The directory keeps its contents, which is the part that matters: a
-    refused overwrite must not have deleted anything first.
-    """
     catalog = Catalog(tmp_path / "catalog")
     output_directory = tmp_path / "dataset-snapshot"
     hflow.export_dataset_snapshot(catalog.location, output_directory)
@@ -728,55 +707,41 @@ def test_dataset_snapshot_selects_primary_media_by_typed_precedence(tmp_path: Pa
     ]
 
 
+@pytest.mark.usefixtures("advancing_catalog_clock")
 def test_exporting_without_a_manifest_takes_one_row_per_source(tmp_path: Path) -> None:
-    """The default export is the corpus, not the corpus plus its history.
-
-    Without ``--manifest`` the export selects every episode ``episodes_latest``
-    holds, so a reprocessed recording used to arrive as two sample rows
-    pointing at one file, the older of which no longer hashed the bytes at
-    its own address.
-    """
     catalog = Catalog(tmp_path / "catalog")
-    for content, score in ((b"first canonical bytes", 1.0), (b"reprocessed bytes", 2.0)):
-        canonical_episode = tmp_path / f"fold-{score}.canonical.mcap"
+    for source, content, score in (
+        ("fold", b"first canonical bytes", 1.0),
+        ("fold", b"reprocessed bytes", 2.0),
+        ("copy", b"reprocessed bytes", 3.0),
+    ):
+        canonical_episode = tmp_path / f"{source}-{score}.canonical.mcap"
         canonical_episode.write_bytes(content)
         catalog.append_episode(
             canonical_path=canonical_episode,
             stamps=SNAPSHOT_EPISODE_STAMPS,
             episode_metadata={"task": "fold_napkin"},
-            check_rows=[
-                CheckRunRow(
-                    check_name="quality",
-                    check_version="quality-v1",
-                    critical=False,
-                    status=hflow.CheckStatus.MEASURED,
-                    duration_s=0.1,
-                    measurements={"quality/score": score},
-                )
-            ],
-            source_uri="episodes-in/fold.mcap",
-            uri="/data/episodes/fold.canonical.mcap",
+            check_rows=[example_check_row(value=score)],
+            source_uri=f"episodes-in/{source}.mcap",
+            uri=f"/data/episodes/{source}.canonical.mcap",
         )
 
-    report = hflow.export_dataset_snapshot(catalog.location, tmp_path / "dataset-snapshot")
+    destination = tmp_path / "dataset-snapshot"
+    report = hflow.export_dataset_snapshot(catalog.location, destination)
 
-    assert report.episode_count == 1
+    assert report.episode_count == 2
+    assert report.check_run_count == report.tag_count == report.interval_count == 1
+    assert report.measurement_count == report.observation_count == 3
     sample_rows = duckdb.execute(
-        'SELECT task, "quality/score" FROM read_parquet(?)',
-        [str(tmp_path / "dataset-snapshot" / "samples.parquet")],
+        "SELECT source_uri, example_metric FROM read_parquet(?) ORDER BY source_uri",
+        [str(destination / "samples.parquet")],
     ).fetchall()
-    assert sample_rows == [("fold_napkin", 2.0)]
+    assert sample_rows == [("episodes-in/copy.mcap", 3.0), ("episodes-in/fold.mcap", 3.0)]
 
 
 def test_snapshot_samples_report_unverified_for_a_crashed_critical_check(
     tmp_path: Path,
 ) -> None:
-    """#164: the exported samples render the same status rule as the views.
-
-    The snapshot builds its own query over its own check-runs view, so a
-    revert of that half would leave crashed-critical episodes spelled 'ok' in
-    every exported dataset with nothing red.
-    """
     working_directory = tmp_path / "work"
     working_directory.mkdir()
     catalog = Catalog(tmp_path / "catalog")
@@ -838,7 +803,9 @@ def test_dataset_snapshot_copy_mode_records_asset_integrity(tmp_path: Path) -> N
     assert asset_receipt["path"].startswith("assets/")
     assert len(integrity["content_id"]) == 64
     # The asset receipt joins the inventory the verifier re-derives.
-    assert hflow.verify_dataset_snapshot(output_directory).ok
+    verification = hflow.verify_dataset_snapshot(output_directory)
+    assert verification.ok
+    assert verification.findings == []
 
 
 def test_dataset_snapshot_overwrite_still_accepts_integrity_enriched_v1_marker(

@@ -1,26 +1,17 @@
 # Add native-video providers to HFlow
 
-How to add support for a VLM server that accepts video natively, as a separate package, without touching HFlow core.
-
-## Why frames-only is the core default
-
-Most models, and the OpenAI-compatible protocol itself, do not take video. The honest unit in v1 is therefore the frame: you extract frames explicitly (`ep.frames(fps=...)`), call your own client, and own how per-frame answers aggregate (see the [porting guide](./PORTING.md), Dialect 3). Baking a video-in abstraction into core would pretend a capability most endpoints lack. Protocol honesty wins over convenience here.
-
-But some servers *do* speak a native-video protocol (vLLM's `video_url` content parts, for example), and the knowledge worth packaging is exactly that protocol trivia: **how this server wants video attached to a request**. That is what a provider encodes, nothing more. Core stays frames-only; providers are the contributor-shaped extension point for everything else.
+For models that accept images, use [JPEG frames with your own VLM client](./PORTING.md#dialect-3-jpeg-frames-and-your-own-vlm-client).
+If a server accepts video directly, package its request format as a provider.
+Your pipeline still owns the HTTP client, authentication, retries and
+interpretation of the answer.
 
 ## The contract
 
-A provider is any object satisfying `hflow.providers.NativeVideoProvider`:
-
-| Member | Meaning |
-|---|---|
-| `name: str` | Registry key, e.g. `"vllm"`. The provider owns this fact. |
-| `protocol: str` | Wire-protocol identifier the payload conforms to, e.g. `"vllm-video"`. |
-| `prepare_video_request(video_path, prompt) -> dict[str, object]` | Builds the JSON-serializable request body for one video + prompt. |
-
-`prepare_video_request` returns a **payload, not a response**: you post it with your own HTTP client. HFlow never ships a client, providers included.
-
-The protocol is `@runtime_checkable`, so `isinstance(obj, NativeVideoProvider)` works as a duck-check. Standard `Protocol` caveat: `isinstance` verifies the three members *exist*, not their signatures. Run a type checker over your provider package for the rest.
+Implement [`NativeVideoProvider`](../src/hflow/providers.py). Give the
+provider a registry `name` and a wire `protocol`. Its `prepare_video_request`
+method builds a JSON-serializable body for one video and prompt. Type-check
+your package against the protocol because runtime discovery checks only
+that the members exist.
 
 ## What a provider package looks like
 
@@ -72,24 +63,29 @@ The entry point may reference a provider **class** (discovery instantiates it wi
 
 ## Using a provider in a check
 
-Discovery is one call; the HTTP request stays yours:
+Install the provider in the pipeline environment. This check sends the
+`wrist_cam` video to `MODEL_BASE_URL`. Only use an endpoint permitted to
+receive the recording.
 
 ```python
 import asyncio
-import httpx2
 import os
+
+import httpx2
 
 import hflow
 from hflow.asyncio_utils import run_blocking
 from hflow.providers import discover_providers
 
+app = hflow.App("grasp-evaluation")
+
 
 @app.check(version="1", requires=("vision-model",))
-async def grasp_succeeded(ep: hflow.Episode) -> hflow.CheckResult:
+async def grasp_succeeded(episode: hflow.Episode) -> hflow.CheckResult:
     provider = (await run_blocking(discover_providers))["vllm"]
     payload = await run_blocking(
         provider.prepare_video_request,
-        await run_blocking(ep.video, "wrist_cam"),  # lossless remux, cached
+        await run_blocking(episode.video, "wrist_cam"),
         "Did the gripper grasp the towel? yes/no",
     )
     endpoint = os.environ.get("MODEL_BASE_URL", "http://localhost:8000/v1")
@@ -97,22 +93,21 @@ async def grasp_succeeded(ep: hflow.Episode) -> hflow.CheckResult:
         response = await client.post(f"{endpoint}/chat/completions", json=payload)
         response.raise_for_status()
     answer = response.json()["choices"][0]["message"]["content"]
-    return hflow.CheckResult(measurements={"grasp_succeeded": "yes" in answer.lower()})
+    match answer.strip().lower():
+        case "yes":
+            succeeded = True
+        case "no":
+            succeeded = False
+        case _:
+            return hflow.CheckResult(measurements={"raw_answer": answer})
+    return hflow.CheckResult(measurements={"grasp_succeeded": succeeded})
 ```
 
-`discover_providers()` returns every installed provider keyed by `name`. Malformed entry points (import errors, failing constructors, objects missing the protocol members) are skipped with a warning, never fatal: one broken plugin cannot take down discovery of the rest.
+`discover_providers()` skips import errors, failing constructors and
+missing protocol members with a warning. When two providers share a
+name, discovery keeps the first and logs the conflict.
 
 ## Stability of the entry-point group
 
-The group name `hflow.video_providers` is a fixed literal: it lives in *your* package's metadata, so it never changes silently. Any change would be a documented breaking change for plugin authors, announced in release notes.
-
-## Non-goals
-
-- **No bundled client.** Providers build payloads; sending them is your code, with your retries, timeouts, and auth.
-- **No orchestration of model servers.** Starting, scaling, or health-checking vLLM/Ollama/hosted endpoints is out of scope. A step owns the full client configuration it consumes. ("Provider" in this page means a protocol extension package, like Airflow's provider packages, not an endpoint URL.)
-- **No aggregation policy.** Whether one video-level answer or many frame-level answers make an episode verdict is yours, same as in the frames-only flow.
-
-## See also
-
-- [Architecture](./ARCHITECTURE.md): see "Model-based checks" for the frames-only decision and its provenance
-- [Porting guide](./PORTING.md): Dialect 3 (JPEG frames and your own VLM client)
+The entry-point group `hflow.video_providers` is part of the packaging
+contract. A rename would require a documented breaking change.

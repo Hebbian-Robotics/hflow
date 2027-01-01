@@ -427,16 +427,8 @@ class AirflowClient:
         HFlow's: this is a thin pass-through so a UI can colour the task graph
         :func:`hflow.runtime.ingest_dag_topology` describes.
 
-        Paged, unlike :meth:`dag_runs`. That one is caller-capped and says so;
-        this one's contract is complete run detail, so a fan-out wider than
-        one page must not silently become the first page. Airflow's endpoint
-        defaults to 50 per page and reports ``total_entries``.
-
-        Every page is requested until the run is exhausted. A failure on any
-        page, or a page carrying no task instance list, raises
-        :class:`AirflowClientError` rather than returning a short list as
-        though it were complete. Each ``(task_id, map_index)`` appears once
-        even if pages overlap.
+        Unlike dag_runs, this returns all mapped instances, deduplicated by
+        (task_id, map_index). A failed or malformed page fails the whole read.
         """
         run_path = _dag_run_path(dag_id, dag_run_id)
         endpoint = f"{self.base_url}{run_path}/taskInstances"
@@ -464,23 +456,14 @@ class AirflowClient:
                 added += 1
             offset += len(page)
             total_entries = response.get("total_entries")
-            # A page that added nothing new is the guard against a server that
-            # disagrees with its own metadata: it stops the loop whatever the
-            # other two say.
             if added == 0:
                 break
             if isinstance(total_entries, int):
-                # Counted against what was kept, not what was asked for:
-                # overlapping pages advance the offset past entries we have not
-                # seen yet.
+                # Overlap can advance the offset beyond the count of unique tasks.
                 if len(collected) >= total_entries:
                     break
             elif len(page) < _TASK_INSTANCE_PAGE_SIZE:
-                # A short page only means exhaustion when there is no total to
-                # check against. Airflow clamps ``limit`` to
-                # ``api.maximum_page_limit`` without erroring, so a deployment
-                # configured below the page size we ask for serves short pages
-                # all the way through the run.
+                # Airflow can cap page size, so a reported total takes precedence.
                 break
         return collected
 
@@ -498,26 +481,11 @@ class AirflowClient:
         step_names: Iterable[str] | None = None,
         dag_run_id: str | None = None,
     ) -> AirflowDagRun:
-        """Trigger the MASTER ingest DAG over ``uris`` (the SDK/CLI entry point).
+        """Trigger the ingest DAG over workspace-relative URIs.
 
-        ``profile`` names a run profile (the master validates it against the
-        vocabulary baked from ``hflow.steps.RUN_PROFILES`` and triggers
-        only the enabled stage sub-DAGs). ``online`` selects the
-        latency-first trigger lane -- the sub-DAGs process the uris as one
-        immediate batch, no bin-packing, no stagger -- instead of the default
-        staggered batch lane. ``batch_count`` overrides the master's own
-        bin-packing for the batch lane (ignored by the online lane, which is
-        always one batch). ``step_names`` limits the run to named registered
-        checks, enrichments, or media steps while preserving the profile's
-        stage ordering. Supply ``dag_run_id`` when the caller may retry
-        (see :meth:`trigger_dag_run` for the idempotency contract).
-
-        This method owns the trigger conf's shape: every caller -- the CLI,
-        the workspace UI, a control plane -- goes through it rather than
-        rebuilding the dict. Owning the shape includes refusing a value the
-        run cannot honour: ``batch_count`` below 1 raises here rather than
-        reaching the sub-DAG's ``plan`` task, which would fail the run after
-        it exists and leave it in the operator's history.
+        The profile selects stages and step_names narrows their registered steps.
+        Online mode ignores batch_count and runs each group of episodes with the
+        same pending steps immediately. Supply dag_run_id for idempotent retries.
         """
         if batch_count is not None and batch_count < 1:
             # Same wording as hflow.batching.plan_batches, the task-side owner

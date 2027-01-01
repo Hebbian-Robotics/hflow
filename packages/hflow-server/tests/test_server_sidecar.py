@@ -80,7 +80,7 @@ def test_a_corrupt_sidecar_blocks_writes_too(bare_api: TestClient, bare_root: Pa
     assert [file.name for file in state_file.parent.iterdir()] == ["state.json"]
 
 
-def test_writes_land_atomically_in_the_documented_shape(
+def test_saved_query_persists_in_the_documented_shape_without_temporary_files(
     writable_api: TestClient, writable_workspace: PopulatedWorkspace
 ) -> None:
     created = writable_api.post(
@@ -89,5 +89,4 @@ def test_writes_land_atomically_in_the_documented_shape(
     state_file = writable_workspace.data_root / "curation" / "state.json"
     stored = json.loads(state_file.read_text())
     assert stored == {"state_version": 1, "saved_queries": [created], "manifests": []}
-    # No temp debris: the write moved into place, it did not copy.
     assert [file.name for file in state_file.parent.iterdir()] == ["state.json"]

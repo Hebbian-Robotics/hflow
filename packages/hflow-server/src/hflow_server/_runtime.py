@@ -34,12 +34,12 @@ from hflow.runtime import (
     AirflowDagRun,
     client_for_bundle,
     client_for_endpoint,
+    find_bundle_directory,
     load_bundle,
     parse_data_root_relative_uri,
     resolve_remote_endpoint,
     sub_dag_id_for_stage,
 )
-from hflow.runtime import find_bundle_directory as sdk_find_bundle_directory
 from hflow.steps import RUN_PROFILES, IngestMode, Stage
 from hflow.workspace import RUNTIME_BUNDLE_DIRECTORY_NAME
 from hflow_server._contract import (
@@ -102,25 +102,8 @@ def is_loopback_web_url(web_url: str | None) -> bool:
 
 
 def client_error_detail(error: AirflowClientError, *, source: RuntimeSource) -> str:
-    """A browser-safe detail for an Airflow call failure (shared with _graph).
-
-    A local bundle's api-server address is one the operator already has, so
-    its verbatim message (which embeds that URL) is fine. A REMOTE runtime's
-    base URL is deliberately withheld on the success path, and the verbatim
-    message embeds that URL plus an excerpt of the upstream response body --
-    so a remote failure returns only a generic detail with a stable reason
-    code, and the full error is logged server-side for the operator.
-
-    ``source`` is the refined :data:`RuntimeSource`, not a bare string: this
-    branch decides what a browser is allowed to see, so the type checker --
-    not a test -- is what guarantees a third runtime source would have to
-    state its own disclosure posture here rather than defaulting into one.
-    """
+    """Withhold remote URLs and upstream response bodies from browsers."""
     if source == "bundle":
-        # Say WHOSE loopback this is. The message embeds the bundle's own
-        # address (typically http://127.0.0.1:8080), and a browser reaching
-        # this server from another machine reads that as its own laptop -- so the
-        # sentence has to name the workspace host as the one that called.
         return f"the workspace host could not reach its own ingest runtime: {error}"
     reason = _client_error_reason(error)
     _LOGGER.warning("remote Airflow call failed (reason=%s): %s", reason, error)
@@ -175,39 +158,12 @@ class IngestRequest(BaseModel):
     batch_count: int | None = Field(default=None, ge=1)
 
 
-def find_bundle_directory(data_root: str) -> Path | None:
-    """The rendered local bundle this workspace addresses, if one exists.
-
-    The SDK owns the probe (``hflow.runtime.find_bundle_directory``), beside
-    the renderer that writes the marker file, so this package and the CLI
-    cannot answer "which runtime does this workspace have" differently. Kept
-    as a named seam here because the server's own modules and tests address
-    it by this name.
-    """
-    return sdk_find_bundle_directory(data_root)
-
-
 def runtime_addressed(resolution: RuntimeResolution) -> bool:
-    """Whether a runtime is ADDRESSED -- the /api/v1/config capability.
-
-    Addressed, not reachable and not even fully resolvable: a bundle
-    mid-render or a URL exported without a dag id still means the operator
-    pointed this workspace at a runtime, and the Runs screen must stay
-    reachable so /runtime/status can name the variable to set. Derived from
-    the shared resolution so the capability and the status endpoint can never
-    tell two different stories.
-    """
+    """A partial configuration still enables the status page for diagnostics."""
     return isinstance(resolution, ResolvedRuntime) or resolution.addressed
 
 
 def _stage_dag_ids(master_dag_id: str) -> tuple[tuple[Stage, str], ...]:
-    """(stage, sub-DAG id) pairs in stage-graph order.
-
-    The sub-DAG ids derive from the master's id the same way the renderer
-    minted them (:func:`hflow.runtime.sub_dag_id_for_stage`), so there is one
-    owner of that mapping and no second bundle-manifest parser to drift from
-    the library's version-guarded :func:`hflow.runtime.load_bundle`.
-    """
     return tuple((stage, sub_dag_id_for_stage(master_dag_id, stage)) for stage in Stage)
 
 
@@ -296,22 +252,7 @@ class RuntimeResolver:
         self.close()
 
 
-def optional_string(value: object) -> str | None:
-    """One Airflow JSON field as text, or None for anything else.
-
-    Airflow's payloads are an OPEN contract: a field can be absent, null, or
-    (across versions) another type entirely. Parsing here means the response
-    models below never see a shape they would have to 500 over.
-    """
-    return value if isinstance(value, str) else None
-
-
 def _run_summary(run: AirflowDagRun) -> RuntimeRunSummary:
-    """One master DAG run reduced to the fields the Runs page shows.
-
-    The full ``conf`` rides along (it is the trigger's own input); everything
-    else Airflow returns stays server-side.
-    """
     return RuntimeRunSummary(
         dag_run_id=run.dag_run_id,
         state=run.state,
@@ -332,12 +273,6 @@ def _stage_run_summary(run: AirflowDagRun) -> StageRunSummary:
 
 
 def resolved_runtime_or_refuse(resolver: RuntimeResolver) -> ResolvedRuntime:
-    """The addressed runtime, or the refusal every runtime-backed route owes.
-
-    409, not 404: an unaddressed (or half-formed) runtime conflicts with the
-    workspace's state, the same mapping an unconfigured pipeline uses. Shared
-    with the graph routes so both refuse identically, detail included.
-    """
     resolution = resolver.resolve()
     if isinstance(resolution, RuntimeUnavailable):
         raise HTTPException(status_code=409, detail=resolution.detail)
@@ -345,20 +280,10 @@ def resolved_runtime_or_refuse(resolver: RuntimeResolver) -> ResolvedRuntime:
 
 
 def airflow_failure_refusal(error: AirflowClientError, *, source: RuntimeSource) -> HTTPException:
-    """One failed Airflow call as the 502 every proxying route answers with.
-
-    502, not 500: the fault is upstream, and the detail is the browser-safe
-    one :func:`client_error_detail` decides on.
-    """
     return HTTPException(status_code=502, detail=client_error_detail(error, source=source))
 
 
 def create_runtime_router(settings: ServerSettings, resolver: RuntimeResolver) -> APIRouter:
-    """Every runs-monitor route, closed over one launch's settings.
-
-    The resolver is passed in (rather than built here) so the run-graph routes
-    in ``_graph`` share one addressing cache with this router.
-    """
     router = APIRouter(prefix="/api/v1")
 
     @router.get("/runtime/status")
@@ -465,9 +390,6 @@ def create_runtime_router(settings: ServerSettings, resolver: RuntimeResolver) -
             ) from error
         runtime = resolved_runtime_or_refuse(resolver)
         try:
-            # AirflowClient.ingest owns the trigger conf's shape (uris/profile/
-            # mode/batch_count) for every caller -- CLI, UI, control plane --
-            # so a client never rebuilds the dict itself.
             trigger_response = runtime.client.ingest(
                 runtime.dag_id,
                 uris,

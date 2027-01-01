@@ -14,7 +14,10 @@ from hflow.batching import PlannedBatch, plan_batches, plan_batches_from_files
     [
         pytest.param([900, 850, 500, 400, 300, 250, 200, 150, 100, 50], None, id="positive"),
         pytest.param([0] * 7, None, id="all-zero"),
-        pytest.param([0] * 4, 3, id="all-zero-with-cap"),
+        pytest.param([100] * 9, None, id="equal-positive"),
+        pytest.param([10], None, id="single-item"),
+        pytest.param([0] * 7, 3, id="all-zero-with-cap"),
+        pytest.param([900, 500, 200, 100, 80, 10, 0], 3, id="mixed-with-cap"),
         pytest.param([900, 0, 0, 0], None, id="mixed-zero"),
         pytest.param([0, 0], None, id="fewer-items-than-batches"),
     ],
@@ -40,11 +43,6 @@ def test_fixed_count_batches_are_near_equal_bytes(sizes: list[int], item_cap: in
     )
 
 
-def test_plan_is_deterministic() -> None:
-    item_sizes = {f"ep{index}": 100 for index in range(9)}
-    assert plan_batches(item_sizes, batch_count=3) == plan_batches(item_sizes, batch_count=3)
-
-
 def test_capacity_mode_opens_new_batches_and_handles_oversize_items() -> None:
     item_sizes = {"big": 1000, "a": 400, "b": 350, "c": 300}
     batches = plan_batches(item_sizes, target_batch_bytes=700)
@@ -58,27 +56,6 @@ def test_stagger_interval_spaces_start_delays() -> None:
     item_sizes = {"a": 1, "b": 2, "c": 3, "d": 4}
     batches = plan_batches(item_sizes, batch_count=4, stagger_interval_s=2.5)
     assert [batch.start_delay_s for batch in batches] == [0.0, 2.5, 5.0, 7.5]
-
-
-def test_more_batches_than_items_collapses() -> None:
-    batches = plan_batches({"only": 10}, batch_count=5)
-    assert len(batches) == 1
-
-
-@pytest.mark.parametrize("sizes", [[0] * 7, [900, 500, 200, 100, 80, 10, 0]])
-def test_item_cap_keeps_complete_coverage_in_fixed_batches(sizes: list[int]) -> None:
-    item_sizes = {f"video-{index}": size for index, size in enumerate(sizes)}
-    batches = plan_batches(item_sizes, batch_count=3, maximum_items_per_batch=3)
-    assert len(batches) == 3
-    assigned = [item for batch in batches for item in batch.items]
-    assert sorted(assigned) == sorted(item_sizes)
-    assert all(len(batch.items) <= 3 for batch in batches)
-    assert sum(batch.total_bytes for batch in batches) == sum(sizes)
-    assert batches == plan_batches(
-        dict(reversed(list(item_sizes.items()))), batch_count=3, maximum_items_per_batch=3
-    )
-    with pytest.raises(ValueError, match="cannot fit all items"):
-        plan_batches(item_sizes, batch_count=2, maximum_items_per_batch=3)
 
 
 def test_item_cap_opens_capacity_batches_and_reaches_file_entrypoint(tmp_path: Path) -> None:
@@ -113,6 +90,8 @@ def test_argument_validation() -> None:
         plan_batches({"a": 1}, batch_count=0)
     with pytest.raises(ValueError, match="target_batch_bytes must be > 0, got 0"):
         plan_batches({"a": 1}, target_batch_bytes=0)
+    with pytest.raises(ValueError, match="cannot fit all items"):
+        plan_batches({"a": 0, "b": 0, "c": 0}, batch_count=2, maximum_items_per_batch=1)
     assert plan_batches({}, batch_count=3) == []
 
 

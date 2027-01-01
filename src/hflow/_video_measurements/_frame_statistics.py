@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
-from io import StringIO
 from pathlib import Path
 from typing import Protocol
 
@@ -560,17 +559,6 @@ def _aggregate_frame_statistics_lines(
     for frame in _parse_metadata_print_frames(output_lines):
         accumulator.add_frame(frame)
     return accumulator.finish()
-
-
-def _aggregate_frame_statistics_output(
-    output_text: str,
-    *,
-    settings: FrameStatisticsSettings | None = None,
-) -> _AggregatedFrameStatistics:
-    """Aggregate synthetic instrument output without invoking FFmpeg."""
-    return _aggregate_frame_statistics_lines(
-        StringIO(output_text), settings or FrameStatisticsSettings()
-    )
 
 
 def frame_statistics_instrument_id(ffmpeg_version: str, filter_graph: str) -> str:

@@ -39,13 +39,13 @@ def config(tmp_path: Path) -> DeployConfig:
 
 
 def test_bundle_layout_and_paths(config: DeployConfig, tmp_path: Path) -> None:
+    (config.pipeline_file.parent / "rig_constants.py").write_text("FLEET = 'kitchen'\n")
     paths = render_deploy_bundle(config, tmp_path / "deploy")
+    assert (paths.user_dir / "rig_constants.py").read_text() == "FLEET = 'kitchen'\n"
     assert paths.output_dir == tmp_path / "deploy"
     # Every DAG file is named after its dag id (platforms sync whole dags/
     # folders, so generic names would collide across pipelines).
     assert paths.dag_file == paths.output_dir / "dags" / "my_pipeline_ingest.py"
-    # The ingest stage graph: the master plus its four stage sub-DAGs, five
-    # files total.
     assert paths.sub_dag_files == tuple(
         paths.output_dir / "dags" / f"my_pipeline_{stage.value}.py" for stage in Stage
     )
@@ -72,24 +72,19 @@ def test_requirements_absent_when_the_project_has_none(tmp_path: Path) -> None:
         tmp_path / "deploy",
     )
     assert not (paths.user_dir / "requirements.txt").exists()
+    assert not json.loads((paths.output_dir / "hflow-bundle.json").read_text())[
+        "requirements_included"
+    ]
+    assert "install -r user/requirements.txt" not in paths.deploy_md.read_text()
 
 
 def test_a_requirements_file_beside_the_pipeline_ships_with_the_project(
     config: DeployConfig, tmp_path: Path
 ) -> None:
-    """The bundle carries the pipeline's whole directory now, so a
-    requirements.txt sitting in it is part of the project -- --requirements is
-    for pointing at one somewhere else."""
     paths = render_deploy_bundle(replace(config, requirements_file=None), tmp_path / "deploy")
     assert (paths.user_dir / "requirements.txt").read_text() == "numpy>=2\n"
-
-
-def test_a_sibling_module_ships_so_the_pipeline_can_import_it(
-    config: DeployConfig, tmp_path: Path
-) -> None:
-    (Path(config.pipeline_file).parent / "rig_constants.py").write_text("FLEET = 'kitchen'\n")
-    paths = render_deploy_bundle(config, tmp_path / "deploy")
-    assert (paths.user_dir / "rig_constants.py").read_text() == "FLEET = 'kitchen'\n"
+    assert json.loads((paths.output_dir / "hflow-bundle.json").read_text())["requirements_included"]
+    assert "install -r user/requirements.txt" in paths.deploy_md.read_text()
 
 
 def test_environments_and_caches_never_ship(config: DeployConfig, tmp_path: Path) -> None:
@@ -143,34 +138,9 @@ def test_dag_sources_compile_and_carry_deploy_values(config: DeployConfig, tmp_p
         assert "resolve_user_pipeline_path('my_pipeline.py')" in dag_source
 
 
-def test_dag_sources_honor_custom_venv_python(config: DeployConfig, tmp_path: Path) -> None:
-    paths = render_deploy_bundle(
-        replace(config, venv_python_path="/home/airflow/venvs/tasks/bin/python"),
-        tmp_path / "deploy",
-    )
-    for sub_dag_file in paths.sub_dag_files:
-        dag_source = sub_dag_file.read_text()
-        compile(dag_source, str(sub_dag_file), "exec")
-        assert (
-            dag_source.count("@task.external_python(python='/home/airflow/venvs/tasks/bin/python'")
-            == 3
-        )
-        assert DEFAULT_DEPLOY_VENV_PYTHON not in dag_source
-
-
 def test_dag_sources_survive_paths_that_are_not_valid_python_literals(
     config: DeployConfig, tmp_path: Path
 ) -> None:
-    """A Windows venv interpreter path or a data root containing a quote
-    character must not corrupt the generated DAG source (#44): every value
-    substituted into the templates is embedded as a repr() literal, which is
-    always self-escaping, rather than as bare text inside a pre-quoted slot.
-
-    Before the fix, the backslashes below produced a `SyntaxError` for every
-    sub-DAG (`\\U` reads as a truncated unicode escape) with nothing
-    surfacing the failure to whoever ran `hflow deploy`; a `data_root`
-    containing `"` closed the surrounding string literal early instead.
-    """
     windows_venv_python = r"C:\Users\ci\venvs\user\Scripts\python.exe"
     quote_bearing_data_root = '/data/root", os.system("unexpected"); x = ("'
     paths = render_deploy_bundle(
@@ -185,10 +155,6 @@ def test_dag_sources_survive_paths_that_are_not_valid_python_literals(
         dag_source = sub_dag_file.read_text()
         compile(dag_source, str(sub_dag_file), "exec")
         assert dag_source.count(f"@task.external_python(python={windows_venv_python!r}") == 3
-        # The whole crafted value round-trips as one repr() literal -- if the
-        # embedded quote had broken out of the intended string instead, this
-        # exact substring would not appear (and `compile()` above would
-        # either have raised or accepted a different, corrupted program).
         assert f"data_root={quote_bearing_data_root!r}" in dag_source
         assert f"expected_data_root = {quote_bearing_data_root!r}" in dag_source
 
@@ -234,8 +200,6 @@ def test_deploy_md_contents(config: DeployConfig, tmp_path: Path) -> None:
     assert DAG_BUNDLE_CONFIG_LIST_JSON in deploy_md
     assert "AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST" in deploy_md
     assert "my_pipeline_ingest" in deploy_md
-    # The external-python venv's package list (virtualenv preinstalled,
-    # pendulum + lazy_object_proxy for the operator's datetime probes).
     assert f"pendulum==3.2.0 hflow=={hflow.__version__}" in deploy_md
     assert "user/requirements.txt" in deploy_md
     # Per-platform placement plus the env var the DAG expects.
@@ -415,7 +379,7 @@ def test_cli_deploy_renders_and_prints_pointers(
 def test_cli_deploy_honors_requirements_and_venv_python(tmp_path: Path) -> None:
     pipeline_file = tmp_path / "demo_pipeline.py"
     pipeline_file.write_text(PIPELINE_SOURCE)
-    requirements_file = tmp_path / "requirements.txt"
+    requirements_file = tmp_path / "worker-deps.txt"
     requirements_file.write_text("scipy>=1\n")
     output_dir = tmp_path / "deploy"
     exit_code = main(
@@ -437,8 +401,12 @@ def test_cli_deploy_honors_requirements_and_venv_python(tmp_path: Path) -> None:
     )
     assert exit_code == 0
     assert (output_dir / "user" / "requirements.txt").read_text() == "scipy>=1\n"
-    dag_source = (output_dir / "dags" / "demo_pipeline_meta.py").read_text()
-    assert dag_source.count("@task.external_python(python='/custom/venv/bin/python'") == 3
+    for stage in Stage:
+        dag_file = output_dir / "dags" / f"demo_pipeline_{stage.value}.py"
+        dag_source = dag_file.read_text()
+        compile(dag_source, str(dag_file), "exec")
+        assert dag_source.count("@task.external_python(python='/custom/venv/bin/python'") == 3
+        assert DEFAULT_DEPLOY_VENV_PYTHON not in dag_source
     assert "`MODEL_API_KEY`" in (output_dir / "DEPLOY.md").read_text()
 
 

@@ -57,203 +57,20 @@ def test_build_ai_vlm_checks_register_independent_execution_contracts(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    (
-        "endpoint",
-        "model",
-        "response_format",
-        "api_key_environment_variable",
-        "temperature",
-        "max_tokens",
-        "max_retries",
-        "expected_message",
-    ),
+    ("field", "value", "expected_message"),
     [
-        (
-            "localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            5,
-            "absolute http",
-        ),
-        (
-            "http://localhost:8000/v1",
-            " ",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            5,
-            "model must not be empty",
-        ),
-        (
-            "http://localhost:8000/v1",
-            " model ",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            5,
-            "model must not have leading or trailing whitespace",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            "json",
-            None,
-            None,
-            32,
-            5,
-            "response_format must be",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            "INVALID-NAME",
-            None,
-            32,
-            5,
-            "valid environment variable name",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            "32",
-            5,
-            "max_tokens must be an int",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            True,
-            5,
-            "max_tokens must be an int",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            0,
-            5,
-            "max_tokens must be > 0",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            "5",
-            "max_retries must be an int",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            True,
-            "max_retries must be an int",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            None,
-            32,
-            -1,
-            "max_retries must be >= 0",
-        ),
-        (
-            "http://localhost:8000/v1",
-            "model",
-            hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-            None,
-            float("nan"),
-            32,
-            5,
-            "temperature must be finite",
-        ),
+        ("endpoint", "localhost:8000/v1", "absolute http"),
+        ("model", " ", "model must not be empty"),
+        ("model", " model ", "model must not have leading or trailing whitespace"),
+        ("response_format", "json", "response_format must be"),
+        ("api_key_environment_variable", "INVALID-NAME", "valid environment variable name"),
     ],
 )
 def test_openai_compatible_execution_refuses_invalid_configuration(
-    endpoint: str,
-    model: str,
-    response_format: object,
-    api_key_environment_variable: str | None,
-    temperature: float | None,
-    max_tokens: object,
-    max_retries: object,
-    expected_message: str,
+    field: str, value: str, expected_message: str
 ) -> None:
     with pytest.raises(ValueError, match=expected_message):
-        hflow.build_ai_vlm_checks.OpenAICompatibleExecution(
-            endpoint=endpoint,
-            model=model,
-            response_format=response_format,  # ty: ignore
-            api_key_environment_variable=api_key_environment_variable,
-            temperature=temperature,
-            max_tokens=max_tokens,  # ty: ignore
-            max_retries=max_retries,  # ty: ignore
-        )
-
-
-def test_openai_compatible_execution_accepts_valid_configuration() -> None:
-    execution = hflow.build_ai_vlm_checks.OpenAICompatibleExecution(
-        endpoint="http://localhost:8000/v1",
-        model="model",
-        api_key_environment_variable="TEST_MODEL_API_KEY",
-        response_format=hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA,
-        temperature=0.2,
-        max_tokens=32,
-        max_retries=5,
-    )
-
-    assert execution.endpoint == "http://localhost:8000/v1"
-    assert execution.model == "model"
-    assert execution.api_key_environment_variable == "TEST_MODEL_API_KEY"
-    assert execution.response_format is hflow.build_ai_vlm_checks.ResponseFormat.JSON_SCHEMA
-    assert execution.temperature == 0.2
-    assert execution.max_tokens == 32
-    assert execution.max_retries == 5
-
-
-@pytest.mark.parametrize("rejected_max_retries", [True, 2.5])
-def test_openai_compatible_execution_refuses_non_integer_max_retries(
-    rejected_max_retries: object,
-) -> None:
-    # bool is an int subclass, so the isinstance(int) check alone would let
-    # True through; both shapes must raise the same error.
-    with pytest.raises(ValueError, match="max_retries must be an int"):
-        hflow.build_ai_vlm_checks.OpenAICompatibleExecution(
-            endpoint="https://example.com/v1",
-            model="model",
-            max_retries=rejected_max_retries,  # ty: ignore
-        )
-
-
-def test_openai_compatible_execution_accepts_an_integer_max_retries() -> None:
-    # The control: without it the refusals above could pass on a constructor
-    # that rejects every max_retries.
-    assert hflow.build_ai_vlm_checks.OpenAICompatibleExecution(
-        endpoint="https://example.com/v1",
-        model="model",
-        max_retries=3,
-    )
+        _openai_execution(**{field: value})
 
 
 def test_hosted_execution_refuses_custom_prompt(tmp_path: Path) -> None:
@@ -282,7 +99,9 @@ def test_hosted_execution_refuses_a_base_url_that_cannot_accept_check_paths() ->
 def test_hosted_execution_sends_the_selected_frame_and_returns_standard_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO, logger="hflow.build_ai_vlm_checks")
     source_episode = synthesize_episode(
         tmp_path / "episode.mcap",
         SyntheticEpisodeSpec(
@@ -338,6 +157,7 @@ def test_hosted_execution_sends_the_selected_frame_and_returns_standard_evidence
     assert check_run.result is not None
     result = check_run.result
 
+    assert not hosted_retry_records(caplog)
     assert len(captured_requests) == 1
     method, url, headers, files, timeout, follow_redirects = captured_requests[0]
     assert method == "POST"
@@ -449,7 +269,10 @@ def test_hosted_response_refuses_a_prediction_outside_the_check_contract(
 def test_numeric_configuration_boundaries(
     factory: Callable[..., Any], field: str, boundary: int, valid: int | float
 ) -> None:
-    for value in [True, False, "1", None, float("nan"), float("inf"), float("-inf"), boundary]:
+    invalid_values = [True, False, "1", None, float("nan"), float("inf"), float("-inf"), boundary]
+    if field in {"max_tokens", "max_retries", "check_version"}:
+        invalid_values.append(2.5)
+    for value in invalid_values:
         if field == "end_s" and value is None:
             continue
         with pytest.raises(ValueError, match=field):
@@ -467,17 +290,11 @@ def test_temperature_requires_a_finite_number(value: Any) -> None:
 
 @pytest.mark.parametrize("value", [1, 0, "true", None, 1.0])
 def test_skip_black_frames_requires_an_actual_bool(value: Any) -> None:
-    # The one guard in this file that _field_guards cannot express: the field
-    # wants a bool, so the bool exclusion every other guard makes is inverted
-    # here. Deleting it left the whole suite green, hence this case. 1 and 0
-    # are the interesting rows, since they compare equal to True and False.
     with pytest.raises(ValueError, match="skip_black_frames must be a bool"):
         hflow.build_ai_vlm_checks.FrameSampling(fps=1.0, skip_black_frames=value)
 
 
 def test_skip_black_frames_accepts_both_bools() -> None:
-    # False is the row that matters: a truthiness check instead of a type
-    # check would let it through and a falsy-value guard would refuse it.
     assert (
         hflow.build_ai_vlm_checks.FrameSampling(fps=1.0, skip_black_frames=False).skip_black_frames
         is False
@@ -518,10 +335,11 @@ def test_hand_count_response_refuses_invalid_numbers(value: object) -> None:
 
 
 @pytest.mark.parametrize("value", [0, 1, 2])
-def test_hand_count_response_accepts_integer_and_text_counts(value: int | str) -> None:
-    assert hflow.build_ai_vlm_checks.parse_hand_count_response(
-        json.dumps({"hand_count": value})
-    ) == int(value)
+def test_hand_count_response_accepts_structured_integer_counts(value: int) -> None:
+    assert (
+        hflow.build_ai_vlm_checks.parse_hand_count_response(json.dumps({"hand_count": value}))
+        == value
+    )
 
 
 def test_usage_booleans_are_observations_but_not_numeric_measurements() -> None:
@@ -555,25 +373,6 @@ def test_usage_booleans_are_observations_but_not_numeric_measurements() -> None:
     assert result.observations[0].values["usage/empty"] is False
 
 
-# --- version contract covers every knob that changes result completeness (#404)
-
-
-# Golden versions for two fixed configurations, one per execution branch.
-#
-# DoD 3 claims that unchanged methodology keeps its identity across changes
-# to this module, and only a recorded value can hold that. Adding a
-# field to the contract, renaming a key, or reordering nothing at all silently
-# re-mints every stored check version; here it fails instead.
-#
-# Editing these strings is the signal, not the chore. Change them only
-# together with a deliberate contract change, and say in the PR why every
-# existing Build AI result is being invalidated.
-_GOLDEN_OPENAI_CHECK_VERSION = "build-ai-single-frame-v3-d9a739c8f3f88364"
-# Re-minted when HFlowHostedExecution gained max_retries: like the OpenAI
-# branch's max_retries (#404), it decides which frames produce a result at all.
-_GOLDEN_HOSTED_CHECK_VERSION = "build-ai-single-frame-v3-5c2e7b10be83c45a"
-
-
 def test_check_version_is_pinned_for_a_fixed_openai_configuration(tmp_path: Path) -> None:
     application = hflow.App("golden-openai", data_root=tmp_path, default_checks=())
     hflow.build_ai_vlm_checks.register_hand_visibility(
@@ -587,7 +386,7 @@ def test_check_version_is_pinned_for_a_fixed_openai_configuration(tmp_path: Path
         ),
     )
 
-    assert str(application.checks[0].version) == _GOLDEN_OPENAI_CHECK_VERSION
+    assert str(application.checks[0].version) == "build-ai-single-frame-v3-d9a739c8f3f88364"
 
 
 def test_check_version_is_pinned_for_a_fixed_hosted_configuration(tmp_path: Path) -> None:
@@ -601,7 +400,7 @@ def test_check_version_is_pinned_for_a_fixed_hosted_configuration(tmp_path: Path
         ),
     )
 
-    assert str(application.checks[0].version) == _GOLDEN_HOSTED_CHECK_VERSION
+    assert str(application.checks[0].version) == "build-ai-single-frame-v3-5c2e7b10be83c45a"
 
 
 def _registered_version(
@@ -639,15 +438,11 @@ def _hosted_execution(**overrides: Any) -> hflow.build_ai_vlm_checks.HFlowHosted
         pytest.param(
             _hosted_execution(), _hosted_execution(check_version=2), id="hosted-check-version"
         ),
-        # max_retries decides whether a transient error becomes a prediction or
-        # a failed run: retries change which items produce answers at all.
         pytest.param(
             _openai_execution(max_retries=0),
             _openai_execution(max_retries=5),
             id="openai-max-retries",
         ),
-        # The hosted branch applies the same rule: a timeout decides whether a
-        # slow-but-valid response is included, so the field belongs in identity.
         pytest.param(
             _hosted_execution(request_timeout_seconds=1.0),
             _hosted_execution(request_timeout_seconds=60.0),
@@ -797,31 +592,26 @@ def _hosted_success_response() -> httpx2.Response:
     )
 
 
-def _evaluate_hosted_hand_count(
-    **configuration: Any,
+async def _request_hand_count(
+    execution: hflow.build_ai_vlm_checks.HFlowHostedExecution,
 ) -> hflow.build_ai_vlm_checks.VisionModelOutcome:
     checks = hflow.build_ai_vlm_checks
-    configuration.setdefault("base_url", HOSTED_BASE_URL)
-    return asyncio.run(
-        checks._evaluate_image_with_hflow_hosted_service(
-            execution=checks.HFlowHostedExecution(**configuration),
+    async with httpx2.AsyncClient() as client:
+        return await checks._evaluate_image_with_hflow_hosted_service(
+            client=client,
+            execution=execution,
             task=checks.EvaluationTask.HAND_COUNT,
             image_bytes=b"\xff\xd8\xffsynthetic-image",
         )
+
+
+def _evaluate_hosted_hand_count(
+    **configuration: Any,
+) -> hflow.build_ai_vlm_checks.VisionModelOutcome:
+    execution = hflow.build_ai_vlm_checks.HFlowHostedExecution(
+        base_url=HOSTED_BASE_URL, **configuration
     )
-
-
-def test_hosted_first_attempt_success_emits_no_retry_record(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.INFO, logger="hflow.build_ai_vlm_checks")
-    stub_hosted_stream(monkeypatch, _hosted_success_response)
-
-    outcome = _evaluate_hosted_hand_count()
-
-    assert isinstance(outcome, hflow.build_ai_vlm_checks.ParsedVisionModelOutcome)
-    assert not hosted_retry_records(caplog)
+    return asyncio.run(_request_hand_count(execution))
 
 
 @pytest.mark.parametrize("status_code", [429, 502, 503, 504, None])
@@ -886,7 +676,9 @@ def test_hosted_request_does_not_turn_terminal_failures_into_success(
         "malformed": [
             httpx2.Response(
                 200,
-                content=b'{"outcome":"parsed","prediction":0,"prediction":2,"raw_response":"2"}',
+                stream=httpx2.ByteStream(
+                    b'{"outcome":"parsed","prediction":0,"prediction":2,"raw_response":"2"}'
+                ),
             )
         ],
         "exhausted": [httpx2.Response(503), httpx2.Response(503)],
@@ -903,7 +695,13 @@ def test_hosted_request_does_not_turn_terminal_failures_into_success(
         return response
 
     stub_hosted_stream(monkeypatch, next_response)
-    with pytest.raises(RuntimeError) as captured_error:
+    expected_error = {
+        "authorization": "HTTP 401",
+        "malformed": "malformed JSON",
+        "exhausted": "HTTP 503",
+        "retry-budget": "HTTP 503",
+    }[failure]
+    with pytest.raises(RuntimeError, match=expected_error) as captured_error:
         _evaluate_hosted_hand_count(max_retries=1, total_timeout_seconds=5)
     assert "private-input" not in str(captured_error.value)
     assert captured_error.value.__cause__ is None
@@ -990,14 +788,12 @@ def test_hosted_response_enforces_read_deadline_encoding_and_byte_limit(response
         server = await asyncio.start_server(stall_response, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         async with server, asyncio.timeout(3):
-            request = checks._evaluate_image_with_hflow_hosted_service(
-                execution=checks.HFlowHostedExecution(
+            request = _request_hand_count(
+                checks.HFlowHostedExecution(
                     base_url=f"http://127.0.0.1:{port}",
                     total_timeout_seconds=0.3 if response_case == "stalled" else 2,
                     request_timeout_seconds=2,
-                ),
-                task=checks.EvaluationTask.HAND_COUNT,
-                image_bytes=b"\xff\xd8\xffsynthetic-image",
+                )
             )
             if response_case == "at-limit":
                 outcome = await request

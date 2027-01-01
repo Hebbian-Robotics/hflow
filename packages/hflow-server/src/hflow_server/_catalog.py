@@ -29,7 +29,9 @@ import duckdb
 from pydantic import BaseModel
 
 from hflow.app import ARTIFACT_MEASUREMENT_KEY_PREFIX
+from hflow.catalog import episode_status_case_sql
 from hflow.curation import open_catalog_connection
+from hflow.format import NANOSECONDS_PER_SECOND
 from hflow.workspace import Workspace
 from hflow_server._contract import (
     CategoricalColumnStats,
@@ -150,48 +152,10 @@ class EpisodeListFilters:
     tasks: tuple[str, ...] = ()
     operators: tuple[str, ...] = ()
     embodiments: tuple[str, ...] = ()
-    # Which orchestrated run recorded the episode. The one filter that joins
-    # the corpus back to a run the runs API is reporting on, so a client can
-    # ask "what did this run produce" without a second query language.
     orchestrator_run_ids: tuple[str, ...] = ()
     status: EpisodeStatus | None = None
     success: SuccessFilterValue | None = None
     search: str | None = None
-
-
-def episode_status_for_flags(quarantined: object, *, critical_check_errored: bool) -> EpisodeStatus:
-    """One episode's status derived from its stored flags.
-
-    hflow.catalog owns the CANONICAL rule as SQL (``episode_status_case_sql``).
-    The dossier reads ``episodes_latest``, which carries the raw quarantine flag
-    instead of the derived column, so this is the server's single Python
-    restatement of the rule; every path that needs a status without the SQL
-    calls here, and the precedence matches the SQL exactly.
-
-    ``critical_check_errored`` is the second fact the flag alone cannot carry:
-    whether any critical check for this episode CRASHED, which is what makes an
-    episode unverified rather than checked-and-fine.
-    """
-    if quarantined:
-        return "quarantined"
-    if critical_check_errored:
-        return "unverified"
-    return "ok"
-
-
-def _has_errored_critical_check(connection: duckdb.DuckDBPyConnection, episode_id: str) -> bool:
-    """Whether any critical check for this episode crashed in its latest run.
-
-    The same predicate the SQL rule uses, over the same ``check_runs_latest``
-    view, so the dossier's status and the ``episodes`` view's status cannot
-    disagree about one episode.
-    """
-    row = connection.execute(
-        "SELECT 1 FROM check_runs_latest "
-        "WHERE episode_id = ? AND critical AND status = 'error' LIMIT 1",
-        [episode_id],
-    ).fetchone()
-    return row is not None
 
 
 def quoted_identifier(column_name: str) -> str:
@@ -309,10 +273,7 @@ def query_episode_page(
         )
     compiled = _compiled_conditions(filters)
     direction = "DESC" if descending else "ASC"
-    # episode_id is unique in the wide view, so it is a deterministic
-    # tiebreaker: without it, ordering by any column with duplicate values
-    # (task, status, ...) leaves ties unstable across DuckDB's per-query
-    # parallel sort, so successive OFFSET pages could overlap or drop rows.
+    # Stable ties keep pages disjoint across independent DuckDB queries.
     order_clause = f'ORDER BY {quoted_identifier(order_by)} {direction}, "episode_id" ASC'
     executed_tail = (
         f"FROM episodes{compiled.executed_where()} {order_clause} LIMIT {limit} OFFSET {offset}"
@@ -348,9 +309,6 @@ def query_episode_facets(connection: duckdb.DuckDBPyConnection) -> EpisodeFacets
     return EpisodeFacetsResponse.model_validate(facets)
 
 
-# /api/v1/episodes/stats shape knobs: ~12 histogram buckets per numeric
-# column, top 8 values per categorical column (the remainder is other_count),
-# and "low-cardinality" capped so id-like columns never masquerade as facets.
 HISTOGRAM_BUCKET_COUNT = 12
 TOP_VALUE_LIMIT = 8
 LOW_CARDINALITY_LIMIT = 32
@@ -372,10 +330,6 @@ _NUMERIC_STAT_TYPES = frozenset(
 )
 _CATEGORICAL_STAT_TYPES = frozenset({"VARCHAR", "BOOLEAN"})
 
-# Which mini-distribution a column earns: the same two words the served
-# models discriminate on (_contract.NumericColumnStats.kind /
-# CategoricalColumnStats.kind), so the two dispatches below are checked
-# against the closed set rather than against a bare string.
 _StatKind = Literal["numeric", "categorical"]
 
 
@@ -465,12 +419,7 @@ def query_episode_stats(
             if int(non_null_count or 0) == 0 or minimum is None or maximum is None:
                 continue
             minimum, maximum = float(minimum), float(maximum)
-            # NaN/inf values poison min/max (NaN sorts above everything in
-            # DuckDB), so a non-finite bound marks the whole column degenerate.
-            # The span (max - min) can itself overflow to inf even when both
-            # bounds are finite (e.g. -1.7e308 and 1.7e308); an inf bucket
-            # width would be interpolated as the bare token "inf" into the
-            # histogram SQL, so require a finite span too.
+            # Even finite bounds can overflow when subtracted.
             if (
                 not (math.isfinite(minimum) and math.isfinite(maximum))
                 or not math.isfinite(maximum - minimum)
@@ -625,10 +574,11 @@ def query_episode_dossier(
     connection: duckdb.DuckDBPyConnection, episode_id: str, *, data_root: str
 ) -> EpisodeDossierResponse | None:
     """Everything the episode page shows, or ``None`` when the id is unknown."""
+    status_sql = episode_status_case_sql(quarantined_column="episode.quarantined")
     episode_rows = fetched_json_safe_rows(
         connection.execute(
-            f"SELECT * REPLACE ({_recorded_at_as_iso_text()}) "
-            "FROM episodes_latest WHERE episode_id = ?",
+            f"SELECT * REPLACE ({_recorded_at_as_iso_text()}), {status_sql} AS status "
+            "FROM episodes_latest AS episode WHERE episode_id = ?",
             [episode_id],
         )
     )
@@ -639,16 +589,7 @@ def query_episode_dossier(
     quarantine_tags = (
         [str(tag) for tag in json.loads(str(raw_quarantine_tags))] if raw_quarantine_tags else []
     )
-    episode = DossierEpisode.model_validate(
-        {
-            **episode_row,
-            "status": episode_status_for_flags(
-                episode_row.get("quarantined"),
-                critical_check_errored=_has_errored_critical_check(connection, episode_id),
-            ),
-            "quarantine_tags": quarantine_tags,
-        }
-    )
+    episode = DossierEpisode.model_validate({**episode_row, "quarantine_tags": quarantine_tags})
 
     measurements = _validated_records(
         EpisodeMeasurementRecord,
@@ -668,8 +609,6 @@ def query_episode_dossier(
             [episode_id],
         ),
     )
-    # Intervals and tags are each check's LATEST run only -- the current
-    # evidence, matching check_runs_latest.
     intervals = query_latest_run_intervals(connection, episode_id)
     tags = _validated_records(
         EpisodeTagRecord,
@@ -691,8 +630,6 @@ def query_episode_dossier(
         )
     )
 
-    # Every step's published artifacts, not only the built-in contact sheet:
-    # see find_media_uri for why the key prefix alone is the qualifier.
     media_rows = connection.execute(
         "SELECT key, value_text FROM measurements_latest "
         "WHERE episode_id = ? AND key LIKE ? AND value_text IS NOT NULL "
@@ -730,58 +667,18 @@ def query_episode_dossier(
     )
 
 
-NANOSECONDS_PER_SECOND = 1_000_000_000
-
-# Timeline span derivation. Interval times are nanoseconds of LOG time, so an
-# episode with intervals carries its own axis; an episode without them can
-# still have a length if some check measured one. A measurement key naming a
-# duration supplies that length: the token after the key's last '_' picks the
-# unit, and a duration key with NO recognized suffix at all
-# (``episode_duration``) is read as SECONDS -- the convention every hflow
-# example follows.
-#
-# The two tables below are one fact split in two, and neither may be read
-# alone: _UNIT_BY_KEY_SUFFIX owns which suffixes name a dimension at all (and
-# what to call it), _NANOSECONDS_PER_DURATION_UNIT owns which of those
-# dimensions are TIMES and how long one is. Every key of the second is a key
-# of the first. A suffix the first knows and the second does not is a
-# NON-time dimension (hz, pct, count, bytes, deg), so a key like
-# ``duty_cycle_duration_pct`` measures no length -- reading it as seconds
-# would both contradict the "45 %" its own bar is labelled with and stretch
-# the episode's axis by 1e9.
-_DURATION_KEY_TOKEN = "duration"
-_NANOSECONDS_PER_DURATION_UNIT: dict[str, float] = {
-    "ns": 1.0,
-    "us": 1e3,
-    "ms": 1e6,
-    "s": 1e9,
-    "sec": 1e9,
-    "secs": 1e9,
-    "second": 1e9,
-    "seconds": 1e9,
-    "min": 6e10,
-    "mins": 6e10,
-    "minute": 6e10,
-    "minutes": 6e10,
+_NANOSECONDS_PER_DURATION_UNIT = {
+    "ns": 1,
+    "us": 1_000,
+    "ms": 1_000_000,
+    "s": NANOSECONDS_PER_SECOND,
+    "min": 60 * NANOSECONDS_PER_SECOND,
 }
-_DEFAULT_DURATION_UNIT_NANOSECONDS = 1e9
 
-# Units the measurement bars label themselves with, by the same key suffix.
-# Absent from this table means "no unit known" -- the bar shows the bare
-# number rather than inventing a dimension.
 _UNIT_BY_KEY_SUFFIX: dict[str, str] = {
-    "ns": "ns",
-    "us": "us",
-    "ms": "ms",
-    "s": "s",
-    "sec": "s",
-    "secs": "s",
-    "second": "s",
-    "seconds": "s",
-    "min": "min",
-    "mins": "min",
-    "minute": "min",
-    "minutes": "min",
+    **{unit: unit for unit in _NANOSECONDS_PER_DURATION_UNIT},
+    **dict.fromkeys(("sec", "secs", "second", "seconds"), "s"),
+    **dict.fromkeys(("mins", "minute", "minutes"), "min"),
     "hz": "Hz",
     # Angular rate. Spelled as one token deliberately: a key ending
     # ``_deg_per_s`` would have ``s`` as its tail and be labelled seconds.
@@ -804,28 +701,17 @@ _UNIT_BY_KEY_SUFFIX: dict[str, str] = {
 }
 
 
-def _measurement_key_suffix(key: str) -> str:
-    """The unit-bearing tail of a measurement key (``max_gap_ms`` -> ``ms``)."""
-    return key.rsplit("_", 1)[-1].lower() if "_" in key else ""
+def _measurement_unit(key: str) -> str | None:
+    _, separator, suffix = key.rpartition("_")
+    return _UNIT_BY_KEY_SUFFIX.get(suffix.lower()) if separator else None
 
 
-def _duration_nanoseconds(key: str, value: float) -> float | None:
-    """A duration-naming measurement converted to nanoseconds, if it is one.
-
-    ``None`` for anything that is not a length, INCLUDING a key that says
-    "duration" but carries a suffix naming another dimension (see the note
-    above the tables): a measurement the bars label "45 %" must not also
-    claim the episode ran for 45 seconds.
-    """
-    if _DURATION_KEY_TOKEN not in key.lower() or not math.isfinite(value) or value <= 0:
+def _duration_nanoseconds(measurement: TimelineMeasurement) -> float | None:
+    if "duration" not in measurement.key.lower() or measurement.value <= 0:
         return None
-    key_suffix = _measurement_key_suffix(key)
-    unit_scale = _NANOSECONDS_PER_DURATION_UNIT.get(key_suffix)
-    if unit_scale is not None:
-        return value * unit_scale
-    if key_suffix in _UNIT_BY_KEY_SUFFIX:
-        return None
-    return value * _DEFAULT_DURATION_UNIT_NANOSECONDS
+    # Unknown duration units default to seconds. A known non-time unit rules out a duration.
+    scale = _NANOSECONDS_PER_DURATION_UNIT.get(measurement.unit or "s")
+    return measurement.value * scale if scale is not None else None
 
 
 def _interval_kind(label: str | None, check_name: str | None) -> str:
@@ -904,7 +790,7 @@ def query_episode_timeline(
         [episode_id],
     ).fetchall()
     numeric_measurements = [
-        (str(key), float(value))
+        TimelineMeasurement(key=str(key), value=float(value), unit=_measurement_unit(str(key)))
         for key, value in measurement_rows
         # NaN/inf poison a bar chart exactly as they poison JSON: drop them.
         if isinstance(value, int | float) and math.isfinite(float(value))
@@ -912,14 +798,14 @@ def query_episode_timeline(
 
     interval_starts = [row.start_ns for row in interval_rows if row.start_ns is not None]
     interval_ends = [row.end_ns for row in interval_rows if row.end_ns is not None]
-    # Several duration-ish measurements: the largest wins, because the span
-    # must contain every interval AND every claimed duration.
-    claimed_durations_ns = [
-        duration_ns
-        for key, value in numeric_measurements
-        if (duration_ns := _duration_nanoseconds(key, value)) is not None
-    ]
-    longest_claimed_duration_ns = max(claimed_durations_ns) if claimed_durations_ns else None
+    longest_claimed_duration_ns = max(
+        (
+            duration
+            for measurement in numeric_measurements
+            if (duration := _duration_nanoseconds(measurement)) is not None
+        ),
+        default=None,
+    )
 
     start_ns: int | None = None
     end_ns: int | None = None
@@ -963,10 +849,5 @@ def query_episode_timeline(
             )
             for row in interval_rows
         ],
-        measurements=[
-            TimelineMeasurement(
-                key=key, value=value, unit=_UNIT_BY_KEY_SUFFIX.get(_measurement_key_suffix(key))
-            )
-            for key, value in numeric_measurements
-        ],
+        measurements=numeric_measurements,
     )

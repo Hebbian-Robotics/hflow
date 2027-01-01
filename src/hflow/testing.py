@@ -1,36 +1,7 @@
-"""Synthesize a small, fully redistributable input episode for tests and demos.
+"""Generate deterministic ROS 2 inputs with optional camera and joint faults.
 
-Produces an *input-shaped* MCAP (what a robot would record): default
-chunking, ROS 2 CDR channels -- deliberately NOT canonical, so it exercises
-the transform. Contents:
-
-- One ``sensor_msgs/msg/JointState`` channel (``/joint_states``) at
-  ``joint_hz``: per-joint sine waves with a deterministic discontinuity
-  injected at ``joint_jump_at_s`` (exercises the joint check).
-- One ``sensor_msgs/msg/CompressedImage`` JPEG channel per camera at
-  ``image_hz`` (topics ``/<name>/compressed``), frames generated with ffmpeg
-  test sources (a different pattern per camera). The first camera gets a
-  black segment (exercises the blackout instrument) and a +3 ms timestamp
-  offset segment (exercises the timestamp check).
-- An ``episode/v1`` Metadata record (task, operator, success,
-  robot_software_version) and one small ``calibration.json`` Attachment
-  (exercise metadata/attachment passthrough).
-
-Implementation notes:
-
-- Written with the stock ``mcap.writer.Writer`` (this module must not depend
-  on the canonical writer -- the fixture is its test input, and input files
-  come from arbitrary recorders).
-- CDR payloads are hand-encoded (little-endian XCDR1: 4-byte encapsulation
-  header ``00 01 00 00``, 4/8-byte alignment relative to the byte after the
-  header, strings length-prefixed and NUL-terminated, sequences
-  count-prefixed). Correctness is pinned by round-trip decoding with
-  ``mcap_ros2.decoder`` in tests.
-- Schema records carry rosbag2-style concatenated message definitions
-  (``ros2msg`` encoding, dependencies separated by ``===`` lines with
-  ``MSG: pkg/msg/Type`` headers) so any ROS 2-aware reader decodes them.
-- Everything is deterministic: fixed ``start_time_ns``, seeded noise, no
-  wall-clock reads.
+Use the stock MCAP writer so fixtures exercise the canonical transform
+independently. Joint states use hebbian-mcap and images use XCDR1.
 """
 
 import errno
@@ -59,8 +30,6 @@ JOINT_STATES_TOPIC = "/joint_states"
 JOINT_STATE_SCHEMA_NAME = "sensor_msgs/msg/JointState"
 COMPRESSED_IMAGE_SCHEMA_NAME = "sensor_msgs/msg/CompressedImage"
 
-# Joint sine parameters: position_j(t) = 0.5 * sin(2*pi*f_j*t + phase_j), with
-# f_j spread linearly over [0.2, 0.5] Hz and phases drawn from the seed.
 JOINT_SINE_AMPLITUDE_RAD = 0.5
 JOINT_SINE_MIN_FREQUENCY_HZ = 0.2
 JOINT_SINE_MAX_FREQUENCY_HZ = 0.5
@@ -281,7 +250,7 @@ def _render_camera_frames(
     return [frame_path.read_bytes() for frame_path in frame_paths]
 
 
-def _render_black_frame(spec: SyntheticEpisodeSpec, work_dir: Path) -> bytes:
+def _render_black_frame(spec: SyntheticEpisodeSpec | VideoEpisodeSpec, work_dir: Path) -> bytes:
     black_frame_path = work_dir / "black.jpg"
     _run_ffmpeg(
         [
@@ -411,12 +380,7 @@ def _validate_synthetic_episode_spec(spec: "SyntheticEpisodeSpec") -> None:
         segment = getattr(spec, segment_name)
         if segment is None:
             continue
-        # A segment still holding its class default is exempt when it runs past
-        # a shortened duration. The defaults are sized for duration_s=8.0, and
-        # most callers shorten the episode without clearing them, so enforcing
-        # this on defaults refuses specs that have always worked: removing this
-        # branch fails 78 tests and errors 112 more. An explicitly chosen
-        # segment is checked, which is the case the caller can act on.
+        # Shorter recordings may truncate the built-in fault schedule.
         default = SyntheticEpisodeSpec.__dataclass_fields__[segment_name].default
         if segment == default and segment[1] > spec.duration_s:
             continue
@@ -486,28 +450,6 @@ def _render_source_video_frames(
     return [frame_path.read_bytes() for frame_path in frame_paths]
 
 
-def _render_video_black_frame(spec: VideoEpisodeSpec, work_dir: Path) -> bytes:
-    black_frame_path = work_dir / "video_black.jpg"
-    _run_ffmpeg(
-        [
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=black:size={spec.image_width}x{spec.image_height}",
-            "-frames:v",
-            "1",
-            "-pix_fmt",
-            "yuvj420p",
-            "-c:v",
-            "mjpeg",
-            "-q:v",
-            "5",
-            str(black_frame_path),
-        ]
-    )
-    return black_frame_path.read_bytes()
-
-
 def _build_video_camera_messages(
     source_video_path: Path,
     spec: VideoEpisodeSpec,
@@ -515,7 +457,7 @@ def _build_video_camera_messages(
 ) -> list[tuple[int, bytes]]:
     frame_jpegs = _render_source_video_frames(source_video_path, spec, work_dir)
     black_frame_jpeg = (
-        _render_video_black_frame(spec, work_dir) if spec.black_segment is not None else None
+        _render_black_frame(spec, work_dir) if spec.black_segment is not None else None
     )
     frozen_frame_jpeg: bytes | None = None
     if spec.freeze_segment is not None:
@@ -644,10 +586,7 @@ def _build_joint_messages(spec: SyntheticEpisodeSpec) -> list[tuple[int, bytes]]
     freeze_segment = spec.joint_freeze_segment
     for message_index in range(message_count):
         time_s = message_index / spec.joint_hz
-        # A frozen publisher re-sends the sample it last computed, so every
-        # message inside the segment is evaluated at the segment's start --
-        # including the jump, or a jump landing mid-freeze would make the
-        # repeats inexact and stop being a freeze at all.
+        # A jump during a freeze must not change a repeated sample.
         sampled_time_s = (
             freeze_segment[0]
             if freeze_segment is not None and _time_is_in_segment(time_s, freeze_segment)

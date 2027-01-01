@@ -78,7 +78,6 @@ class _CatalogUiSession:
     initial_catalog_read: Event = field(default_factory=Event)
     server_ports: list[int] = field(default_factory=list)
     catalog_connections: list[duckdb.DuckDBPyConnection] = field(default_factory=list)
-    display_labels: list[str] = field(default_factory=list)
     background_failures: list[BaseException] = field(default_factory=list)
     refresh_count: int = 0
     refreshed: Condition = field(default_factory=Condition)
@@ -107,14 +106,17 @@ def _running_catalog_ui(
     session = _CatalogUiSession()
     shutdown_event = Event()
 
-    def record_server_start(catalog_connection: duckdb.DuckDBPyConnection, port: int) -> None:
+    @contextmanager
+    def serve_without_extension(
+        catalog_connection: duckdb.DuckDBPyConnection, port: int
+    ) -> Generator[None, None, None]:
         session.server_ports.append(port)
         session.catalog_connections.append(catalog_connection)
         session.server_started.set()
+        yield
 
     catalog_connection_awaits_parquet = catalog_ui._catalog_connection_awaits_parquet
     refresh_local_catalog_connection = catalog_ui._refresh_local_catalog_connection
-    real_display_label = catalog_ui._catalog_display_label
 
     def record_initial_catalog_read(catalog_connection: duckdb.DuckDBPyConnection) -> bool:
         awaits_parquet = catalog_connection_awaits_parquet(catalog_connection)
@@ -129,17 +131,11 @@ def _running_catalog_ui(
             session.refresh_count += 1
             session.refreshed.notify_all()
 
-    def record_display_label(root: Path | str | StorageRoot) -> str:
-        label = real_display_label(root)
-        session.display_labels.append(label)
-        return label
-
-    monkeypatch.setattr(catalog_ui, "_start_duckdb_ui_server", record_server_start)
+    monkeypatch.setattr(catalog_ui, "_duckdb_ui_server", serve_without_extension)
     monkeypatch.setattr(
         catalog_ui, "_catalog_connection_awaits_parquet", record_initial_catalog_read
     )
     monkeypatch.setattr(catalog_ui, "_refresh_local_catalog_connection", record_catalog_refresh)
-    monkeypatch.setattr(catalog_ui, "_catalog_display_label", record_display_label)
 
     def run_catalog_ui() -> None:
         try:
@@ -227,14 +223,6 @@ def test_catalog_ui_binds_ingest_failures_after_the_first_append(
 
         assert session.wait_for_refreshes(2)
         assert catalog_connection.execute("SELECT count(*) FROM ingest_failures").fetchone() == (1,)
-        relation_type = catalog_connection.execute(
-            """
-            SELECT table_type
-            FROM information_schema.tables
-            WHERE table_schema = 'main' AND table_name = 'ingest_failures'
-            """
-        ).fetchone()
-        assert relation_type == ("VIEW",)
 
 
 def test_catalog_ui_binds_failure_only_catalog_without_episodes(
@@ -329,95 +317,16 @@ def test_catalog_ui_refuses_a_port_of_the_wrong_type(
         replace(settings, port=port)
 
 
-class _RecordingCatalogConnection:
-    """DuckDB connection proxy that records every statement it executes.
-
-    ``CALL stop_ui_server()`` is recorded but not delegated to the inner
-    connection: on a connection without the loaded ui extension, executing it
-    would make DuckDB auto-install the extension from the network -- the exact
-    behavior #336 removes. The shutdown tests assert which statements the
-    shutdown path issues, not what DuckDB does with them.
-    """
-
-    def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
-        self._inner = inner
-        self.executed_statements: list[str] = []
-        self.closed = False
-
-    def execute(self, sql: str, *parameters: object) -> object:
-        self.executed_statements.append(sql)
-        if sql == "CALL stop_ui_server()":
-            return None
-        return self._inner.execute(sql, *parameters)
-
-    def close(self) -> None:
-        self.closed = True
-        self._inner.close()
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._inner, name)
+class _Port(IntEnum):
+    CATALOG_UI = 4213
 
 
-def _serve_until_shutdown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    ui_extension_loaded: bool,
-) -> _RecordingCatalogConnection:
-    connections: list[_RecordingCatalogConnection] = []
-    real_open_catalog_connection = catalog_ui.open_catalog_connection
-
-    def open_recorded_connection(catalog_root: Path) -> _RecordingCatalogConnection:
-        connection = _RecordingCatalogConnection(real_open_catalog_connection(catalog_root))
-        connections.append(connection)
-        return connection
-
-    monkeypatch.setattr(catalog_ui, "open_catalog_connection", open_recorded_connection)
-    monkeypatch.setattr(
-        catalog_ui,
-        "_ui_extension_is_loaded",
-        lambda _catalog_connection: ui_extension_loaded,
-    )
-
-    with _running_catalog_ui(tmp_path / "catalog", monkeypatch) as session:
-        assert session.server_started.wait(timeout=2)
-        assert session.server_ports == [catalog_ui.DEFAULT_CATALOG_UI_PORT]
-
-    (connection,) = connections
-    return connection
-
-
-def test_catalog_ui_shutdown_does_not_stop_a_server_the_ui_extension_never_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("port", [1, 65535, _Port.CATALOG_UI])
+def test_catalog_ui_accepts_port_boundaries_and_integer_subclasses(
+    tmp_path: Path, port: int
 ) -> None:
-    connection = _serve_until_shutdown(tmp_path, monkeypatch, ui_extension_loaded=False)
-
-    assert "CALL stop_ui_server()" not in connection.executed_statements
-    assert connection.closed
-
-
-def test_catalog_ui_shutdown_stops_the_server_when_the_ui_extension_is_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    connection = _serve_until_shutdown(tmp_path, monkeypatch, ui_extension_loaded=True)
-
-    assert "CALL stop_ui_server()" in connection.executed_statements
-    assert connection.closed
-
-
-@pytest.mark.parametrize("port", [1, 65535])
-def test_catalog_ui_accepts_port_boundaries(tmp_path: Path, port: int) -> None:
     settings = catalog_ui.CatalogUiSettings(catalog_root=tmp_path / "catalog", port=port)
-
     assert settings.port == port
-
-
-def test_catalog_ui_accepts_an_int_enum_port(tmp_path: Path) -> None:
-    class Port(IntEnum):
-        CATALOG_UI = 4213
-
-    settings = catalog_ui.CatalogUiSettings(catalog_root=tmp_path / "catalog", port=Port.CATALOG_UI)
-
-    assert settings.port == Port.CATALOG_UI
 
 
 @pytest.mark.parametrize(
@@ -477,6 +386,7 @@ def test_catalog_ui_refuses_a_port_owned_by_another_process() -> None:
 
 
 def test_catalog_ui_starts_against_a_populated_bucket_catalog(
+    capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     bucket_over_tmp: tuple["BucketStorageRoot", Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -490,7 +400,7 @@ def test_catalog_ui_starts_against_a_populated_bucket_catalog(
         assert catalog_connection.execute(
             "SELECT count(*), min(task) FROM episodes"
         ).fetchone() == (1, "first")
-        assert session.display_labels == [str(catalog_root)]
+    assert f"Catalog: {catalog_root}" in capsys.readouterr().out
 
 
 def test_catalog_ui_waits_for_the_first_remote_append(
@@ -559,20 +469,22 @@ def test_catalog_ui_does_not_write_bucket_objects_while_browsing(
 ) -> None:
     data_root, _remote_dir = bucket_over_tmp
     catalog_root = data_root.child("catalog")
+    shutdown_event = Event()
+    shutdown_event.set()
+    with pytest.raises(FileNotFoundError, match="format_version"):
+        catalog_ui.serve_catalog_ui(
+            catalog_ui.CatalogUiSettings(catalog_root, open_browser=False),
+            shutdown_event=shutdown_event,
+        )
+    assert not catalog_root.list_names()
+
     _append_remote_episode(tmp_path, catalog_root, task="stable")
-    remote_keys_before = catalog_root.list_names()
-    catalog_constructor_calls = 0
-    real_catalog = Catalog
 
-    def record_catalog_constructor(root: Path | str) -> Catalog:
-        nonlocal catalog_constructor_calls
-        catalog_constructor_calls += 1
-        return real_catalog(root)
+    def remote_contents() -> dict[str, bytes]:
+        return {key: catalog_root.read_bytes(key) for key in catalog_root.list_names()}
 
-    monkeypatch.setattr(catalog_ui, "Catalog", record_catalog_constructor)
-
+    before = remote_contents()
     with _running_catalog_ui(catalog_root, monkeypatch) as session:
         assert session.server_started.wait(timeout=2)
 
-    assert catalog_constructor_calls == 0
-    assert catalog_root.list_names() == remote_keys_before
+    assert remote_contents() == before

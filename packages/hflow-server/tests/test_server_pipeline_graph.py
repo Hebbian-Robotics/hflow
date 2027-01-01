@@ -6,12 +6,15 @@ pipeline graph is pure description, and its only runtime input is whether a
 bundle is ADDRESSED.
 """
 
+import asyncio
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 from hflow_server import ServerSettings, create_app
 
+from hflow import import_pipeline_application
 from hflow.steps import RUN_PROFILES, Stage
+from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
 # Mixed tiers on purpose: `cheap_check` declares no requirements (tier 1),
 # while `needs_channel`, `needs_endpoint`, and `rich_caption` declare them --
@@ -90,6 +93,14 @@ def test_graph_with_neither_runtime_nor_pipeline_is_explicit_not_an_error(
     assert all(stage["user_steps"] == [] for stage in payload["stages"])
     assert payload["quarantine_gate"] is None
     assert "Traceback" not in response.text
+    titles = {stage["stage"]: stage["title"] for stage in payload["stages"]}
+    assert titles == {
+        "sync": "Transform & sync",
+        "meta": "Metadata",
+        "labels": "Labels & artifacts",
+        "media": "Media",
+    }
+    assert all(stage["description"] for stage in payload["stages"])
 
 
 def test_graph_without_a_runtime_uses_the_pipeline_name_as_a_display_only_id(
@@ -229,56 +240,15 @@ def test_graph_user_step_tiers_match_the_app_ordering(
     assert stages_by_name["sync"]["user_steps"] == []
     assert stages_by_name["media"]["user_steps"] == []
 
-
-def test_graph_tier_derivation_matches_the_engines_own_ordering(
-    runtime_free_cwd: Path, tmp_path: Path, unbuilt_assets_dir: Path
-) -> None:
-    """The payload's order IS App._ordered_checks' order, not a lookalike."""
-    from hflow import import_pipeline_application
-
-    pipeline_file = _written_pipeline_file(tmp_path, TIERED_PIPELINE_SOURCE)
-    data_root = tmp_path / "bare-root"
-    data_root.mkdir()
-    payload = (
-        _client_over(data_root, unbuilt_assets_dir, pipeline=str(pipeline_file))
-        .get("/api/v1/pipeline/graph")
-        .json()
-    )
     application = import_pipeline_application(str(pipeline_file))
-    stages_by_name = {stage["stage"]: stage for stage in payload["stages"]}
-    assert [step["name"] for step in stages_by_name["meta"]["user_steps"]] == [
-        registered.name for registered in application._ordered_checks()
+    source = synthesize_episode(
+        tmp_path / "source.mcap", SyntheticEpisodeSpec(duration_s=1, cameras=())
+    )
+    report = asyncio.run(application.test(source, output_dir=tmp_path / "out", verbose=False))
+    assert [run.check.name for run in report.checks] == [step["name"] for step in meta_steps]
+    assert [run.enrichment.name for run in report.enrichments] == [
+        step["name"] for step in labels_steps
     ]
-    assert [step["name"] for step in stages_by_name["labels"]["user_steps"]] == [
-        registered.name for registered in application._ordered_enrichments()
-    ]
-
-
-def test_the_pipeline_page_and_the_graph_describe_one_pipeline_the_same_way(
-    runtime_free_cwd: Path, tmp_path: Path, unbuilt_assets_dir: Path
-) -> None:
-    """Steps are served in EXECUTION order, not registration order.
-
-    The graph is the one owner of stage grouping (the pipeline page serves no
-    lanes), so this pins the property that owner must hold: the cheap tier
-    runs first. The fixture registers its tier-2 checks FIRST, so an endpoint
-    that echoed registration order would fail here.
-    """
-    pipeline_file = _written_pipeline_file(tmp_path, TIERED_PIPELINE_SOURCE)
-    data_root = tmp_path / "bare-root"
-    data_root.mkdir()
-    client = _client_over(data_root, unbuilt_assets_dir, pipeline=str(pipeline_file))
-    graph_steps_by_stage = {
-        stage["stage"]: stage["user_steps"]
-        for stage in client.get("/api/v1/pipeline/graph").json()["stages"]
-    }
-    meta_steps = graph_steps_by_stage["meta"]
-    assert [step["name"] for step in meta_steps] == [
-        "cheap_check",
-        "needs_channel",
-        "needs_endpoint",
-    ]
-    assert [step["tier"] for step in meta_steps] == [1, 2, 2]
 
 
 def test_graph_quarantine_gate_lists_exactly_the_critical_checks(
@@ -349,19 +319,3 @@ def speed(episode):
     summary = sync_stage["engine_steps"][0]["summary"]
     assert "transform override" in summary
     assert "1 registered derived channel" in summary
-
-
-def test_graph_serves_the_stage_display_copy(
-    runtime_free_cwd: Path, tmp_path: Path, unbuilt_assets_dir: Path
-) -> None:
-    data_root = tmp_path / "bare-root"
-    data_root.mkdir()
-    payload = _client_over(data_root, unbuilt_assets_dir).get("/api/v1/pipeline/graph").json()
-    titles = {stage["stage"]: stage["title"] for stage in payload["stages"]}
-    assert titles == {
-        "sync": "Transform & sync",
-        "meta": "Metadata",
-        "labels": "Labels & artifacts",
-        "media": "Media",
-    }
-    assert all(stage["description"] for stage in payload["stages"])

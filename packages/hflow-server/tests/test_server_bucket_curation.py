@@ -90,8 +90,6 @@ def test_bucket_curation_persists_queries_and_pins_but_cannot_serve_bytes(
             entry["manifest_path"]
         )
 
-        # Assert the changed flag after the actual writes, so mutation proof
-        # establishes the original routes work even when config denies support.
         config = restarted.get("/api/v1/config")
         assert config.status_code == 200
         assert config.json()["capabilities"]["catalog"] is True
@@ -128,6 +126,7 @@ def test_curation_storage_support_is_separate_from_catalog_readiness(
         manifests = client.get("/api/v1/manifests").json()["manifests"]
         assert len(manifests) == (1 if catalog_state == "empty" else 0)
         config = client.get("/api/v1/config").json()
+        assert config["data_root"] == data_root
         assert config["capabilities"]["catalog"] is (catalog_state == "empty")
         assert config["capabilities"]["media"] is (backend == "local")
         assert config["capabilities"]["curation"] is True

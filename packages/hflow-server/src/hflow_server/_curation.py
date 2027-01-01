@@ -43,11 +43,7 @@ from hflow_server._contract import (
 )
 from hflow_server._settings import ServerSettings, refuse_when_read_only
 
-# BROWSING ORDER only, never membership: which relations exist is
-# hflow.open_catalog_connection's fact, read live off information_schema (see
-# _browsable_relations), so a view the SDK adds or renames shows up here
-# instead of 404ing from the summary route or 500ing on a DESCRIBE. A
-# relation missing from this tuple simply sorts after the familiar ones.
+# New relations discovered in information_schema follow the familiar ones.
 CATALOG_TABLE_BROWSING_ORDER = (
     "episodes",
     "episodes_latest",
@@ -67,15 +63,9 @@ CATALOG_TABLE_BROWSING_ORDER = (
 
 _TIMESTAMPTZ_TYPE = "TIMESTAMP WITH TIME ZONE"
 
-# What a read-only launch refuses on this router; the sentence around it (and
-# the 403) belongs to _settings.refuse_when_read_only.
 _STUDIO_WRITE_ACTIONS = "pinning manifests and editing saved queries are"
 
-# Upper bounds on everything that can be persisted into the sidecar (which is
-# fully re-read and re-serialized on every list request): a name, a
-# description, one SQL body, and the number of stored entries. Generous for
-# real use, but they make the one file this server writes outside manifests/
-# bounded instead of unbounded.
+# Each request loads the entire sidecar, so bound both entry counts and text sizes.
 _MAX_NAME_LENGTH = 200
 _MAX_DESCRIPTION_LENGTH = 2000
 _MAX_SQL_LENGTH = 100_000
@@ -280,11 +270,7 @@ def run_preview(
     )
     count_row = connection.execute(f"SELECT count(*) FROM ({user_sql})").fetchone()
     row_count = int(count_row[0]) if count_row is not None else 0
-    # SUMMARIZE over the SAME timestamp-replaced projection the rows use: the
-    # constrained connection cannot SET TimeZone (locked at open), so a bare
-    # SUMMARIZE would stringify TIMESTAMPTZ min/max/quartiles in the host's
-    # timezone -- inconsistent with (and a different calendar day from) the
-    # UTC ISO text the preview rows already carry.
+    # Summarize the UTC projection so bounds match the displayed rows in every host zone.
     column_stats = (
         _catalog.fetched_json_safe_rows(
             connection.execute(f"SUMMARIZE {select_head} FROM ({user_sql})")
@@ -298,10 +284,7 @@ def run_preview(
         row_count=row_count,
         truncated=row_count > len(rows),
         column_stats=column_stats,
-        # The LOGICAL wrapper, deliberately without select_head's REPLACE: the
-        # timestamp rendering is how these rows are transported, not part of
-        # the query a user wrote, so what is served stays copy-pastable -- the
-        # same split (and the same wording) _catalog's episode listing makes.
+        # Keep the display SQL free of transport-only timestamp conversions.
         sql=f"SELECT * FROM ({user_sql}) LIMIT {limit}",
     )
 
@@ -322,11 +305,7 @@ def _coverage_entries(report: CurationReport) -> list[CheckCoverageEntry]:
 def create_curation_router(settings: ServerSettings) -> APIRouter:
     """Every curation-studio route, closed over one launch's settings."""
     router = APIRouter(prefix="/api/v1")
-    # FastAPI runs these sync endpoints on a threadpool, so two overlapping
-    # writes (double-submit, two tabs) would both read the same base sidecar
-    # and the later store would silently drop the earlier's entry. One
-    # process-wide lock serializes the whole load->modify->store of every
-    # mutating route -- sufficient for the single-server design.
+    # Serialize read-modify-write across concurrent requests in this server.
     sidecar_write_lock = threading.Lock()
 
     def loaded_sidecar_state() -> _sidecar.SidecarState:
@@ -368,10 +347,7 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
         refuse_when_read_only(settings, disabled_actions=_STUDIO_WRITE_ACTIONS)
         user_sql = _single_select_or_refuse(request.sql)
         with sidecar_write_lock:
-            # Load (and thereby validate) the sidecar BEFORE writing the
-            # manifest, so a corrupt registry never strands an unregistered
-            # manifest file. The whole load->curate->store runs under the lock
-            # so a concurrent write cannot drop this pin's acknowledged entry.
+            # Validate the registry before publishing a manifest.
             state = loaded_sidecar_state()
             if len(state.manifests) >= _MAX_PINNED_MANIFESTS:
                 raise HTTPException(
@@ -567,10 +543,6 @@ def create_curation_router(settings: ServerSettings) -> APIRouter:
     @router.get("/catalog/tables/{table_name}/summary")
     def read_catalog_table_summary(table_name: str) -> CatalogTableSummaryResponse:
         with _connections.opened_workspace_connection_or_refuse(settings.data_root) as connection:
-            # Identifier-validated against the relations this connection
-            # actually registered: anything else -- including SQL-shaped names
-            # -- is simply an unknown table, and nothing unvalidated ever
-            # reaches the interpolations below.
             browsable = _browsable_relations(connection)
             if table_name not in browsable:
                 raise HTTPException(

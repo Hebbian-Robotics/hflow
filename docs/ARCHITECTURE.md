@@ -35,7 +35,8 @@ the CLI runs the stages in-process.
 
 **MCAP is the pipeline input boundary.** See the [format guide](./FORMAT.md)
 for supported recordings. Other sources can enter through the
-[LeRobot Dataset v3 importer](./how-to/import-lerobot-v3.md) or a
+[LeRobot Dataset v3 importer](./how-to/import-lerobot-v3.md), the
+[local video importer](./how-to/run-embedded-workers.md#import-a-video-before-processing) or a
 [converter](./how-to/write-a-converter.md).
 
 ## The episode container: canonical MCAP
@@ -103,25 +104,19 @@ The built-in transform preserves state samples at their source rates.
 `TransformConfig` controls video encoding, topic groups, and chunking.
 To align signals on a common grid, call `hflow.to_grid` in an `@app.derive`
 function. The transform writes its result as a new, versioned channel.
-Grid points are anchored to the Unix epoch. For fractional nanosecond
-steps, HFlow rounds each point to the nearest nanosecond, breaking ties
-toward the even timestamp. NumPy computes the grid in blocks, resetting
-the fractional phase from the exact step at each boundary. Steps outside
-the integer range use exact fractions directly. Linear interpolation uses
-local time offsets to keep adjacent nanoseconds distinct. Quaternion interpolation
-(`policy="slerp"`) aligns signs before interpolating along the shortest arc.
+The [resampler](../src/hflow/resample.py) anchors grid points to the Unix
+epoch and rounds to the nearest nanosecond with ties to even. Choose
+`policy="slerp"` for shortest-arc quaternion interpolation.
 
 An `@app.transform` override supplies any derived channels itself when
 calling `hflow.write_canonical_episode`.
 
 Canonicalization needs the final payload sizes to choose topic groups
-and chunk targets. Each output has a 96 MiB budget for staged payloads,
-including 32 MiB reserved for messages of 1 KiB or less. Excess payloads
-go to a temporary file beside the output. HFlow buffers writes in 1 MiB
-blocks and flushes before reading data that may still be buffered.
-Message headers still scale
-with the number of messages. Reader batches, writer chunks and the encoded
-H.264 output of one camera also contribute to peak memory.
+and chunk targets. The [transform](../src/hflow/transform.py) reserves
+some of its memory budget for small messages and spills excess payloads
+to disk. Headers still scale with message count. Reader batches, writer
+chunks and the encoded H.264 output of one camera also contribute to peak
+memory.
 
 Allow local space for the canonical file and the staged payloads, which
 can approach the total uncompressed message size. For JPEG or PNG input,
@@ -143,24 +138,15 @@ interval staggers batch starts deterministically to spread out worker load.
 
 ### Deployment modes
 
-Airflow runs separately from the SDK. HFlow supports two deployment modes.
+Use `await app.test(episode)` during development. It uses the same
+`App.process()` operation as the DAG and leaves the catalog untouched unless
+you pass `record=True`.
 
-1. **Docker mode (default).** `hflow up` renders a Compose bundle: Airflow 3.x services + Postgres on LocalExecutor (apiserver, scheduler, dag-processor, triggerer; no separate worker container). The data root is a host directory mounted into the containers, or an object-store prefix (`s3://`, `gs://`, Azure) with a worker-local mirror (see [the runtime guide](./RUNTIME.md)). The SDK generates a private DAG-bundle directory (Airflow 3's `dag_bundle_config_list`) and pre-sets the configuration that traps newcomers (`dags_are_paused_at_creation=False`, examples off, object-storage-backed XCom so large accidental returns never hit the metadata DB).
-2. **Bring-your-own Airflow.** `hflow deploy` emits the same DAG bundle as plain files plus a light runtime package for an existing deployment (Astronomer, MWAA, Cloud Composer, self-managed); the data root is either an absolute filesystem path visible on every worker or an object-store prefix (`s3://`, `gs://`, Azure). Bucket roots use an obstore-backed local mirror, so media processing still receives ordinary local files while durable publication stays store-native.
-
-**Dependency isolation.** Compose builds the [task environment](./RUNTIME.md#what-up-builds-anatomy-of-the-bundle)
-with uv in a shared Docker volume. Under LocalExecutor the scheduler runs
-your steps in this separate Python environment so pipeline dependencies
-can differ from Airflow's pins.
-
-**Dev loop.** `await app.test(episode)` runs one episode in-process using the
-same `App.process()` operation as the DAG. It leaves the catalog untouched
-unless you pass `record=True`. Use `app.run()` to start the Compose runtime.
-
-**Observability is Airflow's own UI**, exposed on localhost in Compose mode.
-It shows per-step status, logs, retries, and reruns. The SDK adds plain-language
-diagnostics for embedder-specific traps (`hflow status`); it does not replace
-the UI.
+For scheduled runs, choose [Docker Compose](./RUNTIME.md#what-up-builds-anatomy-of-the-bundle)
+with `hflow up` or [an existing Airflow deployment](./RUNTIME.md#bring-your-own-airflow-hflow-deploy)
+with `hflow deploy`. Compose isolates task dependencies from Airflow's pins
+in a separate Python environment. Monitor tasks, logs and retries in Airflow
+and use [`hflow status`](./RUNTIME.md#status-diagnostics) for runtime diagnostics.
 
 ### Data passing
 
@@ -172,16 +158,15 @@ Quality checks read the canonical episode. Their outcomes stay queryable at
 curation time, so the corpus owner can filter by run status, camera
 blackouts, or joint discontinuities.
 
-HFlow's answer is a three-layer model, grounded in published curation research:
+**Evidence.** Checks return measurements, timestamped observations, intervals
+and tags. A quality heuristic can invert on real defects. For example,
+[Voxel51's audit](https://voxel51.com/blog/robot-data-quality-scoring) found
+that an early gripper release scored better on smoothness than clean demos.
+Recording evidence lets teams revisit a decision without rerunning checks.
 
-**Layer 1: checks output evidence, not verdicts.** A check returns episode measurements, timestamped observations, time intervals, and optional tags; everything lands in the catalog regardless of pass/fail. Rationale: the same stored evidence supports different policies without rerunning media processing, and quality heuristics are known to *invert* on real defects ([Voxel51's audit](https://voxel51.com/blog/robot-data-quality-scoring) found smoothness metrics scoring an early-gripper-release defect *better* than clean demos). A hardcoded verdict bakes the wrong call into the corpus; recorded evidence lets you re-decide with a query.
-
-**Layer 2. Checks can return a verdict or use a gate.** A pipeline can
-attach a `Gate` at registration to apply thresholds to a check's measurements.
-HFlow applies recommended thresholds such as
-`hflow.checks.RECOMMENDED_CAMERA_INTEGRITY` only when the pipeline selects them.
-Evaluating the gate after the check returns preserves the measurements even
-when a threshold refers to a missing key.
+**Policy.** Checks can return a verdict or use a [gate](./how-to/enable-built-in-checks.md#gate-on-one).
+The runner evaluates a gate after the check returns, preserving evidence
+even when a threshold refers to a missing key.
 
 A failed threshold rejects the result. If no threshold fails but one cannot
 be evaluated, the gate abstains and records `gate-unevaluated:<pattern>`.
@@ -194,43 +179,24 @@ A noncritical failure records `failed:<check>` and processing continues.
 An exception counts as an execution error and can fail the run. See
 [check ordering and coverage](./CATALOG.md#coverage-denominators).
 
-**Layer 3: curation is SQL over everything layer 1 recorded.** Measurements are catalog columns; a curation query emits `manifest.parquet`. Every measurement row carries the check's explicit, pipeline-owned version, so an author can bump a changed check, append new-version rows, and let curation pin exactly which versions are comparable. Versions are opaque identifiers, so pins use equality or set membership, never ordered ranges. `hflow stale` (`hflow.stale_episodes`) lists exactly which sources' latest runs predate the current pipeline or format versions, ready to pipe back into `hflow ingest` for selective reprocessing.
-
-Dataset-level reporting includes **coverage denominators** (which checks ran on what fraction of episodes) because a statistic over half a delivery must not look like a statistic over all of it.
+**Curation.** A SQL query selects episodes for a Parquet manifest.
+Pin comparable check versions by equality or set membership. Versions are
+opaque identifiers. Use [`hflow stale`](./CATALOG.md#finding-stale-episodes-to-reprocess)
+to find sources whose latest pipeline or format version differs from the
+target. Check [coverage](./CATALOG.md#coverage-denominators) before drawing
+conclusions from a measurement that ran on only part of the corpus.
 
 ### The check library and the porting story
 
-Porting existing QC code is the primary onboarding story:
-
-```python
-from your_existing_qc import check_joint_smoothness  # untouched
-
-
-@app.check(version="1")
-async def joint_smoothness(ep: hflow.Episode) -> hflow.CheckResult:
-    from hflow.asyncio_utils import run_blocking
-
-    channel = await run_blocking(ep.channel, "/joint_states")
-    joints = await run_blocking(channel.to_numpy)  # extract
-    result = await run_blocking(check_joint_smoothness, joints, rate_hz=100)  # unchanged
-    return hflow.CheckResult(measurements=result)  # record
-```
-
-The [porting guide](./PORTING.md) covers arrays, tables, MP4 paths, JPEG
-frames and metadata. Use `ep.iter_decoded_batches(topics=...)` for
-incremental multi-topic decoding. Any MCAP library can read `ep.path`.
+The [quickstart](../examples/quickstart.py) adapts a joint velocity calculation
+to an async check. See the [porting guide](./PORTING.md) for arrays, tables,
+MP4 paths, JPEG frames and metadata. Use `ep.iter_decoded_batches(topics=...)`
+for incremental multi-topic decoding. Any MCAP library can read `ep.path`.
 
 [Built-in checks](./how-to/enable-built-in-checks.md#what-each-one-measures)
 record evidence under [distinct measurement keys](./CATALOG.md#naming-measurement-keys).
-For example, `camera_frame_stats` measures every decoded frame. When only
-automatic checks run, FFmpeg detects black frames and freezes and streams
-the luma plane to NumPy. When a full default run also needs contact
-sheets, the same decoder supplies the JPEG samples. Direct calls and
-runs with custom steps use the full FFmpeg graph so
-`camera_signal_quality` can share the decode. See
-[frame statistics](./VIDEO_PRIMITIVES.md#frame-statistics) for cache and
-fallback behavior. `camera_stability` uses OpenCV from the `motion` extra
-to fit camera motion to tracked features.
+See [frame statistics](./VIDEO_PRIMITIVES.md#frame-statistics) for when
+checks and contact sheets can share a decode.
 
 Use [cohort statistics](./CATALOG.md#cohort-statistics) to compare
 durations and action rates across episodes. Group by `content_digest`

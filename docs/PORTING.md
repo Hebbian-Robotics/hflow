@@ -1,8 +1,9 @@
 # Add existing robotics quality checks to HFlow
 
-You already have a script that checks joint limits, or flags dark frames, or asks a VLM whether the gripper reached the towel. This page shows how to run it inside HFlow **without rewriting it**: your function stays untouched, and two or three of our lines extract the input it already expects and record what it returns.
-
-The accessor surface exists because robotics QC scripts consume a small set of input dialects: numpy arrays, an MP4 path, JPEG frames, a metadata dict. Each section below is one dialect: your original function first, then the wrapper.
+A check can wrap existing code that consumes a NumPy array, MP4 path,
+JPEG frames or a metadata dictionary. Start with the
+[runnable quickstart](../examples/quickstart.py) to see how a joint
+velocity calculation becomes a catalog measurement.
 
 ## Migrating synchronous pipelines
 
@@ -20,7 +21,10 @@ Progress callbacks run on the caller's loop and should be brief.
 For an existing blocking check, keep its implementation and adapt it explicitly:
 
 ```python
+import hflow
 from hflow.asyncio_utils import run_blocking
+
+app = hflow.App("my-pipeline")
 
 
 @app.check(version="1")
@@ -46,7 +50,10 @@ current one is scored. See
 
 ## The model: evidence, not verdicts
 
-A check returns `hflow.CheckResult`: **measurements** (episode summaries), **observations** (timestamped repeated evidence), **intervals** (labeled time spans), and **tags**. Every field is recorded regardless of pass or fail. Thresholds are not baked into the corpus, because quality heuristics are known to *invert* on real defects (smoothness metrics have scored an early-gripper-release defect *better* than clean demos); stored evidence lets you re-decide with a query, while a stored verdict bakes in the wrong call.
+A [`CheckResult`](#what-your-check-returns) preserves measurements,
+observations, intervals and tags even if the check fails. This lets you
+[revise thresholds in SQL](./CATALOG.md#worked-queries) without running
+the check again.
 
 A check can also return a boolean `verdict`. A `False` verdict on a check
 registered with `critical=True` tags the episode `quarantined:<check>`.
@@ -60,45 +67,24 @@ assigning a quality verdict.
 
 ## The pattern
 
-```python
-import hflow
-from your_existing_qc import your_function  # untouched
+Register a check with `@app.check(version="1")`. The
+[decorator](../src/hflow/app.py) uses the function name by default. Set
+`name=` to give the check a stable name across function renames.
+[Version the result contract](#what-your-check-returns) when you change
+what the check measures or how it gates an episode.
 
-app = hflow.App("my-pipeline")
-
-
-@app.check(version="1")
-async def my_check(ep: hflow.Episode) -> hflow.CheckResult:
-    inputs = await run_blocking(ep.<accessor>, ...)          # our line: extract the dialect
-    result = await run_blocking(your_function, inputs, ...)  # your line: unchanged
-    return hflow.CheckResult(measurements=result)  # our line: record
-```
-
-`@app.check(version="1")` takes a required `version=` plus `name=` (defaults to the function name), `critical=`, `requires={...}` (capability set, e.g. `{"gpu"}`), and `gate=` (a declarative accept policy the runner evaluates over what the check returned). The version is your compatibility promise: keep it when a refactor preserves the meaning of the results, and bump it when code, configuration, a gate, or a dependency changes that meaning. HFlow stores the value exactly as declared and never inspects the function to derive another identity. Checks that declare no resources run before checks that do, so cheap integrity checks gate expensive model calls. The deployment supplies the requested resources. HFlow does not route steps to a particular worker or GPU pool.
-
-Every step is called with exactly one argument, an `Episode`, so `@app.check(version="1")`, `@app.enrich(version="1")`, and `@app.derive("/topic", version="1")` refuse a function the runtime could never call: one with a required parameter beyond the episode, or with no positional slot to receive it. That refusal happens at registration, not once per episode, and the error shows the wrapper form to use instead. To pass configuration, bind it in a wrapper (`return await action_rate(ep, topics=[...])`) rather than adding a parameter.
+HFlow calls the function with one positional argument, an `Episode`.
+Bind other required arguments in the wrapper. Registration rejects
+incompatible signatures before processing begins. Checks without resource
+requirements run first, so cheap checks can gate expensive model calls.
+Declaring `requires={"gpu"}` leaves resource provisioning and worker
+placement to your deployment.
 
 ## Dialect 1: numpy arrays
 
-Your years-old script takes an `(N, joints)` array:
-
-```python
-# your_existing_qc.py -- untouched
-def check_joint_smoothness(joints: np.ndarray, rate_hz: float) -> dict[str, float]:
-    velocities = np.abs(np.diff(joints, axis=0)) * rate_hz
-    return {"max_velocity_rad_s": float(velocities.max())}
-```
-
-The wrapper:
-
-```python
-@app.check(version="1")
-async def joint_smoothness(ep: hflow.Episode) -> hflow.CheckResult:
-    channel = await run_blocking(ep.channel, "/joint_states")
-    joints = await run_blocking(channel.to_numpy)
-    result = await run_blocking(check_joint_smoothness, joints, rate_hz=100)
-    return hflow.CheckResult(measurements=result)
-```
+The [quickstart](../examples/quickstart.py) reads an `(N, joints)` array
+from `/joint_states` and passes it to `check_joint_smoothness`. The wrapper
+offloads both decoding and computation with `run_blocking`.
 
 `to_numpy()` prefers a numeric array named `position`, then a single
 numeric array, then a single numeric scalar. If several fields match at
@@ -156,13 +142,11 @@ decoding. The content digest includes timestamps. The media digest hashes
 the encoded frames and their lengths, so editing only the log times or
 the timestamps inside the camera messages leaves the media digest unchanged.
 
-`content_digest` processes up to 32 channels at a time in topic and
-channel-ID order. It reads unloaded telemetry together to avoid repeatedly
-decompressing shared chunks. Each staged channel spills to a temporary file
-in the episode work directory after 1 MiB. Allow space for the uncompressed
-telemetry plus 16 bytes per message. Cameras, ROS 2 JointState channels
-and already loaded channels go directly into the digest. If temporary
-storage is unavailable, HFlow retries the affected group one channel at a time.
+The [digest implementation](../src/hflow/_content_digest.py) groups
+unloaded telemetry channels to avoid repeatedly decompressing shared
+chunks. Allow temporary storage for the uncompressed telemetry plus
+16 bytes per message. If storage is unavailable, HFlow retries the affected
+group one channel at a time.
 
 `keyframe_interval` inspects the `data` field of each H.264 video message.
 It counts an IDR picture only when the message contains a single, delimited
@@ -171,21 +155,13 @@ frame total but cannot contribute a keyframe.
 
 ## Dialect 2: an MP4 path
 
-Your script takes a video file, via OpenCV or your own ffmpeg subprocess:
-
-```python
-# your_existing_qc.py -- untouched
-def measure_sharpness(video_path: str) -> dict[str, float]:
-    capture = cv2.VideoCapture(video_path)
-    ...
-```
-
-The wrapper:
+If your existing `measure_sharpness` function takes a video path, pass
+it a cached MP4.
 
 ```python
 @app.check(version="1")
 async def sharpness(ep: hflow.Episode) -> hflow.CheckResult:
-    mp4 = await run_blocking(ep.video, "wrist_cam")  # lossless remux of the in-band H.264, cached
+    mp4 = await run_blocking(ep.video, "wrist_cam")
     return hflow.CheckResult(measurements=await run_blocking(measure_sharpness, str(mp4)))
 ```
 
@@ -228,61 +204,33 @@ statistics = measure_video_frame_statistics(ep.video("wrist_cam"))
 
 ## Dialect 3: JPEG frames and your own VLM client
 
-There is deliberately no generic model-client abstraction. Most models behind OpenAI-compatible endpoints do not take video, so the honest unit in v1 is the frame: you declare the sampling rate, call your client, and own how per-frame answers aggregate into an episode-level answer. Any compatible endpoint works: hosted, or vLLM/Ollama you run yourself. HFlow does include named integrations for the published Build AI hand-visibility and active-manipulation methodology; see the [Build AI guide](./how-to/run-build-ai-evaluation.md).
-
-For a complete executable pipeline using OpenAI's Responses API and a
-timestamped contact sheet, use
-[Call an OpenAI vision endpoint from a step](./how-to/call-openai-vision.md).
-The lower-level example below uses Chat Completions because that interface is
-widely implemented by locally hosted OpenAI-compatible servers.
-
-Keep the full client configuration next to the check that consumes it. Include every result-affecting setting in the registered version contract:
+Choose the sampling rate, model, prompt and how per-frame responses
+become an episode measurement. Include those choices in your
+[version contract](#what-your-check-returns). For example, inside an
+async check you can sample one frame every two seconds.
 
 ```python
-import base64
-import os
-
-app = hflow.App("my-pipeline")
-model_base_url = os.environ.get("MODEL_BASE_URL", "http://localhost:8000/v1")
-
-
-@app.check(version="1", requires=("vision-model",))
-async def gripper_reached_target(ep: hflow.Episode) -> hflow.CheckResult:
-    from openai import AsyncOpenAI  # your client, your dependency
-
-    answers: list[bool] = []
-    sampled_frames = await run_blocking(ep.frames, "wrist_cam", fps=0.5)
-    async with AsyncOpenAI(base_url=model_base_url, api_key="not-needed-locally") as client:
-        for frame in sampled_frames:  # you declare the rate
-            image_b64 = base64.b64encode(await run_blocking(frame.path.read_bytes)).decode()
-            response = await client.chat.completions.create(
-                model="Qwen/Qwen2.5-VL-7B-Instruct",
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "Is the gripper touching the towel? yes/no"},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-                            },
-                        ],
-                    }
-                ],
-            )
-            answers.append("yes" in response.choices[0].message.content.lower())
-
-    reached_fraction = sum(answers) / len(answers)  # aggregation is yours
-    return hflow.CheckResult(measurements={"gripper_reached_fraction": reached_fraction})
+sampled_frames = await run_blocking(ep.frames, "wrist_cam", fps=0.5)
 ```
 
-Each `ExtractedFrame` carries its `path` and its `log_time_ns`, so a per-frame answer can become an interval, not just a ratio.
+Each frame has a JPEG `path` and a `log_time_ns` for timestamped evidence.
+Account for missing samples on damaged recordings before aggregating.
+When sending frames to a model, choose the example that fits your client.
+
+- [OpenAI Responses API](../examples/openai_vision/pipeline.py) sends
+  timestamped contact sheets inside a check. Follow the
+  [setup guide](./how-to/call-openai-vision.md) for credentials and usage.
+- [Chat Completions](../examples/score_source_windows.py) sends sampled
+  JPEGs to an OpenAI-compatible endpoint, including a local server. This
+  example works directly on [source video windows](./how-to/score-source-windows-with-a-model.md).
+- [Build AI checks](./how-to/run-build-ai-evaluation.md) implement a
+  published hand-visibility and active-manipulation methodology.
 
 When annotations name exact source frame numbers, use the index accessor rather
 than approximating them with an FPS:
 
 ```python
-labeled_frames = ep.frames_at_indices("wrist_cam", frame_indices=[12, 87, 143])
+labeled_frames = await run_blocking(ep.frames_at_indices, "wrist_cam", frame_indices=[12, 87, 143])
 ```
 
 Both frame helpers use FFmpeg's `wrapped_avframe` encoder and `framecrc`
@@ -299,26 +247,28 @@ for batch in ep.iter_decoded_batches(topics=["/pose/left_hand", "/camera/intrins
         process_annotation(batch.topic, int(log_time_ns), message)
 ```
 
-**Episode-level questions on single-image models**: composite the frames into one timestamped grid. It works even on models that accept a single image, and it cuts vision tokens from N images to one:
+For single-image models, combine samples into a timestamped grid.
 
 ```python
-sheet = hflow.ffmpeg.contact_sheet(
-    ep.frames("wrist_cam", fps=0.5),
+sheet = await run_blocking(
+    hflow.ffmpeg.contact_sheet,
+    sampled_frames,
     ep.workdir / "sheet.jpg",
     columns=4,
-    max_tiles=24,  # more frames than this are sampled evenly, reported on the result
+    max_tiles=24,
 )
-# send sheet.path as ONE image; sheet.tile_log_times_ns maps tiles back to times
 ```
 
-`sheet.timestamps_burned` tells you whether relative timestamps were drawn into the tiles (it requires a system font); when `False`, pass `sheet.tile_log_times_ns` in the prompt instead.
+Send `sheet.path` as one image. If there are more frames than tiles,
+HFlow samples them evenly. Use `sheet.tile_log_times_ns` to map the
+selected tiles back to the episode and include those times in the prompt
+if `sheet.timestamps_burned` is false.
 
 ## Dialect 4: the metadata dict
 
 Your script keys off task labels or collection outcomes:
 
 ```python
-# your_existing_qc.py -- untouched
 def validate_labels(meta: dict[str, str]) -> dict[str, bool]:
     return {"has_task": bool(meta.get("task")), "labeled_success": "success" in meta}
 ```
@@ -328,7 +278,8 @@ The wrapper:
 ```python
 @app.check(version="1")
 async def labels(ep: hflow.Episode) -> hflow.CheckResult:
-    return hflow.CheckResult(measurements=validate_labels(ep.metadata))
+    metadata = await run_blocking(lambda: ep.metadata)
+    return hflow.CheckResult(measurements=dict(validate_labels(metadata)))
 ```
 
 `ep.metadata` is a flat `dict[str, str]`: the episode semantics record (task, operator, success, embodiment, robot_software_version, plus whatever your rig recorded) merged with the version stamps (schema_version, pipeline_version, ffmpeg_version). Values are strings: `success` is `"true"`/`"false"`. `ep.metadata_records` exposes every MCAP Metadata record in the file, keyed by record name, when you need more than the merged view.
@@ -336,21 +287,14 @@ async def labels(ep: hflow.Episode) -> hflow.CheckResult:
 
 ## Dialect 5: the escape hatch
 
-The episode is standard MCAP; the accessors are conveniences, not a lock-in layer. If your script already speaks `mcap`, hand it the path:
+If your existing function reads MCAP directly, pass it `ep.path`.
 
 ```python
-from mcap.reader import make_reader
-
-
 @app.check(version="1")
 async def my_raw_check(ep: hflow.Episode) -> hflow.CheckResult:
-    with ep.path.open("rb") as stream:
-        reader = make_reader(stream)
-        ...  # your existing reader code, untouched
-    return hflow.CheckResult(measurements={...})
+    measurements = await run_blocking(measure_recording, ep.path)
+    return hflow.CheckResult(measurements=measurements)
 ```
-
-The same is true outside checks entirely: canonical episodes open in Foxglove, Rerun, and any conforming MCAP tooling.
 
 ## What your check returns
 
@@ -440,12 +384,13 @@ corpus needs durable scheduling and retries.
 ### Test one check directly
 
 For the tightest loop on one check, open an existing canonical episode and call
-the registered function directly:
+the [quickstart check](../examples/quickstart.py) directly from the repository root.
+Substitute the canonical file path from the quickstart report.
 
 ```python
 import hflow
 
-from my_pipeline import camera_blackout
+from examples.quickstart import app, camera_blackout
 
 with hflow.Episode("episode_0001.canonical.mcap") as episode:
     result = await camera_blackout(episode)
@@ -460,11 +405,17 @@ The decorator returns the original function, so a check defined with
 `@app.check(version="1")` remains directly callable. Use a canonical episode when you want
 the same input shape the pipeline supplies at run time.
 
-This tests the check function only. It does not apply its registered gate,
-produce run status or timing, enforce quarantine and ordering, or write catalog
-rows. Follow it with `app.test(...)` when you need to
-verify those pipeline behaviors; there is currently no check-name selector for
-`app.test()`.
+Calling the function directly skips registered gates, timing, quarantine
+and catalog writes. To exercise the runner with just that check, select
+its registered name on the application that owns it.
+
+```python
+report = await app.test("data/sample/episode_0001.mcap", step_names={"camera_blackout"})
+print(report.check("camera_blackout").status)
+```
+
+Set `record=True` to append the result to the catalog. Omit `step_names`
+to test ordering and interactions with other checks.
 
 When the in-process loop is stable, `app.run()` or `hflow up` executes the
 same pipeline as an Airflow DAG in the local Docker Compose runtime. For an
@@ -475,7 +426,7 @@ both paths.
 ## See also
 
 - [Documentation home](./README.md): choose a tutorial, how-to guide, reference, or explanation
-- [Enable the built-in quality checks](./how-to/enable-built-in-checks.md): the sixteen packaged checks, and how to gate on one
+- [Enable the built-in quality checks](./how-to/enable-built-in-checks.md): available checks and how to gate on one
 - [Query quality evidence and create a manifest](./CATALOG.md): where measurements land, and the naming rules for keys
 - [Runnable examples](../examples/README.md): commands, prerequisites, and expected output
 - [OpenAI vision how-to](./how-to/call-openai-vision.md): a complete Responses API check

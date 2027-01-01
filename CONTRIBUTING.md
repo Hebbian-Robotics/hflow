@@ -153,7 +153,7 @@ uv run --locked --project examples/path_to_example \
 
 CI runs the suite on Python 3.12 and 3.15 on Linux, and on Python 3.15 on macOS.
 Changes limited to `.md` files skip media setup, pytest and the workspace
-example suites. Markdown link checks, static analysis and the generated Doctor
+example suites. Markdown link checks, static analysis and the generated format
 reference check still run. If CI cannot compare the base commit, it runs all
 checks.
 
@@ -311,16 +311,16 @@ uvx pre-commit run --all-files
 
 Hooks use the same Ruff version as CI through `uv.lock`.
 
-CI checks local Markdown links and the generated Doctor finding table. Run
+CI checks local Markdown links and the generated format tables. Run
 the same documentation checks locally:
 
 ```bash
 git ls-files -z '*.md' | xargs -0 lychee --offline --include-fragments
-uv run --locked python scripts/update_doctor_reference.py --check
+uv run --locked python scripts/update_format_reference.py --check
 ```
 
-When changing Doctor's finding vocabulary, regenerate the table with
-`uv run --locked python scripts/update_doctor_reference.py`.
+After changing layout defaults, GOP presets or Doctor findings, regenerate the tables with
+`uv run --locked python scripts/update_format_reference.py`.
 
 `references/` contains pinned third-party source material. Do not edit a mirror
 as if it were project documentation: update it from the authoritative upstream

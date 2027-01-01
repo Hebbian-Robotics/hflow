@@ -8,11 +8,13 @@ import time
 import urllib.parse
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 from runtime_test_helpers import InstantlyAdvancingClock, unused_local_port
 
+from hflow.cli import main
 from hflow.runtime import (
     AirflowClient,
     AirflowClientError,
@@ -21,7 +23,9 @@ from hflow.runtime import (
     BearerToken,
     PasswordCredentials,
     RemoteRuntimeEndpoint,
+    RuntimeConfig,
     describe_remote_status,
+    render_bundle,
     resolve_remote_endpoint,
 )
 
@@ -766,21 +770,96 @@ def test_post_is_sent_once_on_server_failure(stub_server: str) -> None:
     assert len(trigger_requests) == 1
 
 
-def test_client_close_makes_client_unusable() -> None:
-    client = AirflowClient("http://airflow.example", auth=BearerToken("token"))
+def test_cli_bundle_uses_local_credentials_and_defaults_even_with_remote_environment(
+    stub_server: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pipeline = tmp_path / "demo_pipeline.py"
+    pipeline.write_text("import hflow\napp = hflow.App('demo')\n")
+    bundle = tmp_path / "bundle"
+    render_bundle(
+        RuntimeConfig(
+            pipeline_file=pipeline,
+            data_root=tmp_path / "data",
+            admin_password="right-password",
+            api_port=int(stub_server.rsplit(":", 1)[1]),
+        ),
+        bundle,
+    )
+    monkeypatch.setenv("HFLOW_AIRFLOW_URL", "http://127.0.0.1:1")
+    assert main(["ingest", "  a.mcap  ", "sub/b.mcap", "--bundle-dir", str(bundle)]) == 0
+    (login,) = _requests_to("/auth/token")
+    assert login[2] == {"username": "airflow", "password": "right-password"}
+    (trigger,) = _requests_to("/api/v2/dags/demo_pipeline_ingest/dagRuns")
+    assert trigger[2] == {
+        "logical_date": None,
+        "conf": {"uris": ["a.mcap", "sub/b.mcap"], "mode": "batch", "profile": "full"},
+    }
+    output = capsys.readouterr().out
+    assert "manual__1" in output
+    assert "profile full, batch lane" in output
 
-    client.close()
 
-    with pytest.raises(RuntimeError, match="client has been closed"):
-        client.dag("pipeline_ingest")
+def test_cli_remote_ingest_triggers_selected_steps_without_a_bundle(
+    stub_server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _StubAirflowHandler.issued_tokens.append("minted-token")
+    monkeypatch.setenv("HFLOW_AIRFLOW_TOKEN", "minted-token")
+    assert (
+        main(
+            [
+                "ingest",
+                "a.mcap",
+                "--airflow-url",
+                stub_server,
+                "--dag-id",
+                "kitchen_ingest",
+                "--profile",
+                "relabel",
+                "--online",
+                "--step",
+                "caption",
+                "--step",
+                "embedding",
+            ]
+        )
+        == 0
+    )
+    (trigger,) = _requests_to("/api/v2/dags/kitchen_ingest/dagRuns")
+    assert trigger[2] == {
+        "logical_date": None,
+        "conf": {
+            "uris": ["a.mcap"],
+            "profile": "relabel",
+            "mode": "online",
+            "step_names": ["caption", "embedding"],
+        },
+    }
+    assert trigger[3] == "Bearer minted-token"
+    output = capsys.readouterr().out
+    assert "manual__1" in output
+    assert "profile relabel, online lane" in output
+    assert f"watch it at {stub_server}" in output
 
 
-def test_context_manager_exit_makes_client_unusable() -> None:
-    with AirflowClient("http://airflow.example", auth=BearerToken("token")) as context_client:
-        assert isinstance(context_client, AirflowClient)
+def test_cli_ingest_reports_scheduler_failure(
+    stub_server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _StubAirflowHandler.issued_tokens.append("minted-token")
+    _StubAirflowHandler.dag_run_failure_status = 503
+    monkeypatch.setenv("HFLOW_AIRFLOW_TOKEN", "minted-token")
+    assert main(["ingest", "a.mcap", "--airflow-url", stub_server, "--dag-id", "kitchen"]) == 1
+    assert "scheduler accepted nothing" in capsys.readouterr().err
 
-    with pytest.raises(RuntimeError, match="client has been closed"):
-        context_client.dag("pipeline_ingest")
+
+def test_context_manager_releases_the_airflow_client(stub_server: str) -> None:
+    with AirflowClient(stub_server, "airflow", "right-password") as client:
+        assert client.health().healthy
+    with pytest.raises(RuntimeError) as closed_client:
+        client.health()
+    assert not isinstance(closed_client.value, AirflowClientError)
 
 
 def test_malformed_success_response_raises_typed_client_error(stub_server: str) -> None:
@@ -967,14 +1046,16 @@ class TestResolveRemoteEndpoint:
         assert endpoint.base_url == hosted_url
 
 
-def test_describe_remote_status_reports_health_dag_and_recent_runs(stub_server: str) -> None:
+def test_cli_remote_status_reports_health_dag_and_recent_runs(
+    stub_server: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     _StubAirflowHandler.issued_tokens.append("pre-issued-token")
-    endpoint = RemoteRuntimeEndpoint(
-        base_url=stub_server,
-        dag_id="pipeline_ingest",
-        auth=BearerToken("pre-issued-token"),
-    )
-    status_text = describe_remote_status(endpoint)
+    monkeypatch.setenv("HFLOW_AIRFLOW_URL", stub_server)
+    monkeypatch.setenv("HFLOW_AIRFLOW_DAG_ID", "pipeline_ingest")
+    monkeypatch.setenv("HFLOW_AIRFLOW_TOKEN", "pre-issued-token")
+    assert main(["status"]) == 0
+    status_text = capsys.readouterr().out
+    assert f"endpoint: {stub_server}" in status_text
     assert "healthy" in status_text
     assert "pipeline_ingest" in status_text
     assert "manual__1 [success]" in status_text

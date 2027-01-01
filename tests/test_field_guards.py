@@ -18,10 +18,13 @@ from hflow._field_guards import (
     require_positive_int,
 )
 
+_NONFINITE = [float("nan"), float("inf"), float("-inf")]
+
 
 @pytest.mark.parametrize(
     ("guard", "valid_values", "invalid_values"),
     [
+        (require_float, [-1, 0, 1, -0.5, 0.0, 1.5, *_NONFINITE], []),
         (require_int, [-1, 0, 1, 10**100], [1.0]),
         (require_positive_int, [1, 10**100], [0, -1, 1.0]),
         (require_non_negative_int, [0, 1, 10**100], [-1, 0.0]),
@@ -40,6 +43,7 @@ from hflow._field_guards import (
         ),
     ],
     ids=[
+        "float",
         "int",
         "positive-int",
         "non-negative-int",
@@ -65,24 +69,7 @@ def test_numeric_guard_contract(
         "1",
         1j,
         [],
-        float("nan"),
-        float("inf"),
-        float("-inf"),
+        *(_NONFINITE if guard is not require_float else []),
     ]:
         with pytest.raises(ValueError, match=r"^setting must be "):
             guard(value, "setting")
-
-
-@pytest.mark.parametrize(
-    "value",
-    [-1, 0, 1, -0.5, 0.0, 1.5, float("nan"), float("inf"), float("-inf")],
-)
-def test_require_float_accepts_non_finite_floats(value: int | float) -> None:
-    result = require_float(value, "setting")
-    assert result is value
-
-
-@pytest.mark.parametrize("value", [True, False, None, "1", 1j, []])
-def test_require_float_rejects_non_numeric_and_bool(value: object) -> None:
-    with pytest.raises(ValueError, match=r"^setting must be "):
-        require_float(value, "setting")

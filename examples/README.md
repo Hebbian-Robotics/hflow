@@ -1,46 +1,20 @@
 # HFlow runnable examples
 
-Examples are executable documentation. Each one names its prerequisites, gives
-one command to run, and says what successful output looks like.
-
-Most examples use the root HFlow environment. An example with a substantial or
-specialized dependency stack has its own `pyproject.toml` and tests and is a uv
-workspace project. Run one from the repository root with:
-
-```bash
-uv sync --locked --project examples/path_to_example
-uv run --project examples/path_to_example python examples/path_to_example/main.py
-```
-
-These projects share the repository lockfile and use the workspace copy of
-HFlow, but their dependencies are not installed by a normal root `uv sync`.
+Run examples from the repository root. The linked guides list commands,
+prerequisites, external calls and expected outputs. Examples with a separate
+`pyproject.toml` share the repository lockfile. Use the guide's `--project`
+command to install their dependencies.
 
 ## Build AI tiny-VLM autoresearch
 
-**Use it for:** combining both public Build AI evaluation releases, deduplicating
-identical image pixels, resolving contradictory teacher labels, and freezing
-deduplication evidence and training/development/test manifests with HFlow, then running a bounded tiny-VLM
-fine-tuning code search under a fixed CPU time allowance.
+Deduplicate teacher-labelled images, record conflicting labels and freeze
+frame-level splits before a bounded CPU training experiment. Preparing both
+public releases downloads about 12 GB of Parquet plus retained images.
+The optional training step downloads model weights.
 
-**Prerequisites:** the example's own uv environment and disk for approximately
-12 GB of source Parquet plus retained images. `--download` fetches pinned public
-data. Preparation needs no model; optional CPU training downloads public model
-weights. A GPU, paid model API, and Gemini credentials are not required.
-
-```bash
-uv run --locked --project examples/build_ai_autoresearch \
-  python examples/build_ai_autoresearch/prepare.py \
-  data/build-ai-autoresearch/prepared --download
-```
-
-Writes deduplicated frames, conflict evidence, manifests, and provenance
-receipts. The workflow also includes a baseline, LoRA training, agent-editable
-training file, frozen selection, one-time confirmation, and model export. These are
-frame-level splits, with recording
-independence unavailable from the published files.
-
-Commands, agent instructions, and evaluation limitations:
-[Build AI autoresearch](./build_ai_autoresearch/README.md).
+[Prepare the releases and run the experiment](./build_ai_autoresearch/README.md) ·
+[Preparation](./build_ai_autoresearch/prepare.py) ·
+[Training](./build_ai_autoresearch/train.py)
 
 ## Five-minute quickstart
 
@@ -56,13 +30,10 @@ uv sync --locked
 uv run python examples/quickstart.py
 ```
 
-The example synthesizes `data/sample/episode_0001.mcap`, writes a canonical
-episode under `data/test-runs/`, and prints the measurements from timestamp,
-motion, and camera-health checks. To use your own MCAP, pass its path as the first
-argument. The checks expect at least two numeric `/joint_states` samples
-at 100 Hz and a camera topic containing `wrist_cam`.
-
-Code: [`quickstart.py`](./quickstart.py)
+[`quickstart.py`](./quickstart.py) synthesizes `data/sample/episode_0001.mcap`,
+writes a canonical episode under `data/test-runs/` and prints timing, motion
+and camera measurements. See [using your own recording](../README.md#install-and-try-it)
+for topic and sampling requirements.
 
 ## Embedded video worker
 
@@ -106,61 +77,21 @@ prints a weighted mean of 18, median of 10, and 95th percentile of 90 as JSON.
 
 ## Recommended real-episode evaluation
 
-**Use it for:** seeing HFlow's default deterministic checks and hosted semantic
-checks work together on real egocentric footage.
+Run local quality checks and send a selected JPEG frame to the hosted
+API to measure hand visibility and active manipulation. The tutorial
+covers sample download, API access and how to read the report.
 
-**Prerequisites:** the normal development environment, the `hf` CLI, network
-access, and a hosted API URL in `HFLOW_HOSTED_BASE_URL`. Contact us to get
-access to the hosted API.
-
-```bash
-mkdir -p data/episode-evaluation
-downloaded_sample_mcap_path="$(
-    hf download LightwheelAI/EgoDemo \
-        'EgoStand/mcap/Thimble Removal/a8d29fea-3cf9-47f7-ad4b-4b1d0ecb7a71.mcap' \
-        --repo-type dataset \
-        --quiet
-)"
-cp "$downloaded_sample_mcap_path" data/episode-evaluation/sample.mcap
-
-uv run python examples/evaluate_episode.py \
-    data/episode-evaluation/sample.mcap \
-    --hosted-base-url "$HFLOW_HOSTED_BASE_URL" \
-    --camera /sensor/camera/head_left/video
-```
-
-The report includes the six automatic recording-integrity checks plus hosted
-hand visibility and active manipulation. The sample's first left-camera frame
-is a clear positive case, so the model evidence should report two visible hands
-and active manipulation. Outputs land under `data/episode-evaluation/`.
-
-Guide: [Evaluate your first egocentric episode](../docs/tutorials/evaluate-an-egocentric-episode.md)
-
-Code: [`evaluate_episode.py`](./evaluate_episode.py)
+[Evaluate your first egocentric episode](../docs/tutorials/evaluate-an-egocentric-episode.md) ·
+[Source](./evaluate_episode.py)
 
 ## OpenAI vision check
 
-**Use it for:** sampling an episode, making a contact sheet, and calling an
-OpenAI vision model from an HFlow check.
+Send contact sheets to a Responses API endpoint to describe activity and
+measure hand visibility. Requires an OpenAI-compatible client and credentials.
+The endpoint receives image data and may charge for requests.
 
-**Prerequisites:** an OpenAI API key and the optional `openai` dependency. This
-example sends image data to the configured endpoint and may incur API charges.
-
-```bash
-export OPENAI_API_KEY="your-key"
-export OPENAI_MODEL="gpt-5.4-mini"
-uv run --extra openai python examples/openai_vision/pipeline.py
-```
-
-The example synthesizes a small episode when no MCAP path is provided and runs
-two contact-sheet checks through the Responses API: an activity description,
-and a hand-visibility fraction answered as model evidence. Each check is one
-API call;
-`OPENAI_BASE_URL` can point the same client at another endpoint that
-implements the Responses API.
-
-Guide: [Call an OpenAI vision endpoint from a step](../docs/how-to/call-openai-vision.md)  
-Code: [`openai_vision/pipeline.py`](./openai_vision/pipeline.py)
+[Configure and run the checks](../docs/how-to/call-openai-vision.md) ·
+[Source](./openai_vision/pipeline.py)
 
 ## Build AI single-frame vision checks
 
@@ -184,27 +115,12 @@ access, model calls, and how to interpret agreement.
 
 ## Egocentric factory corpus
 
-**Use it for:** a complete corpus workflow on real data, covering Hugging Face
-download, declared fault injection, local processing, Airflow scheduling,
-inspection with Foxglove and DuckDB, and SQL curation.
+Download factory footage from Hugging Face, inject the faults declared in
+the [manifest](./egocentric/manifest.json) and verify which episodes the
+pipeline quarantines. Run locally or use Docker for Airflow.
 
-**Prerequisites:** accepted Hugging Face dataset terms, the `hf` CLI
-authenticated (`uv tool install -U huggingface_hub`, then
-`hf auth login`), network access, and about 2.5 GB of disk (a ~1 GB pinned
-download plus the generated corpus). Docker is needed only for the Airflow
-path.
-
-```bash
-uv run python examples/egocentric/prepare.py
-uv run python examples/egocentric/pipeline.py data/egocentric/landing/*.mcap
-```
-
-The preparation step writes 96 deterministic episodes, six with camera faults
-declared in the tracked manifest (and editable there). The pipeline accepts
-the 90 healthy episodes, quarantines the six faulty ones, and records
-contact-sheet artifacts for the accepted set.
-
-Guide and expected artifacts: [`egocentric/README.md`](./egocentric/README.md)
+[Prepare, process, inspect and curate the corpus](./egocentric/README.md) ·
+[Preparation](./egocentric/prepare.py) · [Pipeline](./egocentric/pipeline.py)
 
 ## Synthetic stress corpus
 
@@ -229,66 +145,45 @@ Code: [`stress/synthetic.py`](./stress/synthetic.py)
 
 ## LeRobot Dataset v3 import
 
-**Use it for:** converting episodes from LeRobot Dataset v3 repositories
-(Parquet + av1 MP4) into canonical MCAP episodes with H.264 video, ready for
-`hflow doctor` and `App.process`.
+Convert selected episodes from a Hugging Face dataset into canonical
+MCAP. The importer caches shared Parquet and video files, which may
+contain more than the selected episodes. No LeRobot or PyTorch installation
+is required.
 
-**Prerequisites:** the normal development environment, network access to
-Hugging Face, and enough local disk for the selected Parquet and video files.
-On Linux, HFlow downloads its managed FFmpeg build on first use; on macOS,
-install FFmpeg on `PATH`. No LeRobot or PyTorch installation is required.
-
-```bash
-uv run hflow import lerobot \
-  --repo lerobot/pusht --revision main \
-  --output-dir ./data/lerobot_pusht \
-  --camera observation.image \
-  --episode-index 0
-```
-
-The command downloads every source file that holds part of the selected episode
-and keeps those files in `./data/lerobot_pusht/_lerobot_cache/` for later
-imports. It writes the canonical episode to
-`./data/lerobot_pusht/landing/lerobot_episode_0001.mcap` and an import summary
-to `./data/lerobot_pusht/prepared-manifest.json`.
-
-See the guide for [importing multiple cameras](../docs/how-to/import-lerobot-v3.md#import-multiple-cameras)
-and the [supported Dataset v3 features](../docs/how-to/import-lerobot-v3.md#supported-dataset-v3-subset).
-
-- Guide: [Import a LeRobot Dataset v3 repository](../docs/how-to/import-lerobot-v3.md)
-- Public API: [`hflow.importers.lerobot`](../src/hflow/importers/lerobot.py)
-- Compatibility wrapper: [`lerobot/prepare.py`](./lerobot/prepare.py)
+[Import one episode](../docs/how-to/import-lerobot-v3.md#import-one-episode) ·
+[Import multiple cameras](../docs/how-to/import-lerobot-v3.md#import-multiple-cameras) ·
+[Supported features](../docs/how-to/import-lerobot-v3.md#supported-dataset-v3-subset) ·
+[Source](../src/hflow/importers/lerobot.py)
 
 ### Exporting a curated selection back to LeRobot Dataset v3
 
-`lerobot/export.py` turns an HFlow curation selection (a `hflow curate`
-manifest parquet, or a SQL query over the catalog) into a loadable local
-LeRobot Dataset v3 repository containing exactly the selected episodes.
-Episode provenance stamped by the converter (`source_dataset`,
-`source_revision`, `source_episode_index` in `episode/v1` metadata) is
-resolved back to the source; the exporter copies the source video chunks
-byte-for-byte (each source (chunk, file) keeping its identity in the
-destination path) and slices the selected data rows from the source chunk
-parquets, so cameras, Parquet column types, array shapes, and frame timing
-match the source. Data files retain the source Arrow schema, including float32
-widths and field and schema metadata; each written data file's schema is checked
-against its source before publication. The feature registry retains the source
-declaration (dtype, shape, names) for every written non-video feature, including
-integer indexes and boolean flags, and omits declarations for unwritten columns.
-Episode indexes are renumbered sequentially in selection order. The exporter
-drives the public `hflow import lerobot` entry point to
-materialize the source archive (meta, data chunks, video chunks) and copies
-the video chunks byte-for-byte. A dataset-card draft (`README.md`) and
-`export-provenance.json` record the source repository, source commit,
-exporter version, selection SQL/manifest, and selected source episode
-indexes.
+[The exporter](./lerobot/export.py) needs `episode_id` and `metadata_json`
+from episodes imported from one immutable repository revision. It fetches
+the selected episodes' source files, copies entire shared video chunks
+byte-for-byte and slices Parquet rows in selection order. The local output
+includes a dataset card and `export-provenance.json`. Episode indexes are
+renumbered sequentially. The positional task registry limits source task
+IDs to 1,000,000.
 
-Exporter v4 writes the official `codebase_version: v3.0`, task count, range-form
-training split, and pandas-indexed `meta/tasks.parquet`. Task strings resolve
-through the official loader, including sources with sparse task IDs or a JSONL
-task registry. `meta/tasks.parquet` is positional, so source task IDs above
-1,000,000 are refused. The export preserves the source schemas
-and complete feature registry.
+For a catalog containing one such dataset, select accepted episodes and
+supply their camera keys.
+
+```bash
+uv run hflow curate "SELECT episode_id, metadata_json FROM episodes WHERE status = 'ok' ORDER BY episode_id" \
+  --output ./manifest.parquet
+uv run python examples/lerobot/export.py \
+  --manifest ./manifest.parquet \
+  --destination ./data/curated_lerobot \
+  --camera-keys observation.images.up,observation.images.side
+```
+
+Alternatively, pass `--sql "SELECT * FROM read_parquet('manifest.parquet')"`
+in place of `--manifest ./manifest.parquet`. The exporter uses a fresh
+DuckDB connection without HFlow's catalog views.
+
+The exporter validates the staged dataset before replacing an earlier
+export. Duplicate selections, missing provenance or missing episodes
+abort publication. A file or symlink at the destination is refused.
 
 The opt-in compatibility test exports real tiny MP4s and reads metadata, camera
 tensors, and a complete episode with LeRobot 0.4.4 (dataset format v3.0) using its
@@ -310,76 +205,25 @@ HFLOW_LEROBOT_TESTS=1 HF_HUB_OFFLINE=1 \
 The test requires no dataset download and stays skipped in default CI. LeRobot
 and PyTorch are not project dependencies.
 
-From a curation manifest:
-
-```
-uv run python examples/lerobot/export.py \
-  --manifest ./manifest.parquet \
-  --destination ./data/curated_lerobot \
-  --camera-keys observation.images.up,observation.images.side
-```
-
-From a SQL query over the catalog:
-
-```
-uv run python examples/lerobot/export.py \
-  --sql "SELECT episode_id, metadata_json FROM episodes_latest WHERE status = 'ok'" \
-  --destination ./data/curated_lerobot \
-  --camera-keys observation.images.up,observation.images.side
-```
-
-Failures abort before any output is published: mixed source repositories
-or revisions, non-immutable revisions, missing provenance, missing source
-episodes, duplicate selections, and a staged dataset that fails structural
-validation never replace a
-previously valid destination.
-Publication is interruption-safe: the destination holds either the previous
-export or the new one, and overlapping exports to one destination each stage
-in their own directory. A file or symlink at the destination is refused.
-
-Code: [`lerobot/export.py`](./lerobot/export.py)
-
 ### Reproducible real-camera LeRobot workflow
 
-**Use it for:** the bounded end-to-end composition of the LeRobot adapter:
-import a pinned real SO-100 corpus subset (two 640 x 480 cameras,
-six-dimensional state and action), run the quality gates, curate from the
-recorded evidence, and export both an HFlow snapshot and a loadable
-LeRobot Dataset v3 selection -- twice from a clean checkout, with the same
-selection. The pinned repository, revision, cameras, and episode subset
-live in [`lerobot/source-manifest.json`](./lerobot/source-manifest.json);
-edit that file to change the run, or pass `--source-manifest PATH` to run the
-same steps on another corpus with a manifest of the same shape. The manifest's
-`revision` must be a full commit SHA, not a branch or tag.
+Run import, `hflow doctor`, quality checks, curation, snapshot export and
+LeRobot export on the episodes in the [source manifest](./lerobot/source-manifest.json).
+Use `--source-manifest PATH` for a different selection. Supply a full
+commit SHA for the revision. The workflow regenerates the
+[curation SQL](./lerobot/curation.sql) from the camera list.
 
-**Prerequisites:** the normal development environment, network access to
-the Hugging Face Hub, and about 1 GB of free disk. The pinned corpus
-(`lerobot/svla_so101_pickplace` at commit `f641879`) is about 86 MB. The
-first run takes roughly 30-60 minutes: the export step materializes the
-full pinned source archive through the public importer (`hflow import
-lerobot` with no episode list converts every episode), while the import
-step itself converts only the listed subset. Later runs reuse downloads,
-skip already-converted episodes, and finish much faster. The Hugging Face Hub
-SDK ships with HFlow; no LeRobot or PyTorch installation is required.
+The pinned example needs network access to the Hugging Face Hub and
+about 1 GB of free disk. Import and export convert only selected episodes,
+but shared chunks can include footage from other episodes.
 
 ```bash
 uv run python examples/lerobot/workflow.py
 ```
 
-The workflow imports the pinned subset with every declared camera, runs
-`hflow doctor` on the converted inputs (any non-conforming input aborts
-the run), processes the episodes through an `hflow.App` with the
-applicable default checks and the built-in contact-sheet enrichment, cuts
-the selection with the documented curation policy (regenerated from the
-camera list as [`lerobot/curation.sql`](./lerobot/curation.sql)), writes
-an HFlow dataset snapshot with copied media, exports the selection as a
-LeRobot Dataset v3 repository, verifies the export in a clean process, and
-prints a summary: source episode count, processed count, status counts,
-selected count, output paths, and the immutable source revision. All
-downloads and generated artifacts stay under the gitignored data
-directory. Re-running without source or configuration changes is safe and
-reproduces the same selection; if no episode is rejected under the
-documented policy, the run says so instead of manufacturing a failure.
+The workflow verifies the export in a clean process and reports episode
+counts, selection results, output paths and source revision. Re-running
+with unchanged inputs and configuration reproduces the same selection.
 
 Observable outputs (under `./data/lerobot_workflow`):
 `prepared-manifest.json` (converter version, per-episode receipts, the
@@ -391,13 +235,7 @@ evidence), `manifest.parquet` (the selection with coverage denominators),
 Code: [`lerobot/workflow.py`](./lerobot/workflow.py) and
 [`lerobot/verify.py`](./lerobot/verify.py)
 
-
 ## Example requirements
 
-Keep examples small enough to read, but complete enough to execute from the
-repository root. A new example must include:
-
-- prerequisites and external side effects, including network calls or cost;
-- an exact command that works in the locked uv environment;
-- the observable files or terminal result produced on success; and
-- a link from this catalog and from the relevant how-to guide.
+Follow the [contributor guide](../CONTRIBUTING.md#documentation-and-examples)
+and link each new example here and from its how-to guide.

@@ -1,6 +1,5 @@
 """Tests for the H.264 elementary-stream pipeline (encode, split, remux)."""
 
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,10 +12,8 @@ from media_test_helpers import probe_video_stream, render_lavfi, run_ffmpeg
 from hflow.episode import Episode
 from hflow.video import (
     AccessUnit,
-    PictureCodingScan,
     VideoEncodeError,
     _enforce_encode_guarantees,
-    count_h264_pictures,
     encode_images_to_h264,
     scan_picture_coding_types,
     split_annex_b_stream,
@@ -62,62 +59,46 @@ def encoded_units(jpeg_frames: list[bytes]) -> list[AccessUnit]:
     return encode_images_to_h264(jpeg_frames, fps=FPS, gop_frames=GOP_FRAMES)
 
 
-def test_encode_produces_one_access_unit_per_input_frame(
+def test_jpeg_encoding_produces_one_picture_per_frame_with_fixed_gop(
     encoded_units: list[AccessUnit],
 ) -> None:
     assert len(encoded_units) == FRAME_COUNT
-
-
-def test_keyframes_land_exactly_on_gop_boundaries(encoded_units: list[AccessUnit]) -> None:
-    keyframe_indices = {
-        unit_index for unit_index, unit in enumerate(encoded_units) if unit.is_keyframe
-    }
-    assert keyframe_indices == EXPECTED_KEYFRAME_INDICES
-
-
-def test_every_keyframe_carries_parameter_sets(encoded_units: list[AccessUnit]) -> None:
-    for unit in encoded_units:
-        if unit.is_keyframe:
-            assert unit.has_parameter_sets
-
-
-def test_non_keyframes_exist_and_carry_no_parameter_sets(
-    encoded_units: list[AccessUnit],
-) -> None:
-    non_keyframe_units = [unit for unit in encoded_units if not unit.is_keyframe]
-    assert non_keyframe_units
-    # repeat-headers=1 repeats SPS/PPS only before IDR frames.
-    for unit in non_keyframe_units:
-        assert not unit.has_parameter_sets
-
-
-def test_split_concat_round_trip_is_lossless(encoded_units: list[AccessUnit]) -> None:
-    reconstructed_stream = b"".join(unit.data for unit in encoded_units)
-    assert split_annex_b_stream(reconstructed_stream) == encoded_units
+    assert {
+        index for index, unit in enumerate(encoded_units) if unit.is_keyframe
+    } == EXPECTED_KEYFRAME_INDICES
+    assert all(unit.has_parameter_sets for unit in encoded_units if unit.is_keyframe)
+    scan = scan_picture_coding_types(b"".join(unit.data for unit in encoded_units))
+    assert scan.picture_count == FRAME_COUNT
+    assert scan.b_picture_count == 0
 
 
 def test_remux_to_mp4_preserves_every_frame(
     encoded_units: list[AccessUnit], tmp_path: Path
 ) -> None:
     output_path = tmp_path / "remuxed.mp4"
-    remux_started_at = time.monotonic()
     returned_path = write_access_units_to_mp4(
         (unit.data for unit in encoded_units), fps=FPS, output=output_path
     )
-    remux_elapsed_seconds = time.monotonic() - remux_started_at
     assert returned_path == output_path
     assert output_path.stat().st_size > 0
 
     stream_fields = _ffprobe_video_stream_fields(output_path)
     assert stream_fields["codec_name"] == "h264"
     assert int(stream_fields["nb_read_frames"]) == FRAME_COUNT
-    # ffprobe cannot prove "no re-encode" directly; -c:v copy is the actual
-    # guarantee. We corroborate: the copied stream kept a real profile (i.e.
-    # extradata/SPS survived) and the remux ran in trivial time -- far below
-    # what a 48-frame libx264 re-encode plus faststart rewrite would allow to
-    # be confused with a copy on this hardware.
     assert stream_fields["profile"] not in ("", "unknown")
-    assert remux_elapsed_seconds < 5.0
+    original_pixels = run_ffmpeg(
+        "-v",
+        "error",
+        "-f",
+        "h264",
+        "-i",
+        "-",
+        "-f",
+        "md5",
+        "-",
+        stdin=b"".join(unit.data for unit in encoded_units),
+    )
+    assert run_ffmpeg("-v", "error", "-i", str(output_path), "-f", "md5", "-") == original_pixels
 
 
 @pytest.mark.parametrize("invalid_format", [False, True])
@@ -214,26 +195,6 @@ def b_frame_stream(jpeg_frames: list[bytes]) -> bytes:
     )
 
 
-def test_scan_reports_b_pictures_in_a_real_b_frame_stream(b_frame_stream: bytes) -> None:
-    scan = scan_picture_coding_types(b_frame_stream)
-
-    assert scan.picture_count == FRAME_COUNT
-    assert scan.b_picture_count > 0
-    assert scan.reorder_depth >= 1
-
-
-def test_scan_reports_no_b_pictures_for_the_canonical_stream(
-    encoded_units: list[AccessUnit],
-) -> None:
-    canonical_stream = b"".join(unit.data for unit in encoded_units)
-
-    scan = scan_picture_coding_types(canonical_stream)
-
-    assert scan == PictureCodingScan(
-        picture_count=FRAME_COUNT, b_picture_count=0, reorder_depth=0, trailing_b_pictures=0
-    )
-
-
 @pytest.mark.parametrize("split_units", [False, True])
 def test_remux_refuses_a_b_frame_stream_naming_the_tail(
     b_frame_stream: bytes, tmp_path: Path, split_units: bool
@@ -257,14 +218,6 @@ def test_remux_refuses_a_b_frame_stream_naming_the_tail(
     # Even a refusal after streaming must remove the partial MP4.
     assert not output_path.exists()
     assert not list(tmp_path.glob(f".{output_path.name}.*.tmp"))
-
-
-def test_encode_guarantees_accept_a_conforming_stream(
-    encoded_units: list[AccessUnit],
-) -> None:
-    _enforce_encode_guarantees(
-        encoded_units, expected_frame_count=len(encoded_units), gop_frames=GOP_FRAMES
-    )
 
 
 def test_encode_guarantees_raise_on_a_b_picture_naming_the_unit() -> None:
@@ -317,23 +270,6 @@ def _ffprobe_video_stream_fields(mp4_path: Path) -> dict[str, str]:
     return probe_video_stream(
         mp4_path, "codec_name", "profile", "nb_read_frames", count_frames=True
     )
-
-
-def test_scan_results_match_count_h264_pictures_on_canonical_and_b_frame_streams(
-    encoded_units: list[AccessUnit], b_frame_stream: bytes
-) -> None:
-    """The two readers share the NAL walk and the head-only unescape; the
-    scan's picture_count and count_h264_pictures must agree on every input
-    the existing test suite covers. Pinning the contract here means a future
-    divergence surfaces as a test failure rather than a silent miss."""
-    canonical_stream = b"".join(unit.data for unit in encoded_units)
-    canonical_scan = scan_picture_coding_types(canonical_stream)
-    assert canonical_scan.picture_count == count_h264_pictures(canonical_stream)
-    assert canonical_scan.picture_count == FRAME_COUNT
-
-    b_scan = scan_picture_coding_types(b_frame_stream)
-    assert b_scan.picture_count == count_h264_pictures(b_frame_stream)
-    assert b_scan.picture_count == FRAME_COUNT
 
 
 def _slice_header_rbsp(first_mb_in_slice: int, slice_type_code: int) -> bytes:

@@ -1,11 +1,4 @@
-"""Per-episode stage planning: re-ingest costs only what is not already current.
-
-Every test here asserts what a stage DID -- episodes processed, catalog rows
-written -- rather than what the planner returned, so the plan's shape can be
-reworked without rewriting them. The one exception is the source-changed test,
-which is about ordering: it exists because a planner that ran before `sync`
-instead of after it would pass every other test in this file.
-"""
+"""Direct and scheduled ingest against existing catalog state."""
 
 import asyncio
 from collections.abc import Callable
@@ -36,9 +29,6 @@ app = hflow.App("planning-demo")
 app.check(version="1")(episode_duration)
 """
 
-# The configuration docs/how-to/enable-built-in-checks.md teaches: wrap a
-# built-in under a name of your own to configure it, and the auto-registered
-# copy stands down and records `skipped` on every episode, forever.
 PIPELINE_THAT_SUPERSEDES_A_DEFAULT = """
 import hflow
 from hflow.checks import episode_duration
@@ -57,9 +47,6 @@ import hflow
 app = hflow.App("planning-demo", default_checks=())
 """
 
-# Supersedes the check the media planner reads. The auto-registered copy stands
-# down and emits no per-camera keys, so anything that counts a superseded row as
-# an answer reads a camera-bearing episode as camera-less.
 PIPELINE_THAT_SUPERSEDES_CAMERA_FRAME_STATS = """
 import hflow
 from hflow.checks import camera_frame_stats
@@ -108,45 +95,25 @@ def _stage(outcomes: list[StageOutcome], stage: hflow.Stage) -> StageOutcome:
     return next(outcome for outcome in outcomes if outcome.stage is stage)
 
 
-class TestReingestingAnUnchangedCorpus:
-    def test_the_checks_do_not_run_a_second_time(self, project: Path) -> None:
-        """The whole point: an ffmpeg decode pass per camera, not spent again
-        to re-measure bytes that are already measured."""
-        _ingest(project)
+def test_reingest_syncs_without_repeating_current_checks_or_camera_less_media(
+    project: Path,
+) -> None:
+    _ingest(project)
+    second = _ingest(project)
 
-        second = _ingest(project)
+    sync = _stage(second, hflow.Stage.SYNC)
+    assert sync.counts["processed"] == 1
+    assert sync.skipped_as_current == 0
+    for stage in (hflow.Stage.META, hflow.Stage.MEDIA):
+        outcome = _stage(second, stage)
+        assert outcome.counts["processed"] == 0
+        assert outcome.skipped_as_current == 1
 
-        assert _stage(second, hflow.Stage.META).counts["processed"] == 0
-        assert _stage(second, hflow.Stage.META).skipped_as_current == 1
-
-    def test_sync_still_runs_and_still_reuses(self, project: Path) -> None:
-        """Sync is deliberately never planned away: it is the stage that proves
-        the canonical file is there, and it is already its own cache. A planner
-        that skipped it would turn a cleaned run directory into a
-        FileNotFoundError three stages later."""
-        _ingest(project)
-
-        second = _ingest(project)
-
-        assert _stage(second, hflow.Stage.SYNC).counts["processed"] == 1
-        assert _stage(second, hflow.Stage.SYNC).skipped_as_current == 0
-
-    def test_the_corpus_is_unchanged_by_the_second_pass(self, project: Path) -> None:
-        _ingest(project)
-        _ingest(project)
-
-        connection = open_catalog_connection(project / "data" / "catalog")
-        try:
-            (episodes,) = connection.execute("SELECT count(*) FROM episodes_latest").fetchone() or (
-                0,
-            )
-            measured = connection.execute(
-                "SELECT count(*) FROM measurements_latest WHERE key = 'duration_s'"
-            ).fetchone() or (0,)
-        finally:
-            connection.close()
-        assert episodes == 1
-        assert measured == (1,)
+    with open_catalog_connection(project / "data" / "catalog") as catalog:
+        assert catalog.execute("SELECT count(*) FROM episodes_latest").fetchone() == (1,)
+        assert catalog.execute(
+            "SELECT count(*) FROM measurements_latest WHERE key = 'duration_s'"
+        ).fetchone() == (1,)
 
 
 def test_selected_steps_are_planned_and_replayed_independently(
@@ -351,9 +318,6 @@ class TestTheEscapeHatches:
 
 
 def test_a_superseded_default_does_not_schedule_meta_forever(project: Path) -> None:
-    """A default check the pipeline supersedes records `skipped` on every
-    episode, always. Read as unfinished work it would schedule the meta stage
-    on every pass, and the corpus would never be up to date."""
     (project / "pipeline.py").write_text(PIPELINE_THAT_SUPERSEDES_A_DEFAULT)
     _ingest(project)
 
@@ -467,20 +431,16 @@ class TestARecordingSyncCouldNotCanonicalize:
         ep2 = project / "data" / "episodes-in" / "episode_0002.mcap"
         ep2.write_bytes(one_second_camera_less_episode.read_bytes())
 
-        # First run: both recordings succeed and settle.
         first = _ingest(project, EPISODE_URI, "episodes-in/episode_0002.mcap")
         assert _stage(first, hflow.Stage.SYNC).counts["processed"] == 2
         assert _stage(first, hflow.Stage.META).counts["processed"] == 2
 
-        # Corrupt the second recording and re-ingest.
         ep2.write_bytes(b"not an mcap file")
         second = _ingest(project, EPISODE_URI, "episodes-in/episode_0002.mcap")
 
         assert _stage(second, hflow.Stage.SYNC).counts["processed"] == 1
         assert _stage(second, hflow.Stage.SYNC).counts["errors"] == 1
         assert _stage(second, hflow.Stage.META).counts["errors"] == 0
-        # Only the intact episode is skipped as current; the corrupt recording
-        # failed sync and must not be reported as done.
         assert _stage(second, hflow.Stage.META).skipped_as_current == 1
 
     def test_failed_uri_keeps_no_canonical_episode_even_if_same_identity_succeeds(
@@ -589,14 +549,6 @@ class TestMediaPlanning:
         assert _stage(second, hflow.Stage.MEDIA).counts["processed"] == 1
         assert _stage(second, hflow.Stage.MEDIA).skipped_as_current == 0
 
-    def test_a_camera_less_episode_is_not_planned_again(self, project: Path) -> None:
-        _ingest(project)
-
-        second = _ingest(project)
-
-        assert _stage(second, hflow.Stage.MEDIA).counts["processed"] == 0
-        assert _stage(second, hflow.Stage.MEDIA).skipped_as_current == 1
-
     def test_disabling_default_checks_keeps_planning_camera_less_media(self, project: Path) -> None:
         (project / "pipeline.py").write_text(PIPELINE_WITHOUT_DEFAULT_CHECKS)
         _ingest(project)
@@ -640,7 +592,7 @@ class TestMediaPlanning:
 
 
 class TestFilteringAScheduledStagesUris:
-    """The scheduled lane asks the same question, in conf vocabulary.
+    """The scheduled lane resolves trigger URIs against the data root.
 
     ``outstanding_stage_uris`` is what a rendered stage sub-DAG calls at plan
     time. It takes the data-root-relative strings a trigger conf carries and
@@ -665,13 +617,6 @@ class TestFilteringAScheduledStagesUris:
             stage,
             data_root=str(project / "data"),
         )
-
-    def test_an_unchanged_corpus_leaves_the_stage_nothing_to_do(self, project: Path) -> None:
-        """The whole point of the issue: the scheduled lane stops paying for a
-        decode pass the catalog already records."""
-        _ingest(project)
-
-        assert self._filter(project, hflow.Stage.META) == []
 
     def test_a_synced_but_unchecked_recording_is_still_owed(self, project: Path) -> None:
         """Sync alone leaves meta outstanding, which is the case the filter has
@@ -789,21 +734,17 @@ class TestTheRenderedPlanTask:
         monkeypatch.setenv("HFLOW_USER_DIR", str(project))
         return self._rendered_plan(project, hflow.Stage.META)
 
+    @pytest.mark.parametrize("all_stages", [False, "false"], ids=["native-bool", "conf-string"])
     def test_an_unchanged_corpus_skips_the_whole_stage(
-        self, project: Path, plan: RenderedPlan
+        self, project: Path, plan: RenderedPlan, all_stages: object
     ) -> None:
-        """Exit 99 is what skip_on_exit_code turns into a SKIPPED task, so the
-        UI shows a stage that had nothing to do rather than a hollow success."""
         _ingest(project)
 
         with pytest.raises(SystemExit) as excinfo:
-            plan([EPISODE_URI], "batch", None, False)
+            plan([EPISODE_URI], "batch", None, all_stages)
 
         assert excinfo.value.code == 99
 
-    # Airflow renders params into the call, and a hand-typed conf value
-    # arrives as text. Reading "true" as a true value is what keeps the escape
-    # hatch usable from the trigger form.
     @pytest.mark.parametrize("all_stages", [True, "true"], ids=["native-bool", "conf-string"])
     def test_all_stages_hands_the_whole_batch_over(
         self, project: Path, plan: RenderedPlan, all_stages: object
@@ -817,7 +758,16 @@ class TestTheRenderedPlanTask:
     def test_selected_steps_reach_the_rendered_catalog_filter(
         self, project: Path, plan: RenderedPlan
     ) -> None:
-        _ingest(project)
+        application = hflow.import_pipeline_application(str(project / "pipeline.py"))
+        asyncio.run(
+            run_stages_directly(
+                application,
+                [EPISODE_URI],
+                hflow.RUN_PROFILES["full"],
+                step_names={"episode_duration"},
+            )
+        )
+        assert plan([EPISODE_URI], "batch", None, False)
 
         with pytest.raises(SystemExit) as excinfo:
             plan(
@@ -828,27 +778,6 @@ class TestTheRenderedPlanTask:
                 ["episode_duration"],
                 ["sync", "meta", "labels", "media"],
             )
-
-        assert excinfo.value.code == 99
-
-    def test_a_conf_string_that_spells_no_leaves_the_filter_on(
-        self, project: Path, plan: RenderedPlan
-    ) -> None:
-        """The direction where a regression is silent.
-
-        Reading a false spelling as true does not fail anything: the stage
-        simply processes everything, which is what it did before this filter
-        existed. So the corpus stays correct and the run just costs what #172
-        was about, forever, with nothing saying so. Truthiness on the raw
-        string (``bool(all_stages)``) is the obvious wrong implementation, and
-        "false" is truthy under it. This pins that the rendered plan parses
-        the flag at all; every spelling is covered by
-        ``test_stage_execution.py::TestConfFlags``.
-        """
-        _ingest(project)
-
-        with pytest.raises(SystemExit) as excinfo:
-            plan([EPISODE_URI], "batch", None, "false")
 
         assert excinfo.value.code == 99
 
@@ -883,24 +812,14 @@ async def gate_check(ep: hflow.Episode) -> hflow.CheckResult:
         assert _stage(first, hflow.Stage.META).counts["processed"] == 1
         assert _stage(first, hflow.Stage.META).counts["quarantined"] == 1
 
-        updated_pipeline = """
-import hflow
-
-app = hflow.App("granular-demo", default_checks=())
-
-@app.check(version="1")
-async def initial_check(ep: hflow.Episode) -> hflow.CheckResult:
-    return hflow.CheckResult(measurements={"initial_ran": 1.0})
-
-@app.check(version="1", critical=True)
-async def gate_check(ep: hflow.Episode) -> hflow.CheckResult:
-    verdict = "episode_0002" not in str(ep.path)
-    return hflow.CheckResult(measurements={"gate_ran": 1.0}, verdict=verdict)
-
+        updated_pipeline = (
+            initial_pipeline
+            + """
 @app.check(version="1")
 async def newly_added_check(ep: hflow.Episode) -> hflow.CheckResult:
     return hflow.CheckResult(measurements={"new_ran": 1.0})
 """
+        )
         (project / "pipeline.py").write_text(updated_pipeline)
         second = _ingest(project, EPISODE_URI, ep2_uri)
 
@@ -912,13 +831,14 @@ async def newly_added_check(ep: hflow.Episode) -> hflow.CheckResult:
         connection = open_catalog_connection(project / "data" / "catalog")
         try:
             measurements = connection.execute(
-                "SELECT check_name, count(*) FROM measurements_latest "
-                "GROUP BY check_name ORDER BY check_name"
+                "SELECT check_name, count(*) FROM measurements GROUP BY check_name"
             ).fetchall()
-            counts_by_check = dict(measurements)
-            assert counts_by_check["initial_check"] == 2
-            assert counts_by_check["gate_check"] == 2
-            assert counts_by_check["newly_added_check"] == 1
+            expected_counts = {"initial_check": 2, "gate_check": 2, "newly_added_check": 1}
+            assert dict(measurements) == expected_counts
+            latest = connection.execute(
+                "SELECT check_name, count(*) FROM measurements_latest GROUP BY check_name"
+            ).fetchall()
+            assert dict(latest) == expected_counts
         finally:
             connection.close()
 

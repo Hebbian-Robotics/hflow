@@ -20,7 +20,6 @@ from httpx2 import Request, Response
 from huggingface_hub.errors import RemoteEntryNotFoundError
 
 import hflow.importers.lerobot as lerobot_importer
-from hflow.storage import StorageRoot
 
 TWO_CAMERA_KEYS = ("observation.images.up", "observation.images.side")
 V3_DATA_PATH_TEMPLATE = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
@@ -287,15 +286,3 @@ def stub_single_shard_hub_corpus(
             shutil.copy(corpus_root / SINGLE_DATA_FILE, destination)
 
     stub_hub_download(monkeypatch, supply_corpus_file)
-
-
-def publish_staged_episode(
-    storage: StorageRoot, staged: Path, episode_index: int
-) -> lerobot_importer._PublishedEpisode:
-    """Publish ``staged`` at the episode's landing key and return its receipt."""
-    published_uri = storage.publish(staged, lerobot_importer._landing_relative_key(episode_index))
-    return {
-        "uri": published_uri,
-        "content_id": lerobot_importer.content_episode_id(staged),
-        "size_bytes": staged.stat().st_size,
-    }

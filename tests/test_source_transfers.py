@@ -103,23 +103,23 @@ def test_rejected_transfer_never_replaces_existing_bytes(tmp_path: Path, mismatc
 
 def _range_getter(
     payload: bytes, metadata: Mapping[str, object], *, trim: int = 0, extra: bytes = b""
-) -> tuple[SourceObjectGetter, list[Mapping[str, object]]]:
-    requests: list[Mapping[str, object]] = []
+) -> SourceObjectGetter:
 
     def get_source(
         _store: object, _name: str, *, options: Mapping[str, object] | None = None
     ) -> SourceResponse:
         assert options is not None
-        requests.append(options)
+        if options.get("version") != "reviewed":
+            raise FileNotFoundError("unknown revision")
         start, stop = cast("tuple[int, int]", options["range"])
         return SourceResponse(metadata, (payload[start : stop - trim], extra))
 
-    return get_source, requests
+    return get_source
 
 
 def test_range_reads_request_the_pinned_revision_and_exact_bytes() -> None:
     payload = bytes(range(200))
-    get_source, requests = _range_getter(
+    get_source = _range_getter(
         payload, {"path": "media/source", "version": "reviewed", "size": len(payload)}
     )
     reader = PinnedSourceRangeReader(
@@ -129,7 +129,6 @@ def test_range_reads_request_the_pinned_revision_and_exact_bytes() -> None:
     )
     assert reader.size_bytes == len(payload)
     assert reader.read_range(10, 74) == payload[10:74]
-    assert requests == [{"version": "reviewed", "range": (10, 74)}]
 
 
 @pytest.mark.parametrize("mismatch", ["revision", "path", "size", "short", "long", "request"])
@@ -142,7 +141,7 @@ def test_a_range_from_a_different_object_or_a_partial_body_is_refused(mismatch: 
         metadata["path"] = "other"
     if mismatch == "size":
         metadata["size"] = 201
-    get_source, _requests = _range_getter(
+    get_source = _range_getter(
         payload,
         metadata,
         trim=1 if mismatch == "short" else 0,
@@ -187,7 +186,7 @@ def test_a_replaced_object_fails_probing_as_a_read_error_through_loopback(
         check=True, capture_output=True, timeout=60,
     )  # fmt: skip
     payload = source_path.read_bytes()
-    get_source, _requests = _range_getter(
+    get_source = _range_getter(
         payload, {"path": "media/source", "version": "latest", "size": len(payload)}
     )
     reader = PinnedSourceRangeReader(

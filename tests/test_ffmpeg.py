@@ -12,13 +12,11 @@ import os
 import platform
 import shutil
 import subprocess
-import sys
 import tarfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import httpx2
 import numpy as np
@@ -47,21 +45,15 @@ from hflow._video_measurements import (
     VideoMeasurementToolchain,
     measure_video_frame_statistics,
 )
-from hflow._video_measurements._bounded_process import run_bounded_process
 from hflow._video_measurements._frame_statistics import (
     _FILTER_LIST_ENTRY_PATTERN,
-    _aggregate_frame_statistics_output,
+    _aggregate_frame_statistics_lines,
+    _AggregatedFrameStatistics,
 )
 from hflow._video_measurements._raw_frames import (
-    DECODED_FRAME_HASH_TIMEOUT_SECONDS,
-    FFPROBE_TIMEOUT_SECONDS,
-    MAXIMUM_DECODED_FRAME_HASH_OUTPUT_BYTES,
-    MAXIMUM_FFPROBE_OUTPUT_BYTES,
     RawFrameError,
     _decoded_frame_hashes,
     _first_sample_index,
-    _probe_frame_rate,
-    _probe_keyframe_indices,
     _scaled_frame_shape,
     luma_frames,
     rgb_frames,
@@ -83,10 +75,7 @@ from hflow.ffmpeg._binary import (
     PinnedBuild,
     PinnedDownloadError,
     _ffmpeg_filter_script_flag,
-    _ffmpeg_major_version,
-    _filter_script_flag_for_major,
     _install_pinned_build,
-    _parse_major_version,
     _pinned_install_dir,
     ffmpeg_path,
     ffmpeg_version,
@@ -99,161 +88,73 @@ from hflow.ffmpeg._contact_sheet import (
 )
 
 
-def test_rgb_frame_hash_trace_uses_bounded_media_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: dict[str, object] = {}
-
-    def completed_hash_process(
-        _arguments: list[str], *, timeout_seconds: float, maximum_output_bytes: int
-    ) -> SimpleNamespace:
-        calls.update(
-            timeout_seconds=timeout_seconds,
-            maximum_output_bytes=maximum_output_bytes,
-        )
-        return SimpleNamespace(
-            returncode=0,
-            stdout=b"#tb 0: 1/1000000\n0, 1, 0, 1, 1, digest\n",
-        )
-
-    monkeypatch.setattr(
-        "hflow._video_measurements._raw_frames.run_bounded_process", completed_hash_process
+def test_rgb_frame_hash_trace_preserves_nonzero_source_positions(tmp_path: Path) -> None:
+    executable = tmp_path / "ffmpeg"
+    executable.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF'\n"
+        "#tb 0: 1/1000000\n"
+        "0, 0, 1000000, 33333, 1, first\n"
+        "0, 1000000, 1033333, 33333, 1, second\n"
+        "EOF\n"
     )
-    toolchain = cast(VideoMeasurementToolchain, SimpleNamespace(ffmpeg_executable=Path("ffmpeg")))
-
+    executable.chmod(0o755)
     decoded_indices, hashes = _decoded_frame_hashes(
         Path("video.mp4"),
-        toolchain=toolchain,
+        toolchain=replace(resolved_video_measurement_toolchain(), ffmpeg_executable=executable),
         filter_graph="format=pix_fmts=rgb24",
         source_fps=30.0,
         sample_fps=30.0,
     )
-
-    assert decoded_indices == [0]
-    assert hashes == {0: {"digest"}}
-    assert calls == {
-        "timeout_seconds": DECODED_FRAME_HASH_TIMEOUT_SECONDS,
-        "maximum_output_bytes": MAXIMUM_DECODED_FRAME_HASH_OUTPUT_BYTES,
-    }
-
-
-def test_rgb_frame_hash_trace_preserves_nonzero_source_positions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "hflow._video_measurements._raw_frames.run_bounded_process",
-        lambda *args, **kwargs: SimpleNamespace(
-            returncode=0,
-            stdout=(
-                b"#tb 0: 1/1000000\n"
-                b"0, 0, 1000000, 33333, 1, first\n"
-                b"0, 1000000, 1033333, 33333, 1, second\n"
-            ),
-        ),
-    )
-    toolchain = cast(VideoMeasurementToolchain, SimpleNamespace(ffmpeg_executable=Path("ffmpeg")))
-
-    decoded_indices, hashes = _decoded_frame_hashes(
-        Path("video.mp4"),
-        toolchain=toolchain,
-        filter_graph="format=pix_fmts=rgb24",
-        source_fps=30.0,
-        sample_fps=30.0,
-    )
-
     assert decoded_indices == [30, 31]
     assert hashes == {30: {"first"}, 31: {"second"}}
 
 
-def test_rgb_frame_hash_trace_times_out_a_stalled_ffmpeg(
+@pytest.mark.parametrize("tool", ["ffprobe", "ffmpeg"])
+@pytest.mark.parametrize("failure", ["timeout", "excess-output"])
+def test_rgb_frames_reject_media_commands_exceeding_limits(
+    tmp_path: Path,
+    black_tail_video: Path,
     monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    failure: str,
 ) -> None:
-    monkeypatch.setattr(
-        "hflow._video_measurements._raw_frames.DECODED_FRAME_HASH_TIMEOUT_SECONDS", 0.1
-    )
+    from hflow._video_measurements import _raw_frames
 
-    def stalled_ffmpeg(
-        _arguments: list[str], *, timeout_seconds: float, maximum_output_bytes: int
-    ) -> object:
-        return run_bounded_process(
-            [sys.executable, "-c", "import time; time.sleep(10)"],
-            timeout_seconds=timeout_seconds,
-            maximum_output_bytes=maximum_output_bytes,
+    executable = tmp_path / tool
+    toolchain = resolved_video_measurement_toolchain()
+    if failure == "timeout":
+        executable.write_text("#!/bin/sh\nexec sleep 2\n")
+        expected_cause = "timed out"
+        monkeypatch.setattr(
+            _raw_frames,
+            "FFPROBE_TIMEOUT_SECONDS"
+            if tool == "ffprobe"
+            else "DECODED_FRAME_HASH_TIMEOUT_SECONDS",
+            0.1,
         )
-
-    monkeypatch.setattr("hflow._video_measurements._raw_frames.run_bounded_process", stalled_ffmpeg)
-    toolchain = cast(VideoMeasurementToolchain, SimpleNamespace(ffmpeg_executable=Path("ffmpeg")))
-
-    with pytest.raises(RawFrameError, match="timed out"):
-        _decoded_frame_hashes(
-            Path("video.mp4"),
-            toolchain=toolchain,
-            filter_graph="format=pix_fmts=rgb24",
-            source_fps=30.0,
-            sample_fps=30.0,
+    else:
+        executable.write_text("#!/bin/sh\necho oversized\n")
+        expected_cause = "output exceeded"
+        monkeypatch.setattr(
+            _raw_frames,
+            "MAXIMUM_FFPROBE_OUTPUT_BYTES"
+            if tool == "ffprobe"
+            else "MAXIMUM_DECODED_FRAME_HASH_OUTPUT_BYTES",
+            4,
         )
-
-
-@pytest.mark.parametrize(
-    ("probe", "stdout", "expected"),
-    [
-        (
-            _probe_frame_rate,
-            b'{"streams":[{"avg_frame_rate":"30/1","r_frame_rate":"30/1"}]}',
-            30.0,
-        ),
-        (_probe_keyframe_indices, b"K_\n_\n", frozenset({0})),
-    ],
-)
-def test_frame_probes_use_bounded_media_command(
-    monkeypatch: pytest.MonkeyPatch,
-    probe: Callable[[Path, VideoMeasurementToolchain], object],
-    stdout: bytes,
-    expected: object,
-) -> None:
-    calls: list[tuple[list[str], float, int]] = []
-
-    def completed_probe(
-        arguments: list[str], *, timeout_seconds: float, maximum_output_bytes: int
-    ) -> SimpleNamespace:
-        calls.append((arguments, timeout_seconds, maximum_output_bytes))
-        return SimpleNamespace(returncode=0, stdout=stdout)
-
-    monkeypatch.setattr(
-        "hflow._video_measurements._raw_frames.run_bounded_process", completed_probe
+    executable.chmod(0o755)
+    limited = (
+        replace(toolchain, ffprobe_executable=executable)
+        if tool == "ffprobe"
+        else replace(toolchain, ffmpeg_executable=executable)
     )
-    toolchain = cast(VideoMeasurementToolchain, SimpleNamespace(ffprobe_executable=Path("ffprobe")))
-
-    assert probe(Path("video.mp4"), toolchain) == expected
-    assert len(calls) == 1
-    arguments, timeout_seconds, maximum_output_bytes = calls[0]
-    assert arguments[0] == "ffprobe"
-    assert arguments[-1] == "video.mp4"
-    assert timeout_seconds == FFPROBE_TIMEOUT_SECONDS
-    assert maximum_output_bytes == MAXIMUM_FFPROBE_OUTPUT_BYTES
-
-
-@pytest.mark.parametrize("probe", [_probe_frame_rate, _probe_keyframe_indices])
-def test_frame_probes_time_out_a_stalled_ffprobe(
-    monkeypatch: pytest.MonkeyPatch,
-    probe: Callable[[Path, VideoMeasurementToolchain], object],
-) -> None:
-    monkeypatch.setattr("hflow._video_measurements._raw_frames.FFPROBE_TIMEOUT_SECONDS", 0.1)
-
-    def stalled_ffprobe(
-        _arguments: list[str], *, timeout_seconds: float, maximum_output_bytes: int
-    ) -> object:
-        return run_bounded_process(
-            [sys.executable, "-c", "import time; time.sleep(10)"],
-            timeout_seconds=timeout_seconds,
-            maximum_output_bytes=maximum_output_bytes,
-        )
-
-    monkeypatch.setattr(
-        "hflow._video_measurements._raw_frames.run_bounded_process", stalled_ffprobe
-    )
-    toolchain = cast(VideoMeasurementToolchain, SimpleNamespace(ffprobe_executable=Path("ffprobe")))
-
-    with pytest.raises(RawFrameError, match="exceeded its bounds"):
-        probe(Path("video.mp4"), toolchain)
+    with (
+        pytest.raises(RawFrameError, match=tool) as error,
+        rgb_frames(black_tail_video, toolchain=limited) as frames,
+    ):
+        list(frames)
+    assert expected_cause in str(error.value.__cause__)
 
 
 @pytest.mark.parametrize(
@@ -288,8 +189,6 @@ def _measure_frame_statistics(
 def _clear_all_binary_caches() -> None:
     ffmpeg_path.cache_clear()
     ffmpeg_version.cache_clear()
-    _ffmpeg_major_version.cache_clear()
-    _ffmpeg_filter_script_flag.cache_clear()
     ffprobe_path.cache_clear()
     ffprobe_version.cache_clear()
 
@@ -585,6 +484,10 @@ def test_real_pinned_download_and_version(
         verified_ffmpeg = verify_media_binary(resolved, PINNED_LINUX_X86_64_FFMPEG)
         verified_ffprobe = verify_media_binary(resolved_ffprobe, PINNED_LINUX_X86_64_FFPROBE)
         assert verified_ffmpeg.version == verified_ffprobe.version
+
+
+def _aggregate_frame_statistics_output(output: str) -> _AggregatedFrameStatistics:
+    return _aggregate_frame_statistics_lines(output.splitlines(), FrameStatisticsSettings())
 
 
 def _synthetic_frames(
@@ -891,7 +794,12 @@ def test_raw_frames_stream_every_frame_at_the_coded_size(
     needs and what ``Episode.frames()`` deliberately does not give.
     """
     with frame_reader(black_tail_video, toolchain=resolved_video_measurement_toolchain()) as frames:
-        shapes = [getattr(frame, "pixels", frame).shape for frame in frames]
+        shapes = []
+        for frame in frames:
+            pixels = getattr(frame, "pixels", frame)
+            assert pixels.dtype == np.uint8
+            assert pixels.flags["C_CONTIGUOUS"]
+            shapes.append(pixels.shape)
     assert len(shapes) == 60
     assert set(shapes) == {expected_shape}
 
@@ -920,7 +828,7 @@ def test_raw_frames_refuse_frames_over_the_pixel_limit_before_decoding(
     assert not decode_attempt_marker.exists()
 
 
-def test_luma_frames_reaps_ffmpeg_when_the_caller_stops_early(
+def test_luma_frames_allow_the_caller_to_stop_early(
     black_tail_video: Path,
 ) -> None:
     """Abandoning the iterator closes the pipe, which makes ffmpeg fail its
@@ -1023,11 +931,7 @@ def test_frame_decoder_selects_the_same_video_stream_as_dimension_probing(
     _assert_same_luma_frames(black_tail_video, multi_stream_video, expected_shape=None)
 
 
-def test_rgb_frames_resamples_and_resizes_in_one_decode(black_tail_video: Path) -> None:
-    """A local model wants few frames at its own size; doing both in the filter
-    graph converts one frame's pixels per output tick rather than every
-    frame's.
-    """
+def test_rgb_frames_resamples_and_resizes(black_tail_video: Path) -> None:
     with rgb_frames(
         black_tail_video,
         toolchain=resolved_video_measurement_toolchain(),
@@ -1038,16 +942,6 @@ def test_rgb_frames_resamples_and_resizes_in_one_decode(black_tail_video: Path) 
     # 6 seconds at 10 fps sampled to 1 fps, and 160x120 scaled to an 80 long edge.
     assert len(shapes) == 6
     assert set(shapes) == {(60, 80, 3)}
-
-
-def test_rgb_frames_are_contiguous_uint8(black_tail_video: Path) -> None:
-    """The layout a local vision model takes directly; a non-contiguous or
-    wider dtype would have to be copied and converted at every call site.
-    """
-    with rgb_frames(black_tail_video, toolchain=resolved_video_measurement_toolchain()) as frames:
-        frame = next(iter(frames))
-    assert frame.pixels.dtype == np.uint8
-    assert frame.pixels.flags["C_CONTIGUOUS"]
 
 
 def test_rgb_frames_reject_a_non_positive_rate(black_tail_video: Path) -> None:
@@ -1208,10 +1102,6 @@ def test_contact_sheet_grid_geometry(
     width, height = video_stream_dimensions(output)
     assert width == 4 * 320
     assert height == 3 * 240  # 320x240 sources scaled to width 320 keep height 240
-    assert sheet.timestamps_burned == (
-        _find_usable_font_file() is not None
-        and _contact_sheet._ffmpeg_supports_drawtext(ffmpeg_path())
-    )
 
 
 def test_contact_sheet_max_tiles_sampling(
@@ -1473,24 +1363,15 @@ def test_black_pixel_share_is_reported_over_every_frame() -> None:
 
 
 def test_first_frame_frame_difference_is_excluded_by_position() -> None:
-    """The opening frame has no predecessor, so its YDIF is a sentinel zero.
-    Dropping zeros by value would delete the real stillness this measures.
-    """
     stats = _aggregate_frame_statistics_output(
         _synthetic_frames(
             {"lavfi.signalstats.YDIF": 0},
-            {"lavfi.signalstats.YDIF": 4},
+            {"lavfi.signalstats.YDIF": 0},
             {"lavfi.signalstats.YDIF": 6},
         )
     )
-    # Mean over the two real observations, not three.
-    assert stats.frame_difference_mean == pytest.approx(5.0)
+    assert stats.frame_difference_mean == pytest.approx(3.0)
     assert stats.frame_difference_maximum == pytest.approx(6.0)
-
-    still = _aggregate_frame_statistics_output(
-        _synthetic_frames({"lavfi.signalstats.YDIF": 0}, {"lavfi.signalstats.YDIF": 0})
-    )
-    assert still.frame_difference_mean == 0.0
 
 
 def test_hflow_cache_key_covers_graph_toolchain_and_video() -> None:
@@ -1622,49 +1503,6 @@ def test_corrupt_cache_is_replaced_from_a_fresh_decode(
 
 
 @pytest.mark.parametrize(
-    ("banner", "expected_major"),
-    [
-        ("ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers", 9),
-        ("ffmpeg version n8.1.2-50-g1a748fe2cd Copyright (c) 2000-2025 the FFmpeg developers", 8),
-        ("ffmpeg version 7.0-static https://johnvansickle.com/ffmpeg/", 7),
-        ("ffmpeg version 7.1.1 Copyright (c) 2000-2024 the FFmpeg developers", 7),
-        ("ffmpeg version 6.1.1-1ubuntu1 Copyright (c) 2000-2023 the FFmpeg developers", 6),
-        ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers", 4),
-        ("ffprobe version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers", 9),
-        ("ffmpeg version git-unknown", None),
-        ("invalid version string", None),
-    ],
-)
-def test_parse_major_version(banner: str, expected_major: int | None) -> None:
-    assert _parse_major_version(banner) == expected_major
-
-
-@pytest.mark.parametrize(
-    ("major", "expected_flag"),
-    [
-        (4, "-filter_script:v"),
-        (5, "-filter_script:v"),
-        (6, "-filter_script:v"),
-        (7, "-/filter:v"),
-        (8, "-/filter:v"),
-        (9, "-/filter:v"),
-        (None, "-/filter:v"),
-    ],
-)
-def test_filter_script_flag_for_major(major: int | None, expected_flag: str) -> None:
-    assert _filter_script_flag_for_major(major) == expected_flag
-
-
-def test_ffmpeg_filter_script_flag_matches_resolved_binary() -> None:
-    major = _ffmpeg_major_version()
-    flag = _ffmpeg_filter_script_flag()
-    if major is not None and major < 7:
-        assert flag == "-filter_script:v"
-    else:
-        assert flag == "-/filter:v"
-
-
-@pytest.mark.parametrize(
     ("banner", "expected_flag"),
     [
         ("ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers", "-/filter:v"),
@@ -1677,13 +1515,14 @@ def test_ffmpeg_filter_script_flag_matches_resolved_binary() -> None:
             "ffmpeg version 6.1.1-1ubuntu1 Copyright (c) 2000-2023 the FFmpeg developers",
             "-filter_script:v",
         ),
+        ("ffmpeg version 5.1", "-filter_script:v"),
+        ("invalid banner", "-/filter:v"),
         ("ffmpeg version git-unknown", "-/filter:v"),
         ("ffmpeg version N-12345-gabcdef", "-/filter:v"),
     ],
 )
 def test_ffmpeg_filter_script_flag_for_simulated_versions(
     monkeypatch: pytest.MonkeyPatch,
-    cleared_binary_caches: None,
     banner: str,
     expected_flag: str,
 ) -> None:

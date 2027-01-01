@@ -142,6 +142,7 @@ def test_enrichment_labels_and_artifacts_land_in_the_catalog(
                 dict,
                 {
                     "caption": "synthetic joints wiggle",
+                    "artifact_notes": "s3://bucket/notes",
                     # real labelers return NumPy scalars; they must store, not NULL out
                     "confidence": np.float32(0.9),
                 },
@@ -157,6 +158,9 @@ def test_enrichment_labels_and_artifacts_land_in_the_catalog(
     assert _first_catalog_row(
         data_root, "SELECT value_double FROM measurements WHERE key = 'confidence'"
     ) == pytest.approx((np.float32(0.9).item(),))
+    assert _first_catalog_row(
+        data_root, "SELECT value_text FROM measurements WHERE key = 'artifact_notes'"
+    ) == ("s3://bucket/notes",)
     artifact_row = _first_catalog_row(
         data_root, "SELECT value_text FROM measurements WHERE key = 'artifact/segments'"
     )
@@ -247,35 +251,6 @@ def test_a_step_output_claiming_the_artifact_namespace_is_refused(
     with pytest.raises(ValueError, match=refusal_pattern):
         asyncio.run(app.test(source_episode, verbose=False, record=True))
     assert list((data_root / "catalog" / "episodes").glob("*.parquet")) == []
-
-
-def test_labels_near_the_artifact_namespace_still_land_with_real_artifacts(
-    source_episode: Path, tmp_path: Path
-) -> None:
-    """Only the exact `artifact/` prefix is reserved; real artifacts land unchanged."""
-    data_root = tmp_path / "data"
-    artifact_dir = tmp_path / "artifacts"
-    artifact_dir.mkdir()
-    app = hflow.App("artifact-boundary", data_root=data_root)
-
-    @app.enrich(version="1")
-    def labeling(ep: hflow.Episode) -> hflow.EnrichmentResult:
-        artifact_path = artifact_dir / "segments.json"
-        artifact_path.write_text(json.dumps({"segments": []}))
-        return hflow.EnrichmentResult(
-            labels=cast(dict, {"artifact_notes": "s3://bucket/notes"}),
-            artifacts={"segments": artifact_path},
-        )
-
-    asyncio.run(app.test(source_episode, verbose=False, record=True))
-    assert _first_catalog_row(
-        data_root, "SELECT value_text FROM measurements WHERE key = 'artifact_notes'"
-    ) == ("s3://bucket/notes",)
-    artifact_row = _first_catalog_row(
-        data_root, "SELECT value_text FROM measurements WHERE key = 'artifact/segments'"
-    )
-    assert artifact_row is not None
-    assert str(artifact_row[0]).endswith("segments.json")
 
 
 _EGOCENTRIC_PIPELINE = Path(__file__).resolve().parents[1] / "examples/egocentric/pipeline.py"

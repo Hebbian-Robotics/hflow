@@ -13,7 +13,6 @@ from hflow._artifact_publication import (
     ArtifactPublished,
     publish_enrichment_artifacts,
 )
-from hflow.episode import _sanitize_topic
 from hflow.storage import LocalStorageRoot
 from hflow.testing import SyntheticEpisodeSpec, synthesize_episode
 
@@ -62,16 +61,12 @@ def test_each_artifact_location_publishes_under_its_lifetime_key(tmp_path: Path)
         "sheet",
         "report",
     ]
-    step_directory = run_dir / "artifacts" / f"{_sanitize_topic('my step')}-3"
-    clip_directory = (
-        f"{_sanitize_topic('/cam/clip')}-{hashlib.sha256(b'/cam/clip').hexdigest()[:8]}"
-    )
-    report_directory = f"{_sanitize_topic('report')}-{hashlib.sha256(b'report').hexdigest()[:8]}"
-    # Scratch is cleared by a sync rewrite, so its key names the content.
+    step_directory = run_dir / "artifacts/my_step-26be95be81f3-3"
+    clip_directory = "cam_clip-5854430f482e-5854430f"
+    report_directory = "report-845e91831319-845e9183"
     assert Path(uris["/cam/clip"]) == (
         step_directory / clip_directory / hashlib.sha256(b"scratch bytes").hexdigest() / "clip.mp4"
     )
-    # Durable files keep their established keys.
     assert Path(uris["sheet"]) == run_directory_file
     assert Path(uris["report"]) == step_directory / report_directory / "report.json"
     assert Path(uris["/cam/clip"]).read_bytes() == b"scratch bytes"
@@ -98,12 +93,7 @@ def test_symlink_uses_resolved_location_but_declared_filename(
         run_dir=run_dir,
     )
     assert isinstance(publication, ArtifactPublished)
-    named_directory = (
-        run_dir
-        / "artifacts"
-        / f"{_sanitize_topic('linked')}-1"
-        / f"{_sanitize_topic('linked')}-{hashlib.sha256(b'linked').hexdigest()[:8]}"
-    )
+    named_directory = run_dir / "artifacts/linked-2272bea616a0-1/linked-2272bea616a0-2272bea6"
     expected = {
         "scratch": named_directory / hashlib.sha256(b"target bytes").hexdigest() / "alias.txt",
         "run": target,

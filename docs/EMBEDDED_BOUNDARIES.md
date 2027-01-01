@@ -7,20 +7,20 @@ for processing with `App.process_many(record=False)`.
 
 ## Video preparation
 
-`hflow.importers.prepare_model_frames(source, output_directory, config,
-frame_indices, limits=..., transform_config=..., jpeg_quality=2)` selects ordered,
-distinct frame indices from the same H.264 model-video encoding used by
-`prepare_model_video`. Indices address the prepared fixed-rate excerpt, not source
-codec frames. It returns caller-owned JPEG paths, or the same unreadable and
-unsupported outcomes as model-video preparation. The intermediate video is
-removed, and failed preparations do not publish an output directory.
+[`hflow.importers.prepare_model_frames`](../src/hflow/importers/video.py) selects JPEGs from
+the fixed-rate H.264 excerpt produced by `prepare_model_video`. Supply distinct
+indices in increasing order on that excerpt's timeline. The caller owns the
+returned JPEGs. HFlow removes the intermediate video and publishes no output
+directory for unreadable or unsupported inputs.
 
-`hflow.media.probe_video(path, limits=VideoLimits(...))` returns one of:
+[`hflow.media.probe_video`](../src/hflow/media.py) accepts a local path or
+[a loopback source](./how-to/sample-source-video.md#sample-a-video-in-object-storage).
+Handle the returned `VideoInspection` by type.
 
-- `VideoProperties`: positive dimensions, finite positive frame rate and duration.
-  Duration uses decimal arithmetic; `duration_millis` rounds up for coverage plans.
-- `UnreadableVideo`: recognized input decode failure or malformed media properties.
-- `UnsupportedVideo`: properties exceed the caller's supported limits.
+- `VideoProperties` provides positive dimensions, frame rate and duration.
+  Duration uses decimal arithmetic and `duration_millis` rounds up for coverage plans.
+- `UnreadableVideo` indicates a recognized input decode failure or malformed properties.
+- `UnsupportedVideo` indicates properties outside the supplied `VideoLimits`.
 
 Duration comes from the first video stream, its `DURATION` tag, or the container
 when it contains exactly one stream. Longer audio never extends video coverage.
@@ -49,6 +49,14 @@ modules use only the standard library. Public exports load lazily, so these
 imports and their package-level equivalents do not initialize pipeline, media,
 or model code. All modules ship in the single `hflow` distribution; its normal
 installation dependencies are unchanged.
+
+## Batch planning
+
+[`plan_batches` and `plan_batches_from_files`](../src/hflow/batching.py)
+balance bytes and keep each input whole. Set `maximum_items_per_batch` to cap
+the item count. A fixed `batch_count` that cannot accommodate all items under
+that cap raises before returning a plan. With `target_batch_bytes`, the planner
+opens additional batches as needed and gives an oversized item its own batch.
 
 ## Bounded media commands
 
@@ -86,13 +94,6 @@ and access-log configuration to Uvicorn. Embedding applications and external
 servers should configure handlers themselves instead of relying on either
 command-line entry point's policy.
 
-`plan_batches(..., maximum_items_per_batch=N)` optionally caps complete inputs
-per batch while retaining byte balancing. In fixed-count mode, an impossible
-combination of batch count and item cap raises before returning a plan. Capacity
-mode opens more batches as necessary, and an oversized input still stays whole
-in its own batch. `plan_batches_from_files` accepts the same option. Omitting
-the cap preserves existing behavior.
-
 ## Episode preparation
 
 `hflow.importers.prepare_video_episode(source, output, config, limits=...)`
@@ -105,7 +106,7 @@ window encoding in an existing integration requires checking metric equivalence.
 
 ## Immutable source transfers
 
-`hflow.sources.download_source(store, expectation, destination, limits=...)`
+[`hflow.sources.download_source`](../src/hflow/sources.py)
 uses a caller-configured obstore store, available through `hflow[bucket]`.
 A custom `object_getter` may implement `SourceObjectGetter` instead; that path
 does not require obstore. Core never discovers credentials or writes to the store.
@@ -124,6 +125,10 @@ is private provider context and must not be serialized into external results.
 The elapsed budget is checked between chunks. Configure provider request/read
 timeouts as well, since a synchronous provider can block inside a read.
 
+For [range reads](./how-to/sample-source-video.md#sample-a-video-in-object-storage),
+`PinnedSourceRangeReader` requires a positive pinned size and refuses a SHA-256
+expectation because partial reads cannot verify a whole-object digest.
+
 ## Evidence and result projection
 
 `CameraQualityEvidence.from_measurements(measurements, camera_topic)` parses the
@@ -133,20 +138,20 @@ These measurements describe the processed stream; the caller defines coverage,
 assessment duration, and acceptance thresholds. `finite_measurement` rejects
 booleans, nonfinite values, and values outside an explicit range.
 
-`hflow.results.project_results(report, selections)` produces an immutable
-`ResultProjection`. Each `CheckSelection` names an internal check, a public alias,
-and a mapping from public measurement names to internal keys. There is no implicit
-export-all mode. Missing requested checks or measurements raise instead of silently
-omitting evidence. Callers remain responsible for the contents of selected values.
+[`hflow.results.project_results`](../src/hflow/results.py) takes explicit
+`CheckSelection` values mapping public check and measurement names to internal
+ones. Unknown checks raise. For a measured check, an unknown measurement key
+also raises. A selected measurement that
+the pipeline superseded makes the whole selection unavailable, even if other
+measurements survived.
 
-Successful execution produces `MeasuredCheck` with scalar measurements and an
-independent optional quality verdict. Other outcomes are `UnavailableCheck` with
-`error`, `skipped`, or `superseded`. Paths, registration objects, diagnostic text,
-tags, and unselected measurements are absent. `to_payload()` returns schema version
-1; `to_json(maximum_bytes=...)` rejects an oversized UTF-8 result. The limit applies
-to serialized output, not to the memory already occupied by the input report.
-Transport adapters own parsing their incoming wire contracts and their disclosure
-and payload-size policies.
+A `MeasuredCheck` keeps scalar measurements separate from the optional quality
+verdict. An `UnavailableCheck` distinguishes errors, skips and superseded checks.
+See [projection examples](../tests/test_result_projection.py) for the exact
+payload. It excludes paths, registration objects, diagnostics, tags and
+unselected measurements. Callers own disclosure of selected values.
+`to_json(maximum_bytes=...)` caps UTF-8 output size. It cannot bound memory
+already occupied by the input report.
 
 ## Offline tool verification
 

@@ -16,17 +16,24 @@ from hflow.ffmpeg import (
 
 
 @pytest.mark.parametrize(
-    "program",
+    ("program", "timeout_seconds", "failure"),
     [
-        "import time; time.sleep(10)",
-        "import sys; sys.stdout.write('x' * 10000)",
-        "import sys; sys.stderr.write('secret' * 10000)",
+        ("import time; time.sleep(10)", 0.1, "timed out"),
+        (
+            "import sys; sys.stdout.write('x' * 50); sys.stderr.write('secret' * 9)",
+            10,
+            "output exceeded",
+        ),
     ],
 )
-def test_media_process_limits_raise_operational_errors(program: str) -> None:
-    with pytest.raises(MediaToolError) as captured:
+def test_media_process_limits_raise_operational_errors(
+    program: str, timeout_seconds: float, failure: str
+) -> None:
+    with pytest.raises(MediaToolError, match=failure) as captured:
         run_media_command(
-            [sys.executable, "-c", program], timeout_seconds=0.1, maximum_output_bytes=100
+            [sys.executable, "-c", program],
+            timeout_seconds=timeout_seconds,
+            maximum_output_bytes=100,
         )
     assert "secret" not in str(captured.value)
 
@@ -36,7 +43,7 @@ def test_encoder_failure_is_never_classified_as_unreadable() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; sys.stderr.write(\"Unknown encoder 'private-encoder'\"); sys.exit(1)",
+            "import sys; sys.stderr.write(\"Corrupt input packet. Unknown encoder 'private-encoder'\"); sys.exit(1)",
         ],
         timeout_seconds=10,
     )

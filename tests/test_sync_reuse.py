@@ -67,15 +67,16 @@ def test_an_unchanged_source_is_not_transcoded_twice(
     app = hflow.App("reuse", data_root=tmp_path / "data", default_checks=())
 
     first = _sync(app, source)
-    # Read BEFORE the second run: reading after would compare the same file
-    # against itself and pass whatever happened.
+    marker_path = first.canonical_path.parent / ".sync-complete.json"
+    marker_before = marker_path.read_bytes()
     mtime_after_first = first.canonical_path.stat().st_mtime_ns
     second = _sync(app, source)
 
     assert (first.stamps.ffmpeg_version != FFMPEG_VERSION_NOT_USED) is uses_ffmpeg
     assert first.sync_reused is False
     assert second.sync_reused is True
-    # The canonical file was not rewritten, which is the whole point.
+    assert marker_path.read_bytes() == marker_before
+    assert "reused the existing canonical episode" in second.summary()
     assert second.canonical_path.stat().st_mtime_ns == mtime_after_first
     assert first.stamps == second.stamps
 
@@ -223,7 +224,7 @@ def test_a_marker_without_a_witness_transcodes_once_and_gains_one(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    "present_fields",
+    "witness_fields",
     [
         ("source_digest",),
         ("ffmpeg_version",),
@@ -231,57 +232,27 @@ def test_a_marker_without_a_witness_transcodes_once_and_gains_one(tmp_path: Path
         ("source_digest", "ffmpeg_version"),
         ("source_digest", "transform_kind"),
         ("ffmpeg_version", "transform_kind"),
+        pytest.param(("source_digest", "ffmpeg_version", "transform_kind"), id="unknown-kind"),
     ],
 )
-def test_every_partial_reuse_witness_stays_readable_but_is_not_reused(
-    tmp_path: Path, present_fields: tuple[str, ...]
+def test_incomplete_or_unknown_witness_allows_metadata_but_forces_sync(
+    tmp_path: Path, witness_fields: tuple[str, ...]
 ) -> None:
     source = _episode(tmp_path / "episode_0001.mcap")
-    app = hflow.App("partial-witness", data_root=tmp_path / "data", default_checks=())
+    app = hflow.App("unusable-witness", data_root=tmp_path / "data", default_checks=())
     first = _sync(app, source)
 
     marker_path = first.canonical_path.parent / ".sync-complete.json"
     marker_payload = json.loads(marker_path.read_text())
-    witness_fields = {"source_digest", "ffmpeg_version", "transform_kind"}
-    marker_payload = {
-        key: value
-        for key, value in marker_payload.items()
-        if key not in witness_fields or key in present_fields
-    }
-    marker_path.write_text(json.dumps(marker_payload, sort_keys=True) + "\n")
-
-    # Pin the mechanism, not only the outcome: the reader must drop the whole
-    # group. Read before the runs below, which rewrite the marker with a
-    # complete witness. Without this, the parse could go back to accepting a
-    # partial witness and the run below would still refuse reuse, on a later
-    # gate check rather than on this one.
-    assert _read_sync_completion_marker(marker_path).reuse_witness is None
-
-    metadata_only = asyncio.run(
-        app.process(source, record=False, stages={hflow.Stage.META}, verbose=False)
+    discarded_fields = {"source_digest", "ffmpeg_version", "transform_kind"}.difference(
+        witness_fields
     )
-    assert metadata_only.canonical_path == first.canonical_path
-
-    second = _sync(app, source)
-    assert second.sync_reused is False
-
-
-@pytest.mark.parametrize(
-    "raw_transform_kind", [None, "future-transform"], ids=["missing", "unknown"]
-)
-def test_a_marker_without_a_known_transform_kind_stays_readable_but_is_not_reused(
-    tmp_path: Path, raw_transform_kind: str | None
-) -> None:
-    source = _episode(tmp_path / "episode_0001.mcap")
-    app = hflow.App("unknown-kind", data_root=tmp_path / "data", default_checks=())
-    first = _sync(app, source)
-    marker_path = first.canonical_path.parent / ".sync-complete.json"
-    marker_payload = json.loads(marker_path.read_text())
-    if raw_transform_kind is None:
-        marker_payload.pop("transform_kind")
+    if discarded_fields:
+        for name in discarded_fields:
+            del marker_payload[name]
     else:
-        marker_payload["transform_kind"] = raw_transform_kind
-    marker_path.write_text(json.dumps(marker_payload, sort_keys=True) + "\n")
+        marker_payload["transform_kind"] = "future-transform"
+    marker_path.write_text(json.dumps(marker_payload))
 
     # Non-sync stages still accept old or future markers: the transform kind
     # is a reuse witness, not part of the marker's basic readability contract.
@@ -366,40 +337,14 @@ def test_later_stages_still_read_what_a_reused_sync_left(tmp_path: Path) -> None
     app = hflow.App("full", data_root=tmp_path / "data")
 
     first = asyncio.run(app.process(source, record=True, stages=None, verbose=False))
+    marker_path = first.canonical_path.parent / ".sync-complete.json"
+    marker_before = marker_path.read_bytes()
     second = asyncio.run(app.process(source, record=True, stages=None, verbose=False))
+    assert marker_path.read_bytes() == marker_before
 
     assert second.sync_reused is True
     assert not second.has_errors
     first_measured = {run.check.name for run in first.checks if run.result is not None}
     second_measured = {run.check.name for run in second.checks if run.result is not None}
+    assert first_measured
     assert first_measured == second_measured
-
-
-def test_the_summary_says_when_it_reused(tmp_path: Path) -> None:
-    source = _episode(tmp_path / "episode_0001.mcap")
-    app = hflow.App("summary", data_root=tmp_path / "data", default_checks=())
-    _sync(app, source)
-
-    summary = asyncio.run(
-        app.process(source, record=False, stages=SYNC_ONLY, verbose=False)
-    ).summary()
-
-    assert "reused the existing canonical episode" in summary
-
-
-@pytest.mark.parametrize("stage_set", [SYNC_ONLY, None])
-def test_reuse_never_leaves_the_marker_missing(
-    tmp_path: Path, stage_set: set[hflow.Stage] | None
-) -> None:
-    """The marker is cleared before a rewrite so a failed sync cannot leave a
-    stale canonical looking valid. Reuse must not trip that: it proved the
-    marker good rather than assuming a file on disk was."""
-    source = _episode(tmp_path / "episode_0001.mcap")
-    app = hflow.App("marker", data_root=tmp_path / "data", default_checks=())
-    first = asyncio.run(app.process(source, record=False, stages=stage_set, verbose=False))
-    marker_path = first.canonical_path.parent / ".sync-complete.json"
-    marker_before = marker_path.read_bytes()
-
-    asyncio.run(app.process(source, record=False, stages=stage_set, verbose=False))
-
-    assert marker_path.read_bytes() == marker_before

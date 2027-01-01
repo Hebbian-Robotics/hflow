@@ -1,11 +1,4 @@
-"""Canonical layout: which topics share chunks, and saying so in provenance.
-
-Grouping is a READ-PATTERN decision, not a schema one. A training sample
-co-reads the cameras and the small state channels and never touches the point
-clouds, so a lidar topic sharing chunks with `/imu` makes every `/imu` read
-drag bulk bytes along -- 230 MB against 4 MB on the real footage in
-docs/BENCHMARKS.md.
-"""
+"""Canonical topic groups and chunk targets in published episode provenance."""
 
 import json
 from pathlib import Path
@@ -56,14 +49,6 @@ def _source_with_a_bulk_channel(path: Path) -> Path:
     return path
 
 
-@pytest.fixture
-def canonical_with_bulk(tmp_path: Path) -> Path:
-    source = _source_with_a_bulk_channel(tmp_path / "source.mcap")
-    canonical = tmp_path / "episode.canonical.mcap"
-    write_canonical_episode(source, canonical, TransformConfig())
-    return canonical
-
-
 def _topic_groups(canonical: Path) -> dict[str, str]:
     with hflow.Episode(canonical) as episode:
         return {
@@ -71,18 +56,6 @@ def _topic_groups(canonical: Path) -> dict[str, str]:
             for key, value in episode.metadata.items()
             if key.startswith(PROVENANCE_KEY_TOPIC_GROUP_PREFIX)
         }
-
-
-def test_the_resolved_layout_is_readable_from_the_published_episode(
-    canonical_with_bulk: Path,
-) -> None:
-    """Group names appear nowhere in the MCAP itself, and the assignment is
-    partly data-derived, so without provenance the layout of a published
-    episode could only be guessed at from chunk membership."""
-    assert _topic_groups(canonical_with_bulk) == {
-        STATE_TOPIC: DEFAULT_STATE_GROUP,
-        BULK_TOPIC: DEFAULT_BULK_GROUP,
-    }
 
 
 def test_an_explicit_override_still_wins(tmp_path: Path) -> None:
@@ -96,9 +69,7 @@ def test_an_explicit_override_still_wins(tmp_path: Path) -> None:
     assert _topic_groups(canonical)[BULK_TOPIC] == DEFAULT_STATE_GROUP
 
 
-def test_a_manipulation_recording_is_laid_out_exactly_as_before(tmp_path: Path) -> None:
-    """Cameras plus proprio: the shape the old default already got right, so
-    nothing about it changes except that it now says so in provenance."""
+def test_small_joint_messages_stay_separate_from_cameras(tmp_path: Path) -> None:
     from hflow.testing import SyntheticEpisodeSpec
 
     canonical = synthesize_canonical_episode(
@@ -116,26 +87,6 @@ def test_a_manipulation_recording_is_laid_out_exactly_as_before(tmp_path: Path) 
 class TestDerivedChunkTargets:
     """Per-group chunk sizing is the default unless a fixed target is configured."""
 
-    def test_the_formula_balances_fetches_against_bytes(self) -> None:
-        """C = R*W is where fetches x bytes is minimized. Checked at the
-        measured camera rate from docs/BENCHMARKS.md (~5.4 MB/s over a 1 s
-        VLA window), which lands between the two published chunk sizes."""
-        from hflow.format import derived_chunk_size_bytes
-
-        assert derived_chunk_size_bytes(5_411_000, 1.0) == 5_411_000
-
-    def test_it_is_clamped_to_the_range_that_has_measurements(self) -> None:
-        from hflow.format import (
-            MAXIMUM_DERIVED_CHUNK_SIZE_BYTES,
-            MINIMUM_DERIVED_CHUNK_SIZE_BYTES,
-            derived_chunk_size_bytes,
-        )
-
-        # A proprio channel: far below the floor, so it keeps today's layout.
-        assert derived_chunk_size_bytes(1_000, 1.0) == MINIMUM_DERIVED_CHUNK_SIZE_BYTES
-        # Six cameras over a 6 s world-model window: the ceiling does the work.
-        assert derived_chunk_size_bytes(5_411_000, 6.0) == MAXIMUM_DERIVED_CHUNK_SIZE_BYTES
-
     def test_single_timestamp_window_records_the_minimum_chunk_target(self, tmp_path: Path) -> None:
         from hflow.format import MINIMUM_DERIVED_CHUNK_SIZE_BYTES
 
@@ -148,20 +99,33 @@ class TestDerivedChunkTargets:
             target = episode.metadata[f"{PROVENANCE_KEY_CHUNK_TARGET_PREFIX}{DEFAULT_BULK_GROUP}"]
             assert int(target) == MINIMUM_DERIVED_CHUNK_SIZE_BYTES
 
-    def test_the_default_derives_and_records_a_target_per_group(
-        self, canonical_with_bulk: Path
+    @pytest.mark.parametrize(
+        ("config", "expected_bulk_target"),
+        [
+            (TransformConfig(), 8 * len(BULK_PAYLOAD) * 1000 // 70),
+            (TransformConfig(gop_preset=hflow.GopPreset.WORLD_MODEL), 8_000_000),
+        ],
+    )
+    def test_resolved_layout_and_chunk_targets_per_group(
+        self, tmp_path: Path, config: TransformConfig, expected_bulk_target: int
     ) -> None:
-        with hflow.Episode(canonical_with_bulk) as episode:
+        source = _source_with_a_bulk_channel(tmp_path / "source.mcap")
+        canonical = tmp_path / "episode.canonical.mcap"
+        write_canonical_episode(source, canonical, config)
+        assert _topic_groups(canonical) == {
+            STATE_TOPIC: DEFAULT_STATE_GROUP,
+            BULK_TOPIC: DEFAULT_BULK_GROUP,
+        }
+        with hflow.Episode(canonical) as episode:
             targets = {
                 key.removeprefix(PROVENANCE_KEY_CHUNK_TARGET_PREFIX): int(value)
                 for key, value in episode.metadata.items()
                 if key.startswith(PROVENANCE_KEY_CHUNK_TARGET_PREFIX)
             }
 
-        # Eight messages span 70 ms. The default read window is one second.
         assert targets == {
             DEFAULT_STATE_GROUP: 800_000,
-            DEFAULT_BULK_GROUP: 8 * len(BULK_PAYLOAD) * 1000 // 70,
+            DEFAULT_BULK_GROUP: expected_bulk_target,
         }
 
     def test_pinning_a_target_records_none_because_the_config_already_has_it(

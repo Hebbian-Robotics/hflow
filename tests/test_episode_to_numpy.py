@@ -1,76 +1,13 @@
-"""Refusal-branch tests for :meth:`hflow.episode.ChannelData.to_numpy`.
-
-``to_numpy`` stacks one message field into a ``(n_messages, ...)`` array,
-selecting the field automatically when ``field=None`` through a priority
-ladder -- ``position`` array, lone numeric array, lone numeric scalar -- and
-refusing with a specific error when the choice is empty or ambiguous.
-
-These refusals cannot be produced by :func:`hflow.testing.synthesize_episode`,
-which only generates well-formed happy-path channels, so the fixtures build
-``ChannelData`` objects directly from raw JSON payloads whose decodes yield
-exactly the fields each scenario needs.
-"""
-
-import json
+"""ChannelData numeric field selection and shape validation."""
 
 import numpy as np
 import pytest
+from episode_test_helpers import json_channel, laser_scan_channel
 from foxglove_schemas_protobuf.LaserScan_pb2 import LaserScan
-
-from hflow.episode import ChannelData
-from hflow.reader import TopicInfo
-
-
-def _json_channel(
-    topic: str, messages: list[dict[str, object]], *, schema_name: str = "test_schema"
-) -> ChannelData:
-    """A ``ChannelData`` (no file) whose JSON payloads decode to ``messages``."""
-    raw_payloads = [json.dumps(message).encode() for message in messages]
-    info = TopicInfo(
-        topic=topic,
-        channel_id=1,
-        schema_name=schema_name,
-        schema_encoding="jsonschema",
-        message_encoding="json",
-        message_count=len(raw_payloads),
-        schema_data=b"{}",
-    )
-    return ChannelData(
-        topic=topic,
-        channel_id=1,
-        info=info,
-        log_times=np.asarray([], dtype=np.int64),
-        publish_times=np.asarray([], dtype=np.int64),
-        raw=raw_payloads,
-        decoder=lambda payload: json.loads(payload.decode()),
-    )
-
-
-def _laser_scan_channel(topic: str, messages: list[LaserScan]) -> ChannelData:
-    """A ``ChannelData`` (no file) whose protobuf payloads decode to ``messages``."""
-    raw_payloads = [message.SerializeToString() for message in messages]
-    info = TopicInfo(
-        topic=topic,
-        channel_id=1,
-        schema_name="foxglove.LaserScan",
-        schema_encoding="protobuf",
-        message_encoding="protobuf",
-        message_count=len(raw_payloads),
-        schema_data=b"",
-    )
-    return ChannelData(
-        topic=topic,
-        channel_id=1,
-        info=info,
-        log_times=np.asarray([], dtype=np.int64),
-        publish_times=np.asarray([], dtype=np.int64),
-        raw=raw_payloads,
-        decoder=LaserScan.FromString,
-    )
 
 
 def test_empty_channel_refuses() -> None:
-    channel = _json_channel("/empty", [])
+    channel = json_channel("/empty", [])
 
     with pytest.raises(ValueError, match=r"topic '/empty' has no messages"):
         channel.to_numpy()
@@ -96,7 +33,7 @@ def test_empty_channel_refuses() -> None:
 def test_ambiguous_fields_list_candidates(
     topic: str, message_fields: dict[str, object], expected_message: str
 ) -> None:
-    channel = _json_channel(topic, [message_fields for _ in range(2)])
+    channel = json_channel(topic, [message_fields for _ in range(2)])
 
     with pytest.raises(ValueError, match=expected_message) as excinfo:
         channel.to_numpy()
@@ -107,7 +44,7 @@ def test_ambiguous_fields_list_candidates(
 
 
 def test_no_numeric_fields_lists_available_fields() -> None:
-    channel = _json_channel(
+    channel = json_channel(
         "/no_numeric",
         [{"name": "joint", "enabled": True} for _ in range(2)],
     )
@@ -123,7 +60,7 @@ def test_no_numeric_fields_lists_available_fields() -> None:
 
 
 def test_invalid_explicit_field_lists_available_fields() -> None:
-    channel = _json_channel(
+    channel = json_channel(
         "/jpos",
         [{"position": [1.0, 2.0], "velocity": [3.0, 4.0]} for _ in range(2)],
     )
@@ -136,7 +73,7 @@ def test_invalid_explicit_field_lists_available_fields() -> None:
 
 
 def test_ragged_field_is_rejected() -> None:
-    channel = _json_channel(
+    channel = json_channel(
         "/ragged",
         [{"path": [1.0, 2.0]}, {"path": [3.0, 4.0, 5.0]}],
     )
@@ -149,7 +86,7 @@ def test_ragged_field_is_rejected() -> None:
 
 
 def test_non_numeric_field_is_rejected() -> None:
-    channel = _json_channel(
+    channel = json_channel(
         "/non_numeric",
         [{"label": "a"}, {"label": "b"}],
     )
@@ -162,7 +99,7 @@ def test_non_numeric_field_is_rejected() -> None:
 
 def test_position_field_wins_over_other_arrays() -> None:
     """The first selection clause: ``position`` beats an ambiguous array field."""
-    channel = _json_channel(
+    channel = json_channel(
         "/joint",
         [
             {"position": [1.0, 2.0], "velocity": [3.0, 4.0]},
@@ -194,13 +131,13 @@ def test_position_field_wins_over_other_arrays() -> None:
 def test_lone_numeric_field_is_selected(
     topic: str, messages: list[dict[str, object]], expected: list[object]
 ) -> None:
-    channel = _json_channel(topic, messages)
+    channel = json_channel(topic, messages)
 
     np.testing.assert_array_equal(channel.to_numpy(), np.array(expected))
 
 
 def test_protobuf_repeated_fields_are_numeric_arrays() -> None:
-    channel = _laser_scan_channel(
+    channel = laser_scan_channel(
         "/scan",
         [
             LaserScan(ranges=[1.0, 2.0, 3.0], intensities=[10.0, 20.0, 30.0]),

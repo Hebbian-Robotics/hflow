@@ -578,7 +578,7 @@ def apply_cython_overlay(
                     )
                 source_path.unlink()
                 _synchronize_directory(source_path.parent)
-            _remove_module_bytecode_files(source_path)
+            _process_module_bytecode(source_path, remove=True)
 
         if wheel_record_update is not None:
             _atomic_replace_regular_file_bytes(
@@ -1382,7 +1382,7 @@ def _preflight_overlay_application(
             PurePosixPath(artifact.installed_artifact_path),
             "target artifact",
         )
-        _preflight_module_bytecode_directory(source_path)
+        _process_module_bytecode(source_path, remove=False)
         source_exists = source_path.exists() or source_path.is_symlink()
         destination_exists = destination_path.exists() or destination_path.is_symlink()
         if source_exists:
@@ -1436,7 +1436,8 @@ def _preflight_overlay_application(
     return wheel_record_update
 
 
-def _remove_module_bytecode_files(source_path: Path) -> None:
+def _process_module_bytecode(source_path: Path, *, remove: bool) -> None:
+    """Repeat preflight checks at deletion time in case the cache changed."""
     legacy_bytecode_path = source_path.with_suffix(".pyc")
     try:
         legacy_bytecode_status = legacy_bytecode_path.lstat()
@@ -1449,8 +1450,9 @@ def _remove_module_bytecode_files(source_path: Path) -> None:
             raise CythonOverlayApplyError(
                 f"bytecode cache entry is not a regular file: {legacy_bytecode_path}"
             )
-        legacy_bytecode_path.unlink()
-        _synchronize_directory(legacy_bytecode_path.parent)
+        if remove:
+            legacy_bytecode_path.unlink()
+            _synchronize_directory(legacy_bytecode_path.parent)
     bytecode_directory = source_path.parent / "__pycache__"
     try:
         directory_status = bytecode_directory.lstat()
@@ -1468,40 +1470,10 @@ def _remove_module_bytecode_files(source_path: Path) -> None:
             raise CythonOverlayApplyError(
                 f"bytecode cache entry is not a regular file: {entry.path}"
             )
-        Path(entry.path).unlink()
-    _synchronize_directory(bytecode_directory)
-
-
-def _preflight_module_bytecode_directory(source_path: Path) -> None:
-    legacy_bytecode_path = source_path.with_suffix(".pyc")
-    try:
-        legacy_bytecode_status = legacy_bytecode_path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if stat.S_ISLNK(legacy_bytecode_status.st_mode) or not stat.S_ISREG(
-            legacy_bytecode_status.st_mode
-        ):
-            raise CythonOverlayApplyError(
-                f"bytecode cache entry is not a regular file: {legacy_bytecode_path}"
-            )
-    bytecode_directory = source_path.parent / "__pycache__"
-    try:
-        directory_status = bytecode_directory.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(directory_status.st_mode) or not stat.S_ISDIR(directory_status.st_mode):
-        raise CythonOverlayApplyError(
-            f"bytecode cache path is not a regular directory: {bytecode_directory}"
-        )
-    filename_prefix = f"{source_path.stem}."
-    for entry in os.scandir(bytecode_directory):
-        if not entry.name.startswith(filename_prefix) or not entry.name.endswith(".pyc"):
-            continue
-        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-            raise CythonOverlayApplyError(
-                f"bytecode cache entry is not a regular file: {entry.path}"
-            )
+        if remove:
+            Path(entry.path).unlink()
+    if remove:
+        _synchronize_directory(bytecode_directory)
 
 
 def _atomic_copy_regular_file(source_path: Path, destination_path: Path) -> None:

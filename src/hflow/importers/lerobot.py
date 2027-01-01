@@ -1,18 +1,4 @@
-"""Import LeRobot Dataset v3 repositories as canonical MCAP episodes.
-
-The converter reads repository metadata (feature schema, fps, episode
-boundaries, video paths) instead of encoding dataset-specific assumptions.
-Every selected RGB camera is converted into its own foxglove.CompressedVideo
-channel; numeric state and action schemas are derived from the declared
-dtype and shape, failing loud before conversion when a feature is
-unsupported.
-
-The public :func:`import_lerobot_dataset` API and ``hflow import lerobot``
-command are the supported entry points. The importer does not install or
-import LeRobot itself: it reads Dataset v3 metadata and Parquet files through
-HFlow's dependencies, downloads selected source media through the Hugging
-Face Hub SDK, and uses HFlow's managed FFmpeg build.
-"""
+"""Import LeRobot Dataset v3 repositories as canonical MCAP episodes."""
 
 import json
 import logging
@@ -21,6 +7,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -36,7 +23,7 @@ from mcap.writer import Writer as McapWriter
 from hflow._sql_quoting import quote_sql_string
 from hflow.catalog import content_episode_id
 from hflow.ffmpeg import ffmpeg_path, ffmpeg_version, ffprobe_path
-from hflow.format import METADATA_RECORD_EPISODE, METADATA_RECORD_PROVENANCE
+from hflow.format import METADATA_RECORD_EPISODE, METADATA_RECORD_PROVENANCE, NANOSECONDS_PER_SECOND
 from hflow.reader import open_reader
 from hflow.storage import LocalStorageRoot, StorageRoot, parse_storage_root
 from hflow.transform import TransformConfig, write_canonical_episode
@@ -49,40 +36,13 @@ DEFAULT_REVISION = "main"
 DEFAULT_OUTPUT_DIR = Path("./data/lerobot_pusht")
 DEFAULT_CAMERA_KEY = "observation.image"
 
-# "v5": episode metadata is read from every meta/episodes shard, not only the
-# first, and shards are cached under their own chunk directory (#293).
-# Multi-shard corpora previously published episodes with the wrong video
-# window or the wrong source episode, so their outputs must not share an
-# identity with the corrected ones.
-# "v6": episode/v1 records camera_keys and gop_seconds so a resumable import
-# can prove a landing file belongs to this exact selection (#303). Those
-# fields change the canonical bytes that content_episode_id hashes, so v5
-# and v6 outputs must not share a converter identity.
-# "v8": a fractional source fps is no longer floored, so every message log
-# time on a corpus declaring one (29.97, say) moves. A v7 file of such a
-# corpus carries the stretched time axis, and resume would otherwise accept
-# it as completed work.
-# "v9": an episode cut from a shared chunk video is extracted frame-exactly
-# (accurate input seek, encoder frame cap, presentation timestamps rebased
-# to the window start) instead of a stream-copied slice, so windowed
-# outputs have different canonical bytes and must not share a v8 identity.
-# "v10": a first-frame task_index that is not a whole number is refused. v9
-# truncated it, so a v9 file can carry the label of a task its source frame
-# never named, and resume would otherwise accept it as completed work.
-# "v11": a key=value directory in the output path no longer replaces a source
-# column of that name. A v10 file imported below tasks=pour can carry "pour"
-# as its task, and resume would otherwise accept it as completed work.
+# Bump when converted bytes change so resume cannot reuse an incompatible episode.
 CONVERTER_VERSION = "lerobot-converter-v11"
-# Canonical transform knobs that affect published bytes for this importer.
 IMPORT_GOP_SECONDS = 1.0
-# The v3 per-episode aggregate of the collector's frame-level next.success
-# label. Optional: a corpus that declares no outcome feature has no such column.
 _OUTCOME_AGGREGATE_COLUMN = "stats/next.success/max"
 _SUCCESS_DERIVATION = f"max({_OUTCOME_AGGREGATE_COLUMN.removesuffix('/max')})"
 PRESENTATION_TIMESTAMP_EPSILON_S = 0.050
 
-# Timestamp handling
-NANOSECONDS_PER_SECOND = 1_000_000_000
 EPISODE_START_TIME_NS = 1_755_000_000_000_000_000
 
 
@@ -110,22 +70,10 @@ class _EpisodeRow:
     data_from: int
     data_to: int
     video_windows: Mapping[str, _VideoWindow] = field(default_factory=dict)
-    # MAX of the episode's collector-labeled next.success frames. None when
-    # the source declares no such outcome feature, which carries no label
-    # either way and must not be read as a failure.
     success_outcome: bool | None = None
 
 
 class _PublishedEpisode(TypedDict):
-    """One delivered episode as the manifest receipt describes it.
-
-    ``uri`` is the published object URI (a bucket root has no local paths),
-    ``content_id`` is ``content_episode_id`` over the canonical file taken
-    while it is still on local disk, and ``size_bytes`` is that same file's
-    size. Together they carry everything a delivery-verification reader of
-    the manifest needs without a second schema bump.
-    """
-
     uri: str
     content_id: str
     size_bytes: int
@@ -144,40 +92,13 @@ class _DatasetRepositoryInformation(TypedDict):
 
 
 @dataclass(frozen=True)
-class _NumericFeature:
-    """A declared float32 feature, still unchecked for a supported shape.
-
-    Shape validation stays deferred to :func:`_derive_numeric_schema` because
-    only selected features are required to be convertible: a corpus may ship
-    a float32 feature HFlow never reads, and refusing the whole import for it
-    would reject datasets that convert correctly today.
-    """
-
-    name: str
-    dtype: str
-    shape: tuple[object, ...]
-
-    @property
-    def declared_shape(self) -> list[object]:
-        """The shape as the source document spelled it, for error messages."""
-        return list(self.shape)
-
-
-@dataclass(frozen=True)
 class _DatasetInformation:
-    """The supported fields of ``meta/info.json``, validated once.
-
-    The raw document stays on disk in the cache; nothing downstream of the
-    parser reads it, so an unknown upstream field is ignored rather than
-    carried around untyped.
-    """
-
     fps: int | float
     data_path: str
     video_path: str
     robot_type: str
     video_feature_names: tuple[str, ...]
-    numeric_features: Mapping[str, _NumericFeature]
+    float32_shapes: Mapping[str, tuple[object, ...]]
     depth_map_feature_names: frozenset[str]
 
 
@@ -261,9 +182,6 @@ def _episode_identity_matches(
             reader.close()
 
     episode_metadata = metadata_records.get(METADATA_RECORD_EPISODE, {})
-    # write_canonical_episode preserves source episode/v1 and stamps
-    # provenance/v1 with the transform's gop_seconds; source-provenance/v1
-    # is copied through from the importer.
     provenance_metadata = metadata_records.get(METADATA_RECORD_PROVENANCE, {})
     source_provenance = metadata_records.get("source-provenance/v1", {})
     recorded_camera_keys = _decode_camera_keys(episode_metadata.get("camera_keys", ""))
@@ -281,19 +199,12 @@ def _episode_identity_matches(
         and provenance_metadata.get("gop_seconds") == expected_gop
     ):
         return False
-    # Metadata matching is not integrity: the metadata records live outside
-    # the chunks, so payload damage never reaches them. Reuse must hold the
-    # file to the same standard hflow doctor applies to any canonical file.
     try:
         with local_episode_path.open("rb") as stream:
             validated_reader = make_reader(stream, validate_crcs=True)
             for _ in validated_reader.iter_messages(log_time_order=False):
                 pass
     except (OSError, McapError, ValueError) as error:
-        # Reached only when identity already matched, so this is our own prior
-        # output found damaged, not a stranger's file. Re-conversion repairs it
-        # silently otherwise, which would hide bit rot in a landing tree for as
-        # long as the imports keep succeeding.
         logger.warning(
             "re-converting landing episode %s: identity matches but the payload "
             "failed CRC validation (%s)",
@@ -374,20 +285,10 @@ def _transcode_mp4_to_h264(
     frame_count: int | None = None,
     seek_seconds: float | None = None,
 ) -> list[bytes]:
-    """Transcode an mp4 to H.264 access units split on AUD markers.
+    """Seek accurately and cap shared video windows by row count.
 
-    With ``seek_seconds`` the source is cut from that timestamp with an
-    accurate input seek (decode from the preceding keyframe, output
-    starting at the seek point); with ``frame_count`` the encoder output is
-    capped at exactly that many frames. Together they extract an episode
-    window frame-exactly from a shared chunk video. A stream-copied slice
-    cannot: a cut at a non-keyframe boundary drops the pre-window frames
-    the seek decoded but the muxer cannot timestamp, and a window end that
-    lands exactly on a frame boundary drags the next episode's first frame
-    in (the source's end timestamps are exclusive). Callers transcoding a
-    whole file leave both unset: the frame-count guard downstream still
-    verifies the encoder output against the parquet, and an over-long video
-    must not be silently truncated here.
+    An end timestamp can include the next episode's first frame. Leave whole
+    files uncapped so extra frames still trigger the frame-count check.
     """
     keyframe_interval = max(1, round(gop_seconds * frames_per_second))
     ffmpeg_command = [
@@ -465,30 +366,16 @@ def _get_video_pts_times(mp4_path: Path) -> list[float]:
 
 
 def _relative_video_pts_times(
-    mp4_path: Path,
+    presentation_times: Sequence[float],
     start_seconds: float,
-    end_seconds: float,
     frame_count: int,
     frames_per_second: float,
 ) -> list[float]:
-    """Packet times of an episode window, rebased to the window start.
-
-    The window anchors on the left: the first ``frame_count`` packets no
-    earlier than half a frame period before ``start_seconds`` are the episode's
-    frames. Container timestamps are quantized while the metadata window is
-    exact, so a wider lower-bound tolerance can admit the previous episode's
-    last frame. The data row count is the window's true extent on both edges,
-    and the per-frame timestamp check downstream still validates the alignment.
-    """
-    frame_period = 1.0 / frames_per_second
-    times = _get_video_pts_times(mp4_path)
-    windowed = [time for time in times if time >= start_seconds - frame_period / 2]
-    if len(windowed) < frame_count:
-        raise ValueError(
-            f"video has {len(windowed)} packets at or after the window start "
-            f"but the episode has {frame_count} data rows: {mp4_path}"
-        )
-    return [time - start_seconds for time in windowed[:frame_count]]
+    """Allow half a frame of timestamp quantization without admitting the prior frame."""
+    first_frame = bisect_left(presentation_times, start_seconds - 0.5 / frames_per_second)
+    return [
+        time - start_seconds for time in presentation_times[first_frame : first_frame + frame_count]
+    ]
 
 
 def _hf_repo_info(repo_id: str, revision: str) -> _DatasetRepositoryInformation:
@@ -676,20 +563,7 @@ _VIDEO_PATH_FORMAT_FIELDS: dict[str, object] = {
 def _validate_path_template(
     template: str, field_name: str, format_fields: dict[str, object]
 ) -> None:
-    """Refuse a path template the converter could not format.
-
-    ``_parse_dataset_information`` is the one place the external document is
-    read, but these two templates used to reach ``str.format`` five hundred
-    lines later, after the episode metadata had already been downloaded. The
-    failure arrived as a bare ``KeyError`` naming neither the file nor the
-    field. Formatting once here moves it to the boundary and gives it the same
-    shape as every other refusal.
-
-    What this proves is that the template formats, not that it names a
-    sensible path. ``{chunk_index.bit_length}`` formats fine and yields a
-    directory named after a bound method; that becomes a 404 at download time
-    rather than something to catch here.
-    """
+    """Check formatting before downloading any episode metadata."""
     try:
         template.format(**format_fields)
     except KeyError as error:
@@ -703,27 +577,12 @@ def _validate_path_template(
             f"{template!r}: positional fields are not supported, name the field instead"
         ) from error
     except (ValueError, TypeError) as error:
-        # TypeError belongs here for the same reason as the rest: subscripting
-        # a field, ``{chunk_index[0]}``, raises it from str.format and would
-        # otherwise leave the boundary as a bare "'int' object is not
-        # subscriptable" naming neither the file nor the field.
         raise ValueError(
             f"LeRobot meta/info.json has an invalid {field_name} template {template!r}: {error}"
         ) from error
 
 
 def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation:
-    """Turn a raw ``meta/info.json`` document into immutable internal values.
-
-    Every supported field is validated here, once, so that nothing after this
-    boundary inspects the external document again. Unknown upstream fields are
-    ignored: LeRobot adds them, and refusing one would fail imports that
-    convert correctly.
-
-    The two path templates are checked by formatting them, each against the
-    fields its own call site supplies, so a template the converter could not
-    use is refused before any download.
-    """
     storage_format = dataset_information.get("storage_format")
     if storage_format is not None and storage_format != "parquet":
         raise ValueError(
@@ -758,7 +617,7 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
         raise ValueError("LeRobot meta/info.json must define a features object")
 
     video_feature_names: list[str] = []
-    numeric_features: dict[str, _NumericFeature] = {}
+    float32_shapes: dict[str, tuple[object, ...]] = {}
     depth_map_feature_names: set[str] = set()
     for feature_name, feature_specification in dataset_features.items():
         if not isinstance(feature_specification, dict):
@@ -770,10 +629,8 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
             depth_map_feature_names.add(str(feature_name))
         if declared_dtype == "float32":
             declared_shape = feature_specification.get("shape") or []
-            numeric_features[str(feature_name)] = _NumericFeature(
-                name=str(feature_name),
-                dtype=declared_dtype,
-                shape=tuple(declared_shape) if isinstance(declared_shape, list | tuple) else (),
+            float32_shapes[str(feature_name)] = (
+                tuple(declared_shape) if isinstance(declared_shape, list | tuple) else ()
             )
 
     return _DatasetInformation(
@@ -782,7 +639,7 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
         video_path=video_path_template,
         robot_type=str(dataset_information.get("robot_type") or "unknown"),
         video_feature_names=tuple(sorted(video_feature_names)),
-        numeric_features=numeric_features,
+        float32_shapes=float32_shapes,
         depth_map_feature_names=frozenset(depth_map_feature_names),
     )
 
@@ -790,16 +647,7 @@ def _parse_dataset_information(dataset_information: dict) -> _DatasetInformation
 def _require_source_episode_index(
     observed: object, expected_episode_index: int, row_count: int
 ) -> None:
-    """Require one raw source ``episode_index`` to equal its position, before any cast.
-
-    Rows arrive sorted by ``episode_index`` across every metadata shard, so
-    a contiguous corpus has the raw ``episode_index`` equal to its position
-    for every row. Comparing the raw value (not an ``int()`` cast) keeps a
-    fractional ID such as ``0.5`` from being truncated to ``0``. A duplicate
-    or a gap breaks that at its first occurrence. Positions are what
-    selection and the MCAP ``source_episode_index`` use, so a mismatch would
-    publish an episode under an ID the dataset does not contain.
-    """
+    """Compare before integer conversion so fractional IDs cannot alias real episodes."""
     if observed != expected_episode_index:
         raise ValueError(
             "LeRobot meta/episodes source episode_index values must be exactly "
@@ -825,16 +673,9 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
     if not episode_metadata_files:
         raise RuntimeError("no meta/episodes parquet files found")
 
-    # Index of per-episode data windows across chunks. Every shard is one
-    # relation: v3 splits episode metadata by size, so an episode and its
-    # video window can sit in any file, not only the first (#293).
     episode_metadata_relation = _source_parquet_relation(episode_metadata_files)
     connection = duckdb.connect()
     try:
-        # Column discovery first: the outcome aggregate is optional in v3
-        # (not every corpus declares a collector-labeled next.success), and
-        # naming a missing column would fail the read. A corpus without one
-        # is normal, not malformed.
         episodes_columns = [
             column_description[0]
             for column_description in connection.execute(
@@ -842,9 +683,6 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
             ).description
         ]
         has_outcome_aggregate = _OUTCOME_AGGREGATE_COLUMN in episodes_columns
-        # ``tasks`` is optional too: some v3 corpora (lerobot/libero) keep task
-        # text only in meta/tasks.parquet, referenced by each frame's task_index.
-        # Matched without case, as DuckDB resolves the identifier.
         tasks_column_name = next(
             (column for column in episodes_columns if column.lower() == "tasks"), None
         )
@@ -877,9 +715,6 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
             )
             success_outcome: bool | None = None
             if has_outcome_aggregate:
-                # Episode outcome = MAX over the episode's collector-labeled
-                # next.success frames: any success frame makes the episode a
-                # success. An empty aggregate carries no label either way.
                 outcome_frames = parquet_episode_row[7]
                 if outcome_frames is not None and len(outcome_frames) > 0:
                     success_outcome = any(bool(value) for value in outcome_frames)
@@ -896,22 +731,14 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
                 )
             )
 
-        # Video window columns: videos/<camera>/{chunk_index,file_index,from_timestamp,to_timestamp}
-        flattened_column_names = [
-            column_description[0]
-            for column_description in connection.execute(
-                f"SELECT * FROM {episode_metadata_relation} LIMIT 1"
-            ).description
-        ]
         video_keys = sorted(
             {
                 column_name.split("/")[1]
-                for column_name in flattened_column_names
+                for column_name in episodes_columns
                 if column_name.startswith("videos/") and column_name.endswith("/from_timestamp")
             }
         )
 
-        # Gather video windows per episode+camera
         video_windows_by_episode: dict[int, dict[str, _VideoWindow]] = {}
         video_window_selectors: list[str] = []
         for camera_key in video_keys:
@@ -972,26 +799,8 @@ def _ensure_source_archive(dataset_source: DatasetSource, cache_dir: Path) -> _S
     )
 
 
-@dataclass
-class _NumericSchema:
-    name: str
-    dim: int
-
-
 def _is_depth_map_feature(feature_specification: object) -> bool:
-    """Whether LeRobot marks this feature as depth, by its own definition.
-
-    Deliberately truthy rather than ``is True``, matching LeRobot's own
-    ``is_depth_map()`` in ``lerobot/configs/video.py``, which returns
-    ``bool(info.get("is_depth_map") or ...)``. Anything LeRobot calls depth
-    must be refused here; a stricter test would let a corpus carrying
-    ``"is_depth_map": "true"`` or ``1`` through the RGB path, which is the
-    outcome the refusal exists to prevent.
-
-    Canonically ``feature["info"]["is_depth_map"]``, with the legacy
-    ``video.is_depth_map`` spelling in either ``info`` or a separate
-    ``video_info`` dict.
-    """
+    """Match LeRobot's truthiness rules, including legacy depth flags."""
     if not isinstance(feature_specification, dict):
         return False
     feature_information = feature_specification.get("info")
@@ -1011,28 +820,15 @@ def _is_depth_map_feature(feature_specification: object) -> bool:
     )
 
 
-def _derive_numeric_schema(numeric_feature: _NumericFeature) -> _NumericSchema:
-    feature_name = numeric_feature.name
-    declared_dtype = numeric_feature.dtype
-    declared_shape = numeric_feature.declared_shape
-    if declared_dtype != "float32":
-        raise ValueError(
-            f"unsupported feature {feature_name}: "
-            f"dtype={declared_dtype}, shape={declared_shape} "
-            "(only float32 fixed-width numeric vectors are supported)"
-        )
-    if (
-        len(declared_shape) != 1
-        or isinstance(declared_shape[0], bool)
-        or not isinstance(declared_shape[0], int)
-        or declared_shape[0] < 1
-    ):
-        raise ValueError(
-            f"unsupported feature {feature_name}: "
-            f"dtype={declared_dtype}, shape={declared_shape} "
-            "(only 1-D fixed-width numeric vectors are supported)"
-        )
-    return _NumericSchema(name=feature_name, dim=int(declared_shape[0]))
+def _vector_dimension(feature_name: str, shape: tuple[object, ...]) -> int:
+    match shape:
+        case (int(dimension),) if not isinstance(dimension, bool) and dimension > 0:
+            return dimension
+        case _:
+            raise ValueError(
+                f"unsupported feature {feature_name}: dtype=float32, shape={list(shape)} "
+                "(only 1-D fixed-width numeric vectors are supported)"
+            )
 
 
 def import_lerobot_dataset(
@@ -1132,8 +928,6 @@ def import_lerobot_dataset(
 
     dataset_information = source_archive.dataset_information
     if not source_archive.video_keys:
-        # -- an image-only dataset used to be refused by camera key, naming the default the user
-        # -- never passed; the missing capability is the video features, not that key --
         raise ValueError(
             f"dataset '{normalized_dataset_repo}' has no video features: image-only LeRobot "
             "datasets are not supported (camera keys are the dataset's video features)"
@@ -1152,14 +946,12 @@ def import_lerobot_dataset(
                 "conversion cannot preserve depth values"
             )
 
-    # Numeric schemas derived from metadata (fail before any conversion)
-    numeric_schemas = {
-        feature_name: _derive_numeric_schema(numeric_feature)
-        for feature_name, numeric_feature in dataset_information.numeric_features.items()
-        if feature_name in ("observation.state", "action")
-        or feature_name.startswith("observation.")
+    vector_dimensions = {
+        feature_name: _vector_dimension(feature_name, shape)
+        for feature_name, shape in dataset_information.float32_shapes.items()
+        if feature_name == "action" or feature_name.startswith("observation.")
     }
-    missing_required_features = {"observation.state", "action"} - numeric_schemas.keys()
+    missing_required_features = {"observation.state", "action"} - vector_dimensions.keys()
     if missing_required_features:
         raise ValueError(
             "LeRobot dataset is missing supported required features: "
@@ -1200,12 +992,10 @@ def import_lerobot_dataset(
         published_episodes.append(
             _convert_single_episode(
                 source_archive=source_archive,
-                dataset_source=dataset_source,
                 storage=storage,
                 episode_index=selected_episode_index,
                 camera_keys=resolved_camera_keys,
-                numeric_schemas=numeric_schemas,
-                frames_per_second=source_archive.fps,
+                vector_dimensions=vector_dimensions,
             )
         )
         episodes_converted += 1
@@ -1225,7 +1015,6 @@ def import_lerobot_dataset(
         },
         indent=2,
     )
-    # Manifest-last: only publish after every selected episode object succeeded.
     with tempfile.TemporaryDirectory(prefix="lerobot-import-manifest-") as temporary_directory:
         temporary_manifest_path = Path(temporary_directory) / "prepared-manifest.json"
         temporary_manifest_path.write_text(manifest_contents + "\n", encoding="utf-8")
@@ -1255,52 +1044,30 @@ def _parse_frame_task_index(frame_task_index: Any, episode_index: int) -> int:
 
 def _convert_single_episode(
     source_archive: _SourceArchive,
-    dataset_source: DatasetSource,
     storage: StorageRoot,
     episode_index: int,
     camera_keys: tuple[str, ...],
-    numeric_schemas: dict[str, _NumericSchema],
-    frames_per_second: int | float,
+    vector_dimensions: Mapping[str, int],
 ) -> _PublishedEpisode:
-    """Convert a single episode to canonical MCAP and publish it.
-
-    Returns the published episode's manifest receipt: the published object
-    URI, the content id of the canonical bytes, and the byte size.
-    """
     import duckdb
 
+    dataset_source = source_archive.dataset
+    frames_per_second = source_archive.fps
     episode_row = source_archive.episodes[episode_index]
-    if episode_row.length is None or episode_row.length < 1:
+    if episode_row.length < 1:
         raise ValueError(f"episode {episode_index} has no frames")
 
     cache_directory = source_archive.cache_dir
 
-    # Locate the data parquet for this episode
-    data_chunk_index = episode_row.data_chunk
-    data_file_index = episode_row.data_file
     data_relative_path = source_archive.data_path.format(
-        chunk_index=int(data_chunk_index), file_index=int(data_file_index)
+        chunk_index=int(episode_row.data_chunk), file_index=int(episode_row.data_file)
     )
     local_data_path = _download_file(
         dataset_source.repo_id, dataset_source.revision, data_relative_path, cache_directory
     )
 
-    # Episode video windows per camera (v3 flat columns: videos/<cam>/from_timestamp etc.)
-    video_time_window_by_camera: dict[str, tuple[float, float]] = {}
-    video_metadata_by_camera: dict[str, _VideoWindow] = {}
-    for camera_key in camera_keys:
-        video_window = episode_row.video_windows.get(camera_key)
-        if video_window is not None:
-            video_time_window_by_camera[camera_key] = (
-                video_window.from_timestamp,
-                video_window.to_timestamp,
-            )
-            video_metadata_by_camera[camera_key] = video_window
-
-    # Query the data window
     connection = duckdb.connect()
     try:
-        # data window query uses `index` (row position in chunk file), not frame_index
         data_relation = _source_parquet_relation([local_data_path])
         index_column_name = (
             "index"
@@ -1341,7 +1108,6 @@ def _convert_single_episode(
                     _parse_frame_task_index(first_task_index, episode_index)
                 )
 
-    # Build feature arrays from the window
     def _feature_rows(feature_name: str) -> list | None:
         if feature_name not in column_names:
             return None
@@ -1356,26 +1122,13 @@ def _convert_single_episode(
 
     frame_count = len(state_rows)
 
-    # Per-camera video: download chunk video, slice to episode window, transcode
-    video_data_by_camera: dict[str, tuple[list[bytes], list[float]]] = {}
+    access_units_by_camera: dict[str, list[bytes]] = {}
     for camera_key in camera_keys:
-        camera_video_metadata = video_metadata_by_camera.get(camera_key)
-        video_time_window = video_time_window_by_camera.get(camera_key)
-        video_start_seconds = video_time_window[0] if video_time_window is not None else 0.0
-        video_end_seconds = video_time_window[1] if video_time_window is not None else 0.0
-
-        video_chunk_index = (
-            camera_video_metadata.chunk_index
-            if camera_video_metadata is not None
-            else (data_chunk_index or "0")
-        )
-        video_chunk_index = video_chunk_index.split("/")[-1]
-        video_file_index = (
-            camera_video_metadata.file_index
-            if camera_video_metadata is not None
-            else (data_file_index or "0")
-        )
-        video_file_index = video_file_index.split("/")[-1]
+        window = episode_row.video_windows.get(camera_key)
+        video_start_seconds = window.from_timestamp if window else 0.0
+        video_end_seconds = window.to_timestamp if window else 0.0
+        video_chunk_index = window.chunk_index if window else episode_row.data_chunk
+        video_file_index = window.file_index if window else episode_row.data_file
         video_relative_path = source_archive.video_path.format(
             chunk_index=int(video_chunk_index or 0),
             file_index=int(video_file_index or 0),
@@ -1394,21 +1147,19 @@ def _convert_single_episode(
                 frame_count=frame_count,
                 seek_seconds=video_start_seconds,
             )
-            try:
-                presentation_timestamps = _relative_video_pts_times(
-                    local_video_path,
-                    video_start_seconds,
-                    video_end_seconds,
-                    frame_count,
-                    float(frames_per_second),
-                )
-            except ValueError as error:
-                if "packets at or after the window start" not in str(error):
-                    raise
+            presentation_timestamps = _relative_video_pts_times(
+                _get_video_pts_times(local_video_path),
+                video_start_seconds,
+                frame_count,
+                frames_per_second,
+            )
+            if len(presentation_timestamps) < frame_count:
                 raise ValueError(
                     f"episode {episode_index}: camera {camera_key} video window "
-                    f"{video_start_seconds:.1f}-{video_end_seconds:.1f}s: {error}"
-                ) from error
+                    f"{video_start_seconds:.1f}-{video_end_seconds:.1f}s: "
+                    f"video has {len(presentation_timestamps)} packets at or after the window start "
+                    f"but the episode has {frame_count} data rows: {local_video_path}"
+                )
         else:
             access_units = _transcode_mp4_to_h264(
                 local_video_path, IMPORT_GOP_SECONDS, float(frames_per_second)
@@ -1436,7 +1187,7 @@ def _convert_single_episode(
                     f"video_pts={presentation_timestamps[frame_index]:.6f}s"
                 )
 
-        video_data_by_camera[camera_key] = (access_units, presentation_timestamps)
+        access_units_by_camera[camera_key] = access_units
 
     # Write MCAP into local staging, then publish the complete file.
     landing_relative_key = _landing_relative_key(episode_index)
@@ -1446,8 +1197,8 @@ def _convert_single_episode(
 
     state_schema_name = "lerobot_msgs/msg/State"
     action_schema_name = "lerobot_msgs/msg/Action"
-    state_schema_text = f"float32[{numeric_schemas['observation.state'].dim}] position"
-    action_schema_text = f"float32[{numeric_schemas['action'].dim}] action"
+    state_schema_text = f"float32[{vector_dimensions['observation.state']}] position"
+    action_schema_text = f"float32[{vector_dimensions['action']}] action"
     state_schema_data = state_schema_text.encode("utf-8")
     action_schema_data = action_schema_text.encode("utf-8")
 
@@ -1484,19 +1235,18 @@ def _convert_single_episode(
             )
 
             for frame_index in range(frame_count):
-                # Divided at the source rate, not a truncated one. meta/info.json
-                # is allowed a fractional fps, and 29.97 floored to 29 stretches
-                # the time axis by about a second every thirty.
                 log_time_ns = EPISODE_START_TIME_NS + round(
                     frame_index * NANOSECONDS_PER_SECOND / frames_per_second
                 )
                 for camera_key in camera_keys:
-                    access_units, _presentation_timestamps = video_data_by_camera[camera_key]
                     mcap_writer.add_message(
                         channel_id=video_channel_ids[camera_key],
                         log_time=log_time_ns,
                         data=encode_compressed_video(
-                            log_time_ns, camera_key, access_units[frame_index], "h264"
+                            log_time_ns,
+                            camera_key,
+                            access_units_by_camera[camera_key][frame_index],
+                            "h264",
                         ),
                         publish_time=log_time_ns,
                         sequence=frame_index,
@@ -1527,12 +1277,6 @@ def _convert_single_episode(
                 "camera_keys": _encode_camera_keys(camera_keys),
                 "gop_seconds": f"{IMPORT_GOP_SECONDS:g}",
             }
-            # success is the collector's label, never ours: when the source
-            # declares the outcome feature, report MAX over the episode's
-            # frames and name the derivation so the methodology travels with
-            # the data; when it does not, the key is omitted rather than
-            # invented (FORMAT.md: every episode/v1 key is optional and the
-            # record is copied/merged from the source recording).
             success_outcome = episode_row.success_outcome
             if success_outcome is not None:
                 episode_record["success"] = "true" if success_outcome else "false"

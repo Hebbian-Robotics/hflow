@@ -1,32 +1,9 @@
 """Export an HFlow-curated selection as a loadable LeRobot Dataset v3 repository.
 
-Reads a curation manifest (``hflow curate`` output parquet) or a SQL query
-against the HFlow catalog, resolves each selected episode back to its
-LeRobot source via the episode/v1 provenance stamped by the converter
-(#189 contract: source_dataset, source_revision, source_episode_index,
-task, embodiment), and materializes a local LeRobot Dataset v3 repository
-containing exactly the selected episodes.
-
-Byte-faithful: source video chunks are copied unchanged and the selected
-episode data rows are sliced from their source chunk parquets, so camera
-content, feature schema, dtypes, shapes, and frame timing match the source
-exactly. Videos keep their source (chunk, file) identity in the
-destination path, so a selection spanning several source files lands in
-distinct output files; one data parquet is written per selected episode.
-Episode indexes are renumbered sequentially in selection order.
-
-The source archive is materialized through the public
-``hflow.import_lerobot_dataset`` entry point (``hflow import lerobot``) and
-consumed from the ``_lerobot_cache`` artifacts that entry point writes.
-
-Failures fail before any publishable output is written: mixed source
-repositories or revisions, missing provenance, missing source episodes,
-duplicate selections, and incompatible feature schemas all abort without
-replacing a previously valid destination. Publication is interruption-safe:
-the destination holds either the previous export or the new one, and
-overlapping exports to one destination each stage in their own directory.
-
-Uploading to the Hugging Face Hub is out of scope; output is local only.
+Pass a curation manifest or a self-contained DuckDB query yielding
+episode_id and metadata_json. The pinned source archive supplies the
+selected frame rows and unmodified video chunks. Output episodes are
+renumbered in selection order and validated before publication.
 """
 
 from __future__ import annotations
@@ -184,8 +161,8 @@ def _format_ref(template: str, **values: int | str | None) -> str:
         raise ValueError(f"template {template!r} cannot format references {values!r}: {e}") from e
 
 
-def _read_task_registry(meta_dir: Path) -> dict[int, str]:
-    """Read task registry from meta/tasks.parquet or meta/tasks.jsonl."""
+def _read_task_registry(meta_dir: Path) -> dict[int, str] | None:
+    """Only an absent registry permits inference from episode tasks."""
     tasks: dict[int, str] = {}
     tasks_parquet = meta_dir / "tasks.parquet"
     tasks_jsonl = meta_dir / "tasks.jsonl"
@@ -218,6 +195,8 @@ def _read_task_registry(meta_dir: Path) -> dict[int, str]:
                     tasks[int(idx)] = str(name)
                 else:
                     tasks[line_idx] = str(name)
+    else:
+        return None
     return tasks
 
 
@@ -363,8 +342,6 @@ def _materialize_source_archive(
             episode_index=episode_index,
             camera_keys=camera_keys,
         )
-    # main namespaces the materialized archive under the resolved revision
-    # sha (fix(lerobot) #328); resolve that single subdirectory loudly.
     namespaces = sorted(p for p in cache_dir.iterdir() if p.is_dir())
     if len(namespaces) != 1:
         raise ValueError(
@@ -375,12 +352,12 @@ def _materialize_source_archive(
     return _read_corpus_from_cache(namespaces[0])
 
 
-def _episode_rows(table: pa.Table) -> list[dict]:
-    cols = table.column_names
-    out: list[dict] = []
-    for row in zip(*[table[col].to_pylist() for col in cols], strict=True):
-        out.append(dict(zip(cols, row, strict=True)))
-    return out
+def _published_tasks(selection: Selection, source_tasks: list[str]) -> list[str]:
+    if selection.tasks:
+        return list(selection.tasks)
+    if len(source_tasks) > 1 or not selection.task:
+        return source_tasks
+    return [selection.task]
 
 
 def _check_written_data_schema(path: Path, source_schema: pa.Schema) -> None:
@@ -443,11 +420,8 @@ def _write_v3_repository(
             raise FileNotFoundError(f"source video chunk missing: {local}")
         return local
 
-    # Pre-validate all selections and frame rows before creating directories or writing any files
-    registry_task_map = corpus["tasks"] if isinstance(corpus.get("tasks"), dict) else {}
-    if not registry_task_map and corpus.get("cache_dir"):
-        registry_task_map = _read_task_registry(Path(corpus["cache_dir"]) / "meta")
-    largest_task_id = max(registry_task_map, default=-1)
+    registry_task_map: dict[int, str] | None = corpus["tasks"]
+    largest_task_id = max(registry_task_map or {}, default=-1)
     if largest_task_id > MAX_TASK_ID:
         raise ValueError(
             f"source task_index {largest_task_id} is above the supported maximum "
@@ -455,37 +429,19 @@ def _write_v3_repository(
             f"{largest_task_id + 1} rows; renumber the source tasks"
         )
 
-    has_registry = bool(registry_task_map) or (
-        bool(corpus.get("cache_dir"))
-        and (
-            (Path(corpus["cache_dir"]) / "meta" / "tasks.parquet").exists()
-            or (Path(corpus["cache_dir"]) / "meta" / "tasks.jsonl").exists()
+    tasks_by_episode = {
+        selection.source_episode_index: _published_tasks(
+            selection, src_by_index[selection.source_episode_index]["tasks"]
         )
-    )
-
-    if registry_task_map:
-        dataset_tasks: list[str] = [registry_task_map[k] for k in sorted(registry_task_map)]
+        for selection in selections
+    }
+    if registry_task_map is None:
+        distinct_tasks = dict.fromkeys(
+            task for tasks in tasks_by_episode.values() for task in tasks if task
+        )
+        task_map = dict(enumerate(distinct_tasks))
     else:
-        dataset_tasks = (
-            list(corpus.get("tasks") or []) if not isinstance(corpus.get("tasks"), dict) else []
-        )
-    if not dataset_tasks and not has_registry:
-        seen_tasks: set[str] = set()
-        for s in selections:
-            s_src = src_by_index[s.source_episode_index]
-            s_tasks = (
-                list(s.tasks)
-                if s.tasks
-                else (
-                    list(s_src.get("tasks") or [])
-                    if len(s_src.get("tasks") or []) > 1
-                    else ([s.task] if s.task else list(s_src.get("tasks") or []))
-                )
-            )
-            for t in s_tasks:
-                if t and t not in seen_tasks:
-                    seen_tasks.add(t)
-                    dataset_tasks.append(t)
+        task_map = registry_task_map
 
     staged_episodes = []
     for new_idx, sel in enumerate(selections):
@@ -528,25 +484,15 @@ def _write_v3_repository(
                 f"found {len(rows)}"
             )
 
-        if sel.tasks:
-            ep_published_tasks = list(sel.tasks)
-        elif len(src.get("tasks") or []) > 1:
-            ep_published_tasks = list(src["tasks"])
-        elif sel.task:
-            ep_published_tasks = [sel.task]
-        elif src.get("tasks"):
-            ep_published_tasks = list(src["tasks"])
-        else:
-            ep_published_tasks = []
-
-        published_task_count = max(len(ep_published_tasks), len(dataset_tasks))
+        ep_published_tasks = tasks_by_episode[sel.source_episode_index]
+        published_task_count = max(len(ep_published_tasks), len(task_map))
         if "task_index" in cols:
             task_col_idx = cols.index("task_index")
             for local_frame, row in enumerate(rows):
                 task_idx = row[task_col_idx]
                 if task_idx is not None:
                     t_idx_int = int(task_idx)
-                    if has_registry:
+                    if registry_task_map is not None:
                         is_valid = t_idx_int in registry_task_map
                     else:
                         is_valid = 0 <= t_idx_int < published_task_count
@@ -568,7 +514,6 @@ def _write_v3_repository(
         staged_episodes.append(
             (
                 new_idx,
-                sel,
                 src,
                 length,
                 cols,
@@ -585,7 +530,6 @@ def _write_v3_repository(
     episodes_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    task_map = registry_task_map or dict(enumerate(dataset_tasks))
     # The official loader uses tasks.iloc[task_index].name. Keep source IDs,
     # including sparse IDs, by leaving null rows at unpublished positions.
     task_positions = range(max(task_map, default=-1) + 1)
@@ -624,9 +568,7 @@ def _write_v3_repository(
     if src_tasks_jsonl.exists():
         shutil.copy2(src_tasks_jsonl, meta_dir / "tasks.jsonl")
 
-    # one data parquet per selected episode: windowed rows, renumbered
     ep_rows_out: list[dict] = []
-    data_frames: list[dict] = []
     total_frames = 0
     video_paths: list[Path] = []
     copied_videos: set[tuple[str, int, int]] = set()
@@ -634,7 +576,6 @@ def _write_v3_repository(
 
     for (
         new_idx,
-        _sel,
         src,
         length,
         cols,
@@ -648,8 +589,7 @@ def _write_v3_repository(
             d = dict(zip(cols, row, strict=True))
             d["episode_index"] = new_idx
             d["frame_index"] = local_frame
-            d[index_col] = len(data_frames)
-            data_frames.append(d)
+            d[index_col] = total_frames + local_frame
             frame_rows.append(d)
         total_frames += length
         data_path = data_dir / f"file-{new_idx:03d}.parquet"
@@ -698,11 +638,9 @@ def _write_v3_repository(
             ep_out[f"videos/{cam}/to_timestamp"] = v["to_timestamp"]
         ep_rows_out.append(ep_out)
 
-    # write per-episode parquet rows
     ep_table = pa.Table.from_pylist(ep_rows_out)
     pq.write_table(ep_table, episodes_dir / "file-000.parquet")
 
-    # meta/info.json
     video_features = {
         cam: corpus["info"]["features"].get(cam, {"dtype": "video", "shape": [480, 640, 3]})
         for cam in camera_keys
@@ -777,12 +715,6 @@ def _validate_v3(dataset_dir: Path) -> None:
     conn = duckdb.connect()
     try:
         registry_tasks = _read_task_registry(dataset_dir / "meta")
-        valid_registry_indices = set(registry_tasks.keys())
-        has_registry = bool(valid_registry_indices) or (
-            (dataset_dir / "meta" / "tasks.parquet").exists()
-            or (dataset_dir / "meta" / "tasks.jsonl").exists()
-        )
-
         all_dataset_tasks: set[str] = set()
         for ep_pq in episodes_parquets:
             quoted = str(ep_pq).replace("'", "''")
@@ -856,8 +788,8 @@ def _validate_v3(dataset_dir: Path) -> None:
                         t_val = drow[t_idx_col]
                         if t_val is not None:
                             t_int = int(t_val)
-                            if has_registry:
-                                is_valid = t_int in valid_registry_indices
+                            if registry_tasks is not None:
+                                is_valid = t_int in registry_tasks
                             else:
                                 is_valid = 0 <= t_int < published_task_count
                             if not is_valid:
@@ -1050,7 +982,12 @@ def main() -> None:
         help="output dataset directory (created on success)",
     )
     parser.add_argument("--manifest", type=Path, default=None, help="hflow curate output parquet")
-    parser.add_argument("--sql", type=str, default=None, help="curation SQL over the catalog")
+    parser.add_argument(
+        "--sql",
+        type=str,
+        default=None,
+        help="self-contained DuckDB query returning episode_id and metadata_json",
+    )
     parser.add_argument(
         "--camera-keys",
         type=str,
