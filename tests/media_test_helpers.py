@@ -28,6 +28,15 @@ def _run_tool(
     return completed
 
 
+def ffmpeg_help_lists_fps_mode(help_text: str) -> bool:
+    """Whether the output of ``ffmpeg -h full`` documents the ``-fps_mode`` option.
+
+    FFmpeg prints the option as ``-fps_mode[:<stream_spec>]``. Up to FFmpeg 8 the
+    bare name also appeared in the help of ``-vsync``, which FFmpeg 9 removed.
+    """
+    return any(token.partition("[")[0] == "-fps_mode" for token in help_text.split())
+
+
 def run_ffmpeg(
     *arguments: str, stdin: bytes | None = None, timeout_seconds: float | None = None
 ) -> bytes:
