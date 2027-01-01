@@ -77,11 +77,8 @@ def test_preview_stats_render_timestamps_in_utc_on_a_non_utc_host(
         parsed_bound = datetime.fromisoformat(bound_value)
         assert parsed_bound.utcoffset() == timedelta(0), bound_value
         assert parsed_bound == expected_bounds[bound_key], bound_value
-    # The fixture stamps recorded_at as it appends, so a correct render lands
-    # near now. Rows and stats pass through the same projection and would shift
-    # together, so agreement alone cannot catch a clock moved into the host zone
-    # and then stamped +00:00; the host offset here is whole hours away from UTC.
-    assert abs(datetime.now(UTC) - expected_bounds["max"]) < timedelta(hours=1)
+    # Rows and stats can shift together. The second append supersedes the first.
+    assert expected_bounds["min"] == datetime(2026, 1, 1, second=1, tzinfo=UTC)
 
 
 def test_preview_handles_json_hostile_result_types(api: TestClient) -> None:

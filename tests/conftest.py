@@ -25,6 +25,9 @@ if _system_ffmpeg is not None:
 
 @pytest.fixture(scope="session")
 def ffmpeg_with_fps_mode() -> None:
+    # Imported here: the helpers resolve ffmpeg, which must follow the setdefault above.
+    from media_test_helpers import ffmpeg_help_lists_fps_mode
+
     ffmpeg = os.environ.get("HFLOW_FFMPEG") or _system_ffmpeg
     if ffmpeg is None:
         pytest.skip("FFmpeg with -fps_mode is required")
@@ -46,10 +49,7 @@ def ffmpeg_with_fps_mode() -> None:
         )
     except (OSError, subprocess.SubprocessError) as error:
         pytest.fail(f"Cannot inspect FFmpeg at {ffmpeg!r}: {error}")
-    if (
-        "-fps_mode" not in help_output.stdout.split()
-        and "-fps_mode" not in help_output.stderr.split()
-    ):
+    if not ffmpeg_help_lists_fps_mode(f"{help_output.stdout}\n{help_output.stderr}"):
         pytest.skip(f"{ffmpeg} does not support -fps_mode (install FFmpeg 5.1 or newer)")
 
 

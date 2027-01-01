@@ -22,6 +22,7 @@ import httpx2
 import numpy as np
 import pytest
 from media_test_helpers import (
+    ffmpeg_help_lists_fps_mode,
     make_extracted_frames,
     render_lavfi,
     run_ffmpeg,
@@ -643,6 +644,36 @@ def test_filter_listing_parser_accepts_supported_ffmpeg_layouts(
     match = _FILTER_LIST_ENTRY_PATTERN.match(filter_listing_line)
     assert match is not None
     assert match.group("filter_name") == expected_filter_name
+
+
+@pytest.mark.parametrize(
+    ("help_text", "lists_fps_mode"),
+    [
+        pytest.param(
+            "-vsync <>           set video sync method globally; deprecated, use -fps_mode\n"
+            "-fps_mode[:<stream_spec>]  set framerate mode for matching video streams;"
+            " overrides vsync\n",
+            True,
+            id="ffmpeg-8",
+        ),
+        pytest.param(
+            "-fps_mode[:<stream_spec>]  set framerate mode for matching video streams\n",
+            True,
+            id="ffmpeg-9",
+        ),
+        pytest.param(
+            "-vsync              video sync method\n-frame_drop_threshold  frame drop threshold\n",
+            False,
+            id="without-fps_mode",
+        ),
+    ],
+)
+def test_fps_mode_requirement_reads_supported_ffmpeg_help_layouts(
+    help_text: str, lists_fps_mode: bool
+) -> None:
+    # FFmpeg 9 dropped -vsync, whose help was the only place FFmpeg 8 printed the
+    # bare option name; the media tests were skipped there as if it were missing.
+    assert ffmpeg_help_lists_fps_mode(help_text) is lists_fps_mode
 
 
 _ULTRAFAST_H264 = ("-c:v", "libx264", "-preset", "ultrafast")
