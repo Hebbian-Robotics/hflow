@@ -670,20 +670,6 @@ def _extract_frames(
         f"gt({current_bin}\\,{previous_bin}))"
     )
     selected_times: tuple[Fraction, ...] = ()
-    # A read that starts before the window leaves the bins on the requested
-    # window, and the selection above drops the frames presented before it.
-    read_start: Fraction | None = (
-        _read_start_reaching_every_frame_from(
-            source_input,
-            window_start,
-            executable=probe_executable,
-            deadline=deadline,
-            time_base=time_base,
-            maximum_probe_bytes=settings.maximum_probe_bytes,
-        )
-        if mode is SourceSamplingMode.UNIFORM
-        else window_start
-    )
     if mode is SourceSamplingMode.NEAREST_KEYFRAMES:
         selected_times = _nearest_keyframe_times(
             source_input,
@@ -698,6 +684,17 @@ def _extract_frames(
         selection_filter = "select=" + "+".join(
             f"eq(pts\\,{int(timestamp / time_base)})" for timestamp in selected_times
         )
+    # A read that starts before the window leaves frame selection anchored to
+    # the requested window, and the selection above drops frames presented
+    # before it.
+    read_start: Fraction | None = _read_start_reaching_every_frame_from(
+        source_input,
+        window_start,
+        executable=probe_executable,
+        deadline=deadline,
+        time_base=time_base,
+        maximum_probe_bytes=settings.maximum_probe_bytes,
+    )
     video_filter = ",".join((selection_filter, *_resize_filters(settings), "showinfo"))
     timestamps = _run_extraction(
         _extraction_arguments(

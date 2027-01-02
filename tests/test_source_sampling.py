@@ -227,6 +227,34 @@ def test_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_
     }
 
 
+def test_nearest_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_ts(
+    pyramid_video: Path, tmp_path: Path
+) -> None:
+    # In MPEG-TS a seek to a keyframe's presentation time lands after the
+    # keyframe, so extraction skipped the keyframe at the window start and
+    # sampling raised.
+    samples_by_container = {
+        source_path.suffix: sample_source_frames(
+            source_path,
+            tmp_path / f"samples-{source_path.suffix[1:]}",
+            window=SourceWindow(0, 6000),
+            settings=SourceFrameSampling(
+                mode=SourceSamplingMode.NEAREST_KEYFRAMES,
+                maximum_frames=3,
+                keyframe_positions=(0.0, 0.33, 0.67),
+            ),
+        )
+        for source_path in (pyramid_video, _remux_to_mpeg_ts(pyramid_video, tmp_path))
+    }
+    assert {
+        suffix: [frame.timestamp_seconds for frame in samples.frames]
+        for suffix, samples in samples_by_container.items()
+    } == {".mp4": [0, 2, 4], ".ts": [0, 2, 4]}
+    assert {samples.actual_mode for samples in samples_by_container.values()} == {
+        SourceSamplingMode.NEAREST_KEYFRAMES
+    }
+
+
 def _remux_to_mpeg_ts(source_path: Path, tmp_path: Path) -> Path:
     transport_stream = tmp_path / "remuxed.ts"
     subprocess.run(
