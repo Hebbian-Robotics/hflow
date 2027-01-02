@@ -227,8 +227,15 @@ def test_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_
     }
 
 
+@pytest.mark.parametrize(
+    ("window", "expected_timestamps"),
+    [
+        pytest.param(SourceWindow(0, 6000), [0, 2, 4], id="decoded-before-playback-origin"),
+        pytest.param(SourceWindow(2000, 6000), [2, 4], id="decoded-before-window-start"),
+    ],
+)
 def test_nearest_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_ts(
-    pyramid_video: Path, tmp_path: Path
+    pyramid_video: Path, tmp_path: Path, window: SourceWindow, expected_timestamps: list[int]
 ) -> None:
     # In MPEG-TS a seek to a keyframe's presentation time lands after the
     # keyframe, so extraction skipped the keyframe at the window start and
@@ -237,7 +244,7 @@ def test_nearest_keyframes_decoded_well_before_they_are_presented_match_in_mp4_a
         source_path.suffix: sample_source_frames(
             source_path,
             tmp_path / f"samples-{source_path.suffix[1:]}",
-            window=SourceWindow(0, 6000),
+            window=window,
             settings=SourceFrameSampling(
                 mode=SourceSamplingMode.NEAREST_KEYFRAMES,
                 maximum_frames=3,
@@ -249,7 +256,7 @@ def test_nearest_keyframes_decoded_well_before_they_are_presented_match_in_mp4_a
     assert {
         suffix: [frame.timestamp_seconds for frame in samples.frames]
         for suffix, samples in samples_by_container.items()
-    } == {".mp4": [0, 2, 4], ".ts": [0, 2, 4]}
+    } == {".mp4": expected_timestamps, ".ts": expected_timestamps}
     assert {samples.actual_mode for samples in samples_by_container.values()} == {
         SourceSamplingMode.NEAREST_KEYFRAMES
     }
