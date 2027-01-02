@@ -61,6 +61,52 @@ def color_video(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return source_path
 
 
+@pytest.fixture(scope="module")
+def pyramid_video(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Six seconds at 5 fps with a B-frame pyramid and a keyframe every 2 s.
+
+    Each keyframe (0, 2 and 4 s) is decoded 0.4 s before it is presented.
+    """
+    source_path = tmp_path_factory.mktemp("sampling-pyramid") / "pyramid.mp4"
+    subprocess.run(
+        [
+            str(ffmpeg_path()),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=96x64:r=5:d=6",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-g",
+            "10",
+            "-keyint_min",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "3",
+            "-b_strategy",
+            "0",
+            "-x264-params",
+            "b-pyramid=normal",
+            "-pix_fmt",
+            "yuv420p",
+            str(source_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    return source_path
+
+
 @pytest.mark.parametrize("canvas", [(640, 360), (1280, 960)])
 def test_keyframes_preserve_timestamps_content_and_aspect_after_a_seek(
     color_video: Path, tmp_path: Path, canvas: tuple[int, int]
@@ -144,60 +190,44 @@ def test_uniform_sampling_returns_the_same_frames_from_mp4_and_mpeg_ts(
     ],
 )
 def test_uniform_sampling_reaches_a_keyframe_decoded_well_before_it_is_presented(
-    tmp_path: Path, window: SourceWindow
+    pyramid_video: Path, tmp_path: Path, window: SourceWindow
 ) -> None:
-    # At 5 fps with a B-frame pyramid each keyframe (0, 2 and 4 s) is decoded
-    # 0.4 s before it is presented. In MPEG-TS a read from the keyframe's
-    # presentation time starts after it and loses the frames up to the next one.
-    source_path = tmp_path / "pyramid.mp4"
-    subprocess.run(
-        [
-            str(ffmpeg_path()),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=96x64:r=5:d=6",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "1",
-            "-g",
-            "10",
-            "-keyint_min",
-            "10",
-            "-sc_threshold",
-            "0",
-            "-bf",
-            "3",
-            "-b_strategy",
-            "0",
-            "-x264-params",
-            "b-pyramid=normal",
-            "-pix_fmt",
-            "yuv420p",
-            str(source_path),
-        ],
-        check=True,
-        capture_output=True,
-        timeout=30,
-    )
+    # In MPEG-TS a read from the keyframe's presentation time starts after the
+    # keyframe and loses the frames up to the next one.
     every_frame_in_the_window = [
         Fraction(fifths, 5)
         for fifths in range(window.start_millis // 200, window.end_millis // 200)
     ]
     assert _uniform_timestamps_from_mp4_and_mpeg_ts(
-        source_path, tmp_path, window, frame_interval_millis=200
+        pyramid_video, tmp_path, window, frame_interval_millis=200
     ) == {".mp4": every_frame_in_the_window, ".ts": every_frame_in_the_window}
 
 
-def _uniform_timestamps_from_mp4_and_mpeg_ts(
-    source_path: Path, tmp_path: Path, window: SourceWindow, *, frame_interval_millis: int
-) -> dict[str, list[Fraction]]:
+@pytest.mark.parametrize("mode", [SourceSamplingMode.KEYFRAMES, SourceSamplingMode.KEYFRAMES_FIRST])
+def test_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_ts(
+    pyramid_video: Path, tmp_path: Path, mode: SourceSamplingMode
+) -> None:
+    # In MPEG-TS a seek to a keyframe's presentation time lands after the
+    # keyframe, so the extraction returned nothing and sampling raised.
+    samples_by_container = {
+        source_path.suffix: sample_source_frames(
+            source_path,
+            tmp_path / f"samples-{source_path.suffix[1:]}",
+            window=SourceWindow(0, 6000),
+            settings=SourceFrameSampling(mode=mode, maximum_frames=3),
+        )
+        for source_path in (pyramid_video, _remux_to_mpeg_ts(pyramid_video, tmp_path))
+    }
+    assert {
+        suffix: [frame.timestamp_seconds for frame in samples.frames]
+        for suffix, samples in samples_by_container.items()
+    } == {".mp4": [0, 2, 4], ".ts": [0, 2, 4]}
+    assert {samples.actual_mode for samples in samples_by_container.values()} == {
+        SourceSamplingMode.KEYFRAMES
+    }
+
+
+def _remux_to_mpeg_ts(source_path: Path, tmp_path: Path) -> Path:
     transport_stream = tmp_path / "remuxed.ts"
     subprocess.run(
         [
@@ -214,6 +244,13 @@ def _uniform_timestamps_from_mp4_and_mpeg_ts(
         capture_output=True,
         timeout=30,
     )
+    return transport_stream
+
+
+def _uniform_timestamps_from_mp4_and_mpeg_ts(
+    source_path: Path, tmp_path: Path, window: SourceWindow, *, frame_interval_millis: int
+) -> dict[str, list[Fraction]]:
+    transport_stream = _remux_to_mpeg_ts(source_path, tmp_path)
     return {
         container_path.suffix: [
             frame.timestamp_seconds
