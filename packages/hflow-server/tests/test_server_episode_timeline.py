@@ -55,6 +55,8 @@ def timeline_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, st
                     "max_gap_ms": 220.0,
                     "black_pct": 3.5,
                     "max_velocity": 1.25,
+                    "/wrist_cam/compressed/luma_avg_min": 16.0,
+                    "warmup_duration_min": 0.1,
                 },
                 intervals=[
                     hflow.Interval(
@@ -227,6 +229,9 @@ def test_timeline_measurements_are_numeric_bars_with_inferred_units(
     assert measurements_by_key["episode_duration_s"]["unit"] == "s"
     # A key with no recognized unit suffix gets no invented dimension.
     assert measurements_by_key["max_velocity"]["unit"] is None
+    # "min" is minutes only in a duration; the built-in key is a minimum luma.
+    assert measurements_by_key["/wrist_cam/compressed/luma_avg_min"]["unit"] is None
+    assert measurements_by_key["warmup_duration_min"]["unit"] == "min"
     assert [entry["key"] for entry in payload["measurements"]] == sorted(measurements_by_key)
 
 
