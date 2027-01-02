@@ -227,6 +227,42 @@ def test_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_
     }
 
 
+@pytest.mark.parametrize(
+    ("window", "expected_seconds"),
+    [
+        (SourceWindow(0, 6000), [0, 2, 4]),
+        # Starts on a keyframe, after other frames that a read has to skip.
+        (SourceWindow(2000, 6000), [2, 4]),
+    ],
+)
+def test_nearest_keyframes_decoded_well_before_they_are_presented_match_in_mp4_and_mpeg_ts(
+    pyramid_video: Path, tmp_path: Path, window: SourceWindow, expected_seconds: list[int]
+) -> None:
+    # In MPEG-TS a read from the window start begins after the first keyframe
+    # was decoded, so the extraction missed it and sampling raised.
+    samples_by_container = {
+        source_path.suffix: sample_source_frames(
+            source_path,
+            tmp_path / f"samples-{source_path.suffix[1:]}",
+            window=window,
+            settings=SourceFrameSampling(
+                mode=SourceSamplingMode.NEAREST_KEYFRAMES,
+                maximum_frames=3,
+                keyframe_positions=(0.0, 0.33, 0.67),
+            ),
+        )
+        for source_path in (pyramid_video, _remux_to_mpeg_ts(pyramid_video, tmp_path))
+    }
+    assert {
+        suffix: [frame.timestamp_seconds for frame in samples.frames]
+        for suffix, samples in samples_by_container.items()
+    } == {".mp4": expected_seconds, ".ts": expected_seconds}
+    for mp4_frame, ts_frame in zip(
+        samples_by_container[".mp4"].frames, samples_by_container[".ts"].frames, strict=True
+    ):
+        assert mp4_frame.path.read_bytes() == ts_frame.path.read_bytes()
+
+
 def _remux_to_mpeg_ts(source_path: Path, tmp_path: Path) -> Path:
     transport_stream = tmp_path / "remuxed.ts"
     subprocess.run(

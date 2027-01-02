@@ -147,7 +147,8 @@ the bytes from half a second before each bin start to its first keyframe. `UNIFO
 `UNIFORM` and the fallback first read one packet at the window start. In a
 container without an index, such as MPEG-TS, they also read back from the
 window start to the keyframe before it, since the window's first frames decode
-only from that keyframe.
+only from that keyframe. `NEAREST_KEYFRAMES` does the same from the first
+keyframe it selected, which can be decoded before the window starts.
 
 If your reader raises, the consuming call re-raises that exception, not
 `UnreadableVideo` or `SourceSamplingError`, so a storage or credential failure
